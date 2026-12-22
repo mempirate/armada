@@ -218,6 +218,28 @@ impl Acp {
             None => "session/new",
         };
         let reply = self.request(method, params).await?;
+        self.opened(&reply, session)
+    }
+
+    /// Forks session `id`, right after the turn that ends with message `after`, or as it is
+    /// now, into a new one opened with `params`. Returns the new one's id.
+    pub(crate) async fn fork(
+        &self,
+        id: &str,
+        after: Option<&str>,
+        mut params: Value,
+    ) -> Result<String, AcpError> {
+        params["sessionId"] = id.into();
+        if let Some(after) = after {
+            // Written any other way, `agy` ignores it and forks everything.
+            params["_meta"]["jetbrains"] = json!({"air": {"fork": {"messageId": after}}});
+        }
+        let reply = self.request("session/fork", params).await?;
+        self.opened(&reply, None)
+    }
+
+    /// Takes in the session that `reply` says is open now: `session`, unless it says which.
+    fn opened(&self, reply: &Value, session: Option<&str>) -> Result<String, AcpError> {
         let id = reply
             .get("sessionId")
             .and_then(Value::as_str)
@@ -225,7 +247,7 @@ impl Acp {
             .ok_or_else(|| AcpError::Stopped("Antigravity opened a session without an id".into()))?
             .to_owned();
         if let Some(process) = lock(&self.process).as_mut() {
-            let options = Options::read(&reply).unwrap_or_default();
+            let options = Options::read(reply).unwrap_or_default();
             process.sessions.entry(id.clone()).or_default().options = options;
         }
         Ok(id)

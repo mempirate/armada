@@ -10,7 +10,7 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use antigravity::{AntigravityTurn, Setup};
+use antigravity::{AntigravityCompact, AntigravityFork, AntigravityTurn, Conversation, Setup};
 use attachments::AttachmentStore;
 use jarvis_proto::{
     Attachment, ChatMessage, ClientRequest, EffortLevel, HarnessKind, ImageSource,
@@ -26,8 +26,8 @@ use nanocode_sync::oneshot;
 
 use acp::Acp;
 use agents::{
-    AgentPlan, BoundAgent, CompactJob, ForkJob, IdleAgent, RuntimeHandle, Runtimes, SessionChange,
-    SteerCommand, Target, TaskUpdate, TurnJob, close_agent, surface_instructions,
+    AgentPlan, BoundAgent, CompactJob, ForkJob, Forked, IdleAgent, Point, RuntimeHandle, Runtimes,
+    SessionChange, SteerCommand, Target, TaskUpdate, TurnJob, close_agent, surface_instructions,
 };
 use clients::{Client, ClientId, Clients, spawn_client_io};
 use files::FileIndex;
@@ -137,6 +137,8 @@ pub(crate) enum Inbox {
     History {
         thread_id: String,
         messages: std::result::Result<Vec<ChatMessage>, String>,
+        /// The turns to go back to (see [`Kept::points`]).
+        points: BTreeMap<String, String>,
     },
     Notice {
         thread_id: String,
@@ -191,7 +193,8 @@ struct ThreadRecord {
     /// The thread's Nanocode sessions, oldest first; it continues the last one. A thread
     /// moves to a new session when it switches harness.
     sessions: Vec<String>,
-    /// The thread's session in Antigravity, which has it instead of a Nanocode one.
+    /// The thread's session in Antigravity, which has it instead of a Nanocode one. A thread
+    /// moves between the two with the first turn after its harness changed.
     antigravity: Option<String>,
     /// The idle agent; a running task owns it until it finishes.
     agent: Option<IdleAgent>,
@@ -205,8 +208,9 @@ struct ThreadRecord {
     /// works on; 0 once the user prompts it.
     hops: u32,
     /// The point right after each turn the thread can fork or roll back to, by the turn's
-    /// assistant message's id: turns run since jarvisd started, in the current conversation.
-    turns: HashMap<String, ForkRequest>,
+    /// assistant message's id: turns in the current conversation, and with Nanocode only those
+    /// run since jarvisd started.
+    turns: HashMap<String, Point>,
     /// Sessions the thread left behind by rolling back (see [`ThreadEntry::dropped`]).
     dropped: Vec<String>,
     /// A restored thread's prompt images (see [`ThreadEntry::attachments`]), until its
@@ -354,14 +358,28 @@ impl ThreadRecord {
     }
 
     /// Where to fork from right after the turn ending at message `end`.
-    fn rewind_point(&self, end: usize) -> std::result::Result<ForkRequest, &'static str> {
-        if self.antigravity.is_some() {
-            return Err("JARVIS can't go back to earlier turns of Antigravity threads yet");
+    fn rewind_point(&self, end: usize) -> std::result::Result<Point, &'static str> {
+        let point = self.turns.get(&self.snapshot.messages[end].id).cloned();
+        point.ok_or(if self.antigravity.is_some() {
+            "Antigravity can only go back to turns that said something, and not to before a \
+             switch to it"
+        } else {
+            UNAVAILABLE_POINT
+        })
+    }
+
+    /// Whether the thread has a conversation, which its next turn goes on with.
+    fn started(&self) -> bool {
+        self.antigravity.is_some() || !self.sessions.is_empty()
+    }
+
+    /// Makes the turns so far, which the thread's new conversation doesn't have, none to go
+    /// back to.
+    fn forget_turns(&mut self) {
+        self.turns.clear();
+        for msg in &mut self.snapshot.messages {
+            msg.rewind_point = false;
         }
-        self.turns
-            .get(&self.snapshot.messages[end].id)
-            .cloned()
-            .ok_or(UNAVAILABLE_POINT)
     }
 
     /// Adds the message the running turn's reply streams into.
@@ -460,10 +478,6 @@ struct Antigravity {
     fetch: Fetch,
 }
 
-/// Why Antigravity threads refuse to move to another harness, and the other way around.
-const NO_SWITCH: &str = "JARVIS can't carry a conversation between Antigravity and another \
-     harness yet: start a new thread for it";
-
 /// The prompts a running turn is steered with.
 #[derive(Default)]
 struct Steering {
@@ -474,6 +488,8 @@ struct Steering {
     /// The steers the user took back that the turn hasn't answered for yet.
     withdrawing: HashSet<String>,
 }
+
+const LOADING: &str = "Its history is still loading: try again in a moment";
 
 /// What the message that stands for a compaction says while it runs, and after.
 const COMPACTING: &str = "Compacting the conversation…";
@@ -560,6 +576,15 @@ fn read_shown_image(
         None if svg => Ok(("image/svg+xml", bytes)),
         None => Err(format!("{link} isn't an image")),
     }
+}
+
+/// The notice a thread shows where it moved to `label` from a harness whose sessions it can't
+/// continue.
+fn recap_notice(label: &str) -> String {
+    format!(
+        "Switched to {label}. The new session starts with a recap of this thread's latest \
+         messages, without what tools returned."
+    )
 }
 
 /// The notice a thread shows where it moved to a session of another harness or model.
@@ -984,7 +1009,8 @@ impl DaemonState {
             Inbox::History {
                 thread_id,
                 messages,
-            } => self.show_history(&thread_id, messages),
+                points,
+            } => self.show_history(&thread_id, messages, points),
             Inbox::Notice { thread_id, text } => self.notice(thread_id, text),
             Inbox::AntigravityModels(fetched) => self.record_antigravity_models(fetched),
             Inbox::Usage(harness, fetched) => self.record_usage(harness, fetched),
@@ -1125,11 +1151,18 @@ impl DaemonState {
                 let thread = &self.threads[idx];
                 let crosses = (harness == HarnessKind::Antigravity)
                     != (thread.snapshot.harness == HarnessKind::Antigravity);
-                let started = !thread.sessions.is_empty()
-                    || thread.antigravity.is_some()
-                    || thread.task.is_some();
-                if crosses && started {
-                    self.reply_error(client, Some(thread_id), NO_SWITCH);
+                // The next turn takes a recap of what the thread shows with it.
+                let refused = if !crosses {
+                    None
+                } else if thread.task.is_some() {
+                    Some("Wait for the running turn to finish before switching to that harness")
+                } else if thread.started() && thread.snapshot.messages.is_empty() {
+                    Some(LOADING)
+                } else {
+                    None
+                };
+                if let Some(message) = refused {
+                    self.reply_error(client, Some(thread_id), message);
                     // The client shows the model it asked for already.
                     return self.broadcast_thread(idx);
                 }
@@ -1633,9 +1666,8 @@ impl DaemonState {
             let message = "Wait for the running turn to finish before forking";
             return self.reply_error(client, Some(source_thread_id), message);
         }
-        if self.threads[idx].antigravity.is_some() {
-            let message = "JARVIS can't fork Antigravity threads yet";
-            return self.reply_error(client, Some(source_thread_id), message);
+        if self.threads[idx].history_pending {
+            return self.reply_error(client, Some(source_thread_id), LOADING);
         }
         // From right after an earlier turn, or the latest one.
         let (point, upto) = match &at_message {
@@ -1647,47 +1679,111 @@ impl DaemonState {
                 match point {
                     Ok((point, end)) => {
                         let upto = thread.snapshot.messages[end].id.clone();
-                        (point, Some(upto))
+                        (Some(point), Some(upto))
                     }
                     Err(message) => {
                         return self.reply_error(client, Some(source_thread_id), message);
                     }
                 }
             }
-            None => (ForkRequest::latest(), None),
+            None => (None, None),
         };
         // A thread that never ran a turn has no session to fork: copy what it shows.
-        let Some(session) = self.threads[idx].sessions.last().cloned() else {
+        if !self.threads[idx].started() {
             return self.add_fork(idx, new_thread_id, title, None, upto.as_deref());
+        }
+        let session_for = new_thread_id.clone();
+        let kind = TaskKind::Fork {
+            new_thread_id,
+            title,
+            upto,
         };
-        let runtime = match self.runtime_for(idx) {
-            Ok(runtime) => runtime,
-            Err(message) => return self.reply_error(client, Some(source_thread_id), message),
+        if let Err(message) = self.spawn_fork(idx, point, session_for, kind) {
+            self.reply_error(client, Some(source_thread_id), message);
+        }
+    }
+
+    /// Starts forking thread `idx`'s session at `point`, or as it is now, for thread
+    /// `session_for`, as a task of `kind`.
+    fn spawn_fork(
+        &mut self,
+        idx: usize,
+        point: Option<Point>,
+        session_for: String,
+        kind: TaskKind,
+    ) -> std::result::Result<(), String> {
+        enum Job {
+            Nanocode(Box<ForkJob>),
+            Antigravity(Box<AntigravityFork>),
+        }
+        let job = if self.threads[idx].antigravity.is_some() {
+            let after = match point {
+                Some(Point::Antigravity(message)) => Some(message),
+                None => None,
+                Some(Point::Nanocode(_)) => return Err(UNAVAILABLE_POINT.into()),
+            };
+            Job::Antigravity(Box::new(AntigravityFork {
+                conversation: Conversation {
+                    thread: session_for,
+                    ..self.conversation(idx)?
+                },
+                after,
+            }))
+        } else {
+            let point = match point {
+                Some(Point::Nanocode(point)) => *point,
+                None => ForkRequest::latest(),
+                Some(Point::Antigravity(_)) => return Err(UNAVAILABLE_POINT.into()),
+            };
+            let session = self.threads[idx].sessions.last().cloned();
+            Job::Nanocode(Box::new(ForkJob {
+                runtime: self.runtime_for(idx)?,
+                session: session.ok_or(UNAVAILABLE_POINT)?,
+                bound: self.threads[idx].agent.take(),
+                point,
+            }))
         };
         let id = self.next_task_id();
         let (cancel_tx, _) = oneshot::channel();
-        let thread = &mut self.threads[idx];
-        let job = ForkJob {
-            runtime,
-            bound: thread.agent.take(),
-            session,
-            point,
-        };
-        thread.task = Some(RunningTask {
+        self.threads[idx].task = Some(RunningTask {
             id,
             started: Instant::now(),
-            kind: TaskKind::Fork {
-                new_thread_id,
-                title,
-                upto,
-            },
+            kind,
             cancel: Some(cancel_tx),
             steering: Steering::default(),
         });
         let inbox = self.inbox.clone();
-        nanocode_executor::spawn(job.run(move |update| {
-            let _ = inbox.send(Inbox::Task(id, update));
-        }));
+        let send = move |update| drop(inbox.send(Inbox::Task(id, update)));
+        match job {
+            Job::Nanocode(job) => drop(nanocode_executor::spawn(job.run(send))),
+            Job::Antigravity(job) => drop(nanocode_executor::spawn(job.run(send))),
+        }
+        Ok(())
+    }
+
+    /// Thread `idx`'s conversation in Antigravity, which may be still to start.
+    fn conversation(&self, idx: usize) -> std::result::Result<Conversation, String> {
+        let Some(Antigravity { acp, setup, .. }) = &self.antigravity else {
+            return Err("Antigravity isn't available".to_owned());
+        };
+        let thread = &self.threads[idx];
+        let snap = &thread.snapshot;
+        // Switched to another harness since, whose models it doesn't have: its own default
+        // does for what comes before the next turn.
+        let ours = snap.harness == HarnessKind::Antigravity;
+        let model = match default_model(&self.models, Some(HarnessKind::Antigravity)) {
+            Some(default) if !ours => (default.id.clone(), default.default_effort),
+            _ => (snap.model.clone(), snap.effort),
+        };
+        Ok(Conversation {
+            acp: acp.clone(),
+            setup: setup.clone(),
+            thread: snap.id.clone(),
+            session: thread.antigravity.clone(),
+            workspace: thread.workspace(),
+            model: model.0,
+            effort: model.1,
+        })
     }
 
     /// Compacts thread `idx`'s session, with the user's `instructions` for the summary.
@@ -1702,29 +1798,43 @@ impl DaemonState {
                 "Wait for the running turn to finish (or interrupt it) before compacting".into(),
             );
         }
-        if thread.antigravity.is_some() {
-            return Err("JARVIS can't compact Antigravity threads yet".into());
-        }
-        let Some(session) = thread.sessions.last().cloned() else {
+        if !thread.started() {
             return Err("There's nothing to compact yet".into());
-        };
+        }
         // What it shows is kept once it's done, so it must be there.
         if thread.snapshot.messages.is_empty() {
-            return Err("Its history is still loading: try again in a moment".into());
+            return Err(LOADING.into());
         }
-        let runtime = self.runtime_for(idx)?;
-        let id = self.next_task_id();
-        let (cancel_tx, cancel) = oneshot::channel();
-        let thread = &mut self.threads[idx];
-        let job = CompactJob {
-            runtime,
-            bound: thread.agent.take(),
-            session,
-            instructions: instructions
-                .map(|text| text.trim().to_owned())
-                .filter(|text| !text.is_empty()),
-            cancel,
+        let instructions = instructions
+            .map(|text| text.trim().to_owned())
+            .filter(|text| !text.is_empty());
+        let text = match &instructions {
+            Some(asked) => format!("{COMPACTING}\nInstructions: {asked}"),
+            None => COMPACTING.to_owned(),
         };
+        let (cancel_tx, cancel) = oneshot::channel();
+        enum Job {
+            Nanocode(CompactJob),
+            Antigravity(AntigravityCompact),
+        }
+        let job = if thread.antigravity.is_some() {
+            Job::Antigravity(AntigravityCompact {
+                conversation: self.conversation(idx)?,
+                instructions,
+                cancel,
+            })
+        } else {
+            let session = thread.sessions.last().cloned();
+            Job::Nanocode(CompactJob {
+                runtime: self.runtime_for(idx)?,
+                bound: self.threads[idx].agent.take(),
+                session: session.unwrap_or_default(),
+                instructions,
+                cancel,
+            })
+        };
+        let id = self.next_task_id();
+        let thread = &mut self.threads[idx];
         thread.task = Some(RunningTask {
             id,
             started: Instant::now(),
@@ -1733,10 +1843,6 @@ impl DaemonState {
             steering: Steering::default(),
         });
         thread.snapshot.status = ThreadStatus::Busy;
-        let text = match &job.instructions {
-            Some(asked) => format!("{COMPACTING}\nInstructions: {asked}"),
-            None => COMPACTING.to_owned(),
-        };
         thread.snapshot.messages.push(ChatMessage {
             sent_at: Some(unix_now()),
             streaming: true,
@@ -1744,9 +1850,11 @@ impl DaemonState {
         });
         self.broadcast_thread(idx);
         let inbox = self.inbox.clone();
-        nanocode_executor::spawn(job.run(move |update| {
-            let _ = inbox.send(Inbox::Task(id, update));
-        }));
+        let send = move |update| drop(inbox.send(Inbox::Task(id, update)));
+        match job {
+            Job::Nanocode(job) => drop(nanocode_executor::spawn(job.run(send))),
+            Job::Antigravity(job) => drop(nanocode_executor::spawn(job.run(send))),
+        }
         Ok(())
     }
 
@@ -1759,7 +1867,11 @@ impl DaemonState {
     }
 
     /// Shows how thread `idx`'s compaction went, in the message that stood for it.
-    fn compacted(&mut self, idx: usize, outcome: std::result::Result<(u64, u64), Option<String>>) {
+    fn compacted(
+        &mut self,
+        idx: usize,
+        outcome: std::result::Result<Option<(u64, u64)>, Option<String>>,
+    ) {
         let snap = &mut self.threads[idx].snapshot;
         snap.status = ThreadStatus::Idle;
         if let Some(message) = snap.messages.last_mut().filter(|m| m.streaming) {
@@ -1770,7 +1882,7 @@ impl DaemonState {
                 Err(None) => "Stopped compacting: the conversation is as it was".to_owned(),
             };
         }
-        if let Ok((before, after)) = outcome {
+        if let Ok(Some((before, after))) = outcome {
             // Until the next model call tells. What it told last also has the system prompt
             // and the tools.
             let rest = snap.context_tokens.unwrap_or(0).saturating_sub(before);
@@ -1780,11 +1892,11 @@ impl DaemonState {
     }
 
     /// Rolls thread `idx` back to right after message `message_id`'s turn.
-    fn rollback(&mut self, idx: usize, message_id: &str) -> std::result::Result<(), &'static str> {
+    fn rollback(&mut self, idx: usize, message_id: &str) -> std::result::Result<(), String> {
         let thread = &self.threads[idx];
         if thread.task.is_some() {
             return Err(
-                "Wait for the running turn to finish (or interrupt it) before rolling back",
+                "Wait for the running turn to finish (or interrupt it) before rolling back".into(),
             );
         }
         let end = thread.turn_end(message_id)?;
@@ -1794,7 +1906,9 @@ impl DaemonState {
         }
         let point = thread.rewind_point(end)?;
         let upto = thread.snapshot.messages[end].id.clone();
-        self.spawn_rewind(idx, point, upto, None)
+        let session_for = thread.snapshot.id.clone();
+        let kind = TaskKind::Rewind { upto, prompt: None };
+        self.spawn_fork(idx, Some(point), session_for, kind)
     }
 
     /// Edits prompt `replaces` of thread `idx`: rolls back to just before it, then runs
@@ -1804,10 +1918,12 @@ impl DaemonState {
         idx: usize,
         replaces: &str,
         prompt: UserPrompt,
-    ) -> std::result::Result<(), &'static str> {
+    ) -> std::result::Result<(), String> {
         let thread = &self.threads[idx];
         if thread.task.is_some() {
-            return Err("Wait for the running turn to finish (or interrupt it) before editing");
+            return Err(
+                "Wait for the running turn to finish (or interrupt it) before editing".into(),
+            );
         }
         let messages = &thread.snapshot.messages;
         let at = messages
@@ -1815,14 +1931,14 @@ impl DaemonState {
             .position(|m| m.id == replaces)
             .ok_or("Message not found")?;
         if messages[at].role != MessageRole::User || messages[at].from.is_some() {
-            return Err("Only your own messages can be edited");
+            return Err("Only your own messages can be edited".into());
         }
         let before = messages[..at]
             .iter()
             .rposition(|m| m.role == MessageRole::Assistant);
         let Some(end) = before else {
             if messages[..at].iter().any(|m| m.role == MessageRole::User) {
-                return Err(UNAVAILABLE_POINT);
+                return Err(UNAVAILABLE_POINT.into());
             }
             self.restart_thread(idx);
             self.start_turn(idx, prompt);
@@ -1830,46 +1946,10 @@ impl DaemonState {
         };
         let point = thread.rewind_point(end)?;
         let upto = messages[end].id.clone();
-        self.spawn_rewind(idx, point, upto, Some(prompt))
-    }
-
-    /// Starts forking thread `idx`'s session at `point`, to continue in place from right
-    /// after message `upto` (then running `prompt`, for an edit).
-    fn spawn_rewind(
-        &mut self,
-        idx: usize,
-        point: ForkRequest,
-        upto: String,
-        prompt: Option<UserPrompt>,
-    ) -> std::result::Result<(), &'static str> {
-        let thread = &self.threads[idx];
-        let Some(session) = thread.sessions.last().cloned() else {
-            return Err(UNAVAILABLE_POINT);
-        };
-        let runtime = self
-            .runtime_for(idx)
-            .map_err(|_| "Nanocode isn't available")?;
-        let id = self.next_task_id();
-        let (cancel_tx, _) = oneshot::channel();
-        let thread = &mut self.threads[idx];
-        let job = ForkJob {
-            runtime,
-            bound: thread.agent.take(),
-            session,
-            point,
-        };
-        thread.task = Some(RunningTask {
-            id,
-            started: Instant::now(),
-            kind: TaskKind::Rewind { upto, prompt },
-            cancel: Some(cancel_tx),
-            steering: Steering::default(),
-        });
-        let inbox = self.inbox.clone();
-        nanocode_executor::spawn(job.run(move |update| {
-            let _ = inbox.send(Inbox::Task(id, update));
-        }));
-        Ok(())
+        let session_for = thread.snapshot.id.clone();
+        let prompt = Some(prompt);
+        let kind = TaskKind::Rewind { upto, prompt };
+        self.spawn_fork(idx, Some(point), session_for, kind)
     }
 
     /// Moves thread `idx` onto its rewound session `fork` (dropping the one it was in, and
@@ -1878,13 +1958,13 @@ impl DaemonState {
         &mut self,
         idx: usize,
         source: Option<Box<BoundAgent>>,
-        fork: std::result::Result<Box<BoundAgent>, String>,
+        fork: std::result::Result<Forked, String>,
         upto: &str,
         prompt: Option<UserPrompt>,
     ) {
         let thread = &mut self.threads[idx];
-        let bound = match fork {
-            Ok(bound) => bound,
+        let fork = match fork {
+            Ok(fork) => fork,
             Err(message) => {
                 let thread_id = thread.snapshot.id.clone();
                 self.keep_agent(idx, source.map(|b| *b));
@@ -1898,21 +1978,33 @@ impl DaemonState {
         if let Some(source) = source {
             nanocode_executor::spawn(close_agent(source.agent));
         }
-        let session = bound.agent.session_id().to_owned();
-        let left = thread.sessions.pop();
-        self.forks.remove(&left);
-        thread.dropped.extend(left);
-        thread.sessions.push(session.clone());
-        thread.snapshot.nanocode_session_id = Some(session);
+        let mut agent = None;
+        let left = match fork {
+            Forked::Nanocode(bound) => {
+                let session = bound.agent.session_id().to_owned();
+                let left = thread.sessions.pop();
+                thread.dropped.extend(left.clone());
+                thread.sessions.push(session.clone());
+                thread.snapshot.nanocode_session_id = Some(session);
+                agent = Some(*bound);
+                left
+            }
+            Forked::Antigravity(session) => thread.antigravity.replace(session),
+        };
         thread.snapshot.context_tokens = None;
         thread.snapshot.subagents.clear();
         if let Some(end) = thread.snapshot.messages.iter().position(|m| m.id == upto) {
             thread.truncate_after(end);
         }
         thread.snapshot.status = ThreadStatus::Idle;
-        self.keep_agent(idx, Some(*bound));
+        let antigravity = thread.antigravity.is_some();
+        self.keep_agent(idx, agent);
         self.save_fork(idx);
         self.save_thread(idx);
+        self.forks.remove(&left);
+        if antigravity {
+            self.close_antigravity(left.as_deref());
+        }
         self.broadcast_thread(idx);
         if let Some(prompt) = prompt {
             self.start_turn(idx, prompt);
@@ -1955,9 +2047,14 @@ impl DaemonState {
             return;
         }
         let snap = &thread.snapshot;
+        let points = thread.turns.iter().filter_map(|(id, point)| match point {
+            Point::Antigravity(message) => Some((id.clone(), message.clone())),
+            Point::Nanocode(_) => None,
+        });
         let kept = Kept {
             messages: snap.messages.clone(),
             covers,
+            points: points.collect(),
         };
         let session = thread.antigravity.as_ref();
         if let Some(session) = session.or(snap.nanocode_session_id.as_ref())
@@ -2013,7 +2110,7 @@ impl DaemonState {
         src_idx: usize,
         id: String,
         title: Option<String>,
-        bound: Option<BoundAgent>,
+        fork: Option<Forked>,
         upto: Option<&str>,
     ) {
         let source = &self.threads[src_idx];
@@ -2052,6 +2149,11 @@ impl DaemonState {
                 (derived.unwrap_or_default(), TitleKind::Generated)
             }
         };
+        let (bound, antigravity) = match fork {
+            Some(Forked::Nanocode(bound)) => (Some(*bound), None),
+            Some(Forked::Antigravity(session)) => (None, Some(session)),
+            None => (None, None),
+        };
         let session = bound.as_ref().map(|b| b.agent.session_id().to_owned());
         let snapshot = ThreadSnapshot {
             id,
@@ -2074,6 +2176,7 @@ impl DaemonState {
         };
         let mut record = ThreadRecord::new(snapshot, kind);
         record.sessions.extend(session);
+        record.antigravity = antigravity;
         record.turns = turns;
         self.threads.insert(0, record);
         self.keep_agent(0, bound);
@@ -2198,18 +2301,20 @@ impl DaemonState {
     fn load_antigravity_history(&self, thread_id: String, session: String) {
         let (forks, inbox) = (self.forks.clone(), self.inbox.clone());
         nanocode_executor::spawn_blocking(move || {
-            let messages = forks.messages(&session).map_or_else(
+            let (messages, points) = forks.messages(&session).map_or_else(
                 || {
                     let text = "JARVIS's copy of this thread's messages is missing. \
                                 Antigravity still has the conversation.";
                     let (id, role) = (replay_id(&session, 0), MessageRole::System);
-                    vec![ChatMessage::new(id, role, text.to_owned())]
+                    let message = ChatMessage::new(id, role, text.to_owned());
+                    (vec![message], BTreeMap::new())
                 },
-                |kept| kept.messages,
+                |kept| (kept.messages, kept.points),
             );
             let _ = inbox.send(Inbox::History {
                 thread_id,
                 messages: Ok(messages),
+                points,
             });
         });
     }
@@ -2241,6 +2346,7 @@ impl DaemonState {
                         let _ = inbox.send(Inbox::History {
                             thread_id,
                             messages,
+                            points: BTreeMap::new(),
                         });
                         return;
                     }
@@ -2291,6 +2397,7 @@ impl DaemonState {
             let _ = inbox.send(Inbox::History {
                 thread_id,
                 messages: Ok(messages),
+                points: BTreeMap::new(),
             });
         });
     }
@@ -2300,6 +2407,7 @@ impl DaemonState {
         &mut self,
         thread_id: &str,
         messages: std::result::Result<Vec<ChatMessage>, String>,
+        points: BTreeMap<String, String>,
     ) {
         let Some(idx) = self.thread_index(thread_id) else {
             return;
@@ -2320,6 +2428,9 @@ impl DaemonState {
                     self.name_thread(part);
                 }
                 let thread = &mut self.threads[idx];
+                let points = points.into_iter();
+                let points = points.map(|(id, message)| (id, Point::Antigravity(message)));
+                thread.turns.extend(points);
                 let gained = !thread.snapshot.messages.is_empty();
                 thread.snapshot.messages.splice(0..0, messages);
                 if std::mem::take(&mut thread.history_pending) && gained {
@@ -2378,25 +2489,21 @@ impl DaemonState {
 
     /// Runs an Antigravity turn as its own task, which reports back like a Nanocode one.
     fn spawn_antigravity_turn(&mut self, idx: usize, prompt: UserPrompt) {
-        let Some(Antigravity { acp, setup, .. }) = &self.antigravity else {
-            return self.settle(idx, Err("Antigravity isn't available".to_owned()), None);
+        let conversation = match self.conversation(idx) {
+            Ok(conversation) => conversation,
+            Err(err) => return self.settle(idx, Err(err), None),
         };
-        let (acp, setup) = (acp.clone(), setup.clone());
         let text = prompt.agent_text();
         let harness = HarnessKind::Antigravity;
         let prompt = self.attachments.prompt(&text, &prompt.attachments, harness);
         let id = self.next_task_id();
         let (task, cancel, steers) = RunningTask::turn(id);
+        let recap = self.recap(idx);
         let thread = &mut self.threads[idx];
         let turn = AntigravityTurn {
-            acp,
-            setup,
-            thread: thread.snapshot.id.clone(),
-            session: thread.antigravity.clone(),
-            workspace: thread.workspace(),
-            model: thread.snapshot.model.clone(),
-            effort: thread.snapshot.effort,
+            conversation,
             prompt,
+            recap,
             steers,
             cancel,
         };
@@ -2409,6 +2516,14 @@ impl DaemonState {
         nanocode_executor::spawn(turn.run(move |update| {
             let _ = inbox.send(Inbox::Task(id, update));
         }));
+    }
+
+    /// What thread `idx` said before the prompt and the reply that its turn starts with, for a
+    /// session that doesn't have it. `None` when it's the thread's first conversation.
+    fn recap(&self, idx: usize) -> Option<String> {
+        let thread = &self.threads[idx];
+        let (before, _) = thread.snapshot.messages.split_last_chunk::<2>()?;
+        thread.started().then(|| threads::recap(before)).flatten()
     }
 
     /// Keeps thread `idx`'s agent between tasks, watched for turns Nanocode starts itself.
@@ -2522,6 +2637,9 @@ impl DaemonState {
         };
         let id = self.next_task_id();
         let (task, cancel, steers) = RunningTask::turn(id);
+        // Nanocode carries its own conversations on.
+        let recap = self.threads[idx].antigravity.is_some();
+        let recap = recap.then(|| self.recap(idx)).flatten();
         let thread = &mut self.threads[idx];
         let job = TurnJob {
             runtime,
@@ -2534,6 +2652,7 @@ impl DaemonState {
                 selection,
             },
             prompt,
+            recap,
             title: thread.session_title(),
             cancel,
             steers,
@@ -2647,9 +2766,9 @@ impl DaemonState {
                 thread.starting = None;
                 if let Some(msg) = thread.snapshot.messages.last_mut().filter(|m| m.streaming) {
                     msg.interrupted = interrupted;
-                    if let Some(result) = checkpoint {
+                    if let Some(point) = checkpoint {
                         msg.rewind_point = true;
-                        thread.turns.insert(msg.id.clone(), *result);
+                        thread.turns.insert(msg.id.clone(), point);
                     }
                 }
                 let task = thread.task.take();
@@ -2668,7 +2787,10 @@ impl DaemonState {
                     }
                 }
                 let harness = thread.snapshot.harness;
-                self.keep_agent(idx, bound.map(|b| *b));
+                // Antigravity's turns leave alone the agent the thread may still have.
+                if self.threads[idx].agent.is_none() {
+                    self.keep_agent(idx, bound.map(|b| *b));
+                }
                 // A turn spends the subscription's allowance: show what's left.
                 self.settle(idx, outcome, started);
                 self.keep_covered(idx);
@@ -2682,6 +2804,9 @@ impl DaemonState {
                 self.keep_agent(idx, bound.map(|b| *b));
                 self.compacted(idx, outcome);
                 self.keep_covered(idx);
+                if self.threads[idx].antigravity.is_some() {
+                    self.keep_messages(idx, 0);
+                }
                 self.save_thread(idx);
                 self.run_queued(idx);
             }
@@ -2706,8 +2831,8 @@ impl DaemonState {
                 // The fork copies the source's messages before prompts queued during the
                 // fork start there: the fork's session never saw them.
                 match fork {
-                    Ok(bound) => {
-                        self.add_fork(idx, new_thread_id, title, Some(*bound), upto.as_deref());
+                    Ok(fork) => {
+                        self.add_fork(idx, new_thread_id, title, Some(fork), upto.as_deref());
                     }
                     Err(message) => self.clients.broadcast(&ServerEvent::Error {
                         thread_id: Some(source_id.clone()),
@@ -2752,18 +2877,21 @@ impl DaemonState {
             return;
         }
         thread.sessions.push(session.clone());
+        let left = thread.antigravity.take();
         // A new conversation (another harness, or a restart without the old context) can't
         // fork from the old one's turns.
-        if matches!(
-            change,
-            SessionChange::Switched | SessionChange::Restarted(_)
-        ) {
-            thread.turns.clear();
-            for msg in &mut thread.snapshot.messages {
-                msg.rewind_point = false;
-            }
+        if left.is_some()
+            || matches!(
+                change,
+                SessionChange::Switched | SessionChange::Restarted(_)
+            )
+        {
+            thread.forget_turns();
         }
         let snap = &mut thread.snapshot;
+        if left.is_some() {
+            snap.context_tokens = None;
+        }
         snap.nanocode_session_id = Some(session);
         let label = format!(
             "{} · {}",
@@ -2775,6 +2903,7 @@ impl DaemonState {
             SessionChange::Restarted(reason) => Some(format!(
                 "{reason}. This turn starts a new {label} session without the earlier context."
             )),
+            SessionChange::Spawned if left.is_some() => Some(recap_notice(&label)),
             SessionChange::Spawned | SessionChange::Reopened => None,
         };
         if let Some(note) = note {
@@ -2782,26 +2911,57 @@ impl DaemonState {
             self.note_before_turn(idx, note);
         }
         self.save_thread(idx);
+        if left.is_some() {
+            self.keep_before_turn(idx);
+            self.forks.remove(&left);
+            self.close_antigravity(left.as_deref());
+        }
+    }
+
+    /// Keeps what thread `idx` shows before the running turn: the new session's transcript
+    /// starts there.
+    fn keep_before_turn(&mut self, idx: usize) {
+        let messages = &mut self.threads[idx].snapshot.messages;
+        let turn = messages.split_off(messages.len().saturating_sub(2));
+        self.keep_messages(idx, 0);
+        self.threads[idx].snapshot.messages.extend(turn);
     }
 
     /// Records that thread `idx` is in `session` of Antigravity's now, with a notice if it had
-    /// another, whose conversation is gone.
+    /// another conversation: one that's gone, or a Nanocode one.
     fn record_antigravity_session(&mut self, idx: usize, session: String) {
         let thread = &mut self.threads[idx];
         let gone = thread.antigravity.replace(session);
-        if gone.is_some() {
-            thread.snapshot.context_tokens = None;
-            self.note_before_turn(
-                idx,
+        let left = std::mem::take(&mut thread.sessions);
+        let note = if gone.is_some() {
+            Some(
                 "Antigravity doesn't have this conversation any more. This turn starts a new \
-                 one, without the earlier context."
+                 one, with a recap of this thread's latest messages."
                     .to_owned(),
-            );
+            )
+        } else if !left.is_empty() {
+            let snap = &thread.snapshot;
+            let model = model_name(&self.models, snap.harness, &snap.model);
+            Some(recap_notice(&format!("{} · {model}", snap.harness.label())))
+        } else {
+            None
+        };
+        if let Some(bound) = thread.agent.take() {
+            nanocode_executor::spawn(close_agent(bound.agent));
+        }
+        thread.handle = None;
+        thread.dropped.extend(left.iter().cloned());
+        thread.snapshot.nanocode_session_id = None;
+        if let Some(note) = note {
+            thread.forget_turns();
+            thread.snapshot.subagents.clear();
+            thread.snapshot.context_tokens = None;
+            self.note_before_turn(idx, note);
         }
         self.save_thread(idx);
         self.keep_messages(idx, 0);
         // Only now that its messages are kept with the new session.
-        self.forks.remove(&gone);
+        self.forks.remove(gone.iter().chain(&left));
     }
 
     /// Shows `note` before the running turn's prompt and reply.
@@ -3306,54 +3466,207 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn antigravity_threads_stay_in_antigravity() {
-        let mut state = daemon(Registry::default(), Vec::new());
-        let id = create(&mut state, Some("claude-opus-5-5"));
+    /// `state` with a model of Antigravity's, and an `agy` that isn't there.
+    fn with_antigravity(state: &mut DaemonState) {
         let offered = ModelEntry {
             harness: HarnessKind::Antigravity,
             id: "gemini-4-neon".into(),
             ..state.models[0].clone()
         };
         state.models.push(offered);
-        let pick = |state: &mut DaemonState, harness, model: &str| {
-            state.handle_request(
-                0,
-                ClientRequest::SetModel {
-                    thread_id: id.clone(),
-                    harness,
-                    model: model.into(),
-                },
-            );
-            state.threads[0].snapshot.harness
+        state.antigravity = Some(Antigravity {
+            acp: Acp::new(|| std::process::Command::new("/nonexistent/agy")),
+            setup: Setup {
+                instructions: "".into(),
+                threads: None,
+            },
+            cache: state.forks.dir().join("antigravity.json"),
+            fetch: Fetch::default(),
+        });
+    }
+
+    fn pick(state: &mut DaemonState, harness: HarnessKind, model: &str) -> HarnessKind {
+        let request = ClientRequest::SetModel {
+            thread_id: state.threads[0].snapshot.id.clone(),
+            harness,
+            model: model.into(),
         };
+        state.handle_request(0, request);
+        state.threads[0].snapshot.harness
+    }
+
+    /// Prompts thread 0, whose turn becomes task `task` without running.
+    fn start(state: &mut DaemonState, task: u64, text: &str) {
+        let user = ChatMessage::new(new_id(), MessageRole::User, text.into());
+        let thread = &mut state.threads[0];
+        thread.snapshot.messages.push(user);
+        thread.begin_reply();
+        thread.task = Some(RunningTask::turn(task).0);
+    }
+
+    fn end(state: &mut DaemonState, task: u64, said: &str) {
+        let finished = TaskUpdate::TurnFinished {
+            bound: None,
+            outcome: Ok(said.into()),
+            interrupted: false,
+            checkpoint: None,
+        };
+        state.handle_task_update(task, finished);
+    }
+
+    #[test]
+    fn a_thread_moves_to_antigravity_with_a_recap() {
+        let mut state = daemon(Registry::default(), Vec::new());
+        let (id, _) = two_turns(&mut state);
+        with_antigravity(&mut state);
         let (claude, agy) = (HarnessKind::Claude, HarnessKind::Antigravity);
-        // Free until the thread has a conversation somewhere.
+        // Picking it alone changes nothing yet, but not during a turn.
         assert_eq!(pick(&mut state, agy, "gemini-4-neon"), agy);
         assert_eq!(pick(&mut state, claude, "claude-opus-5-5"), claude);
-        state.threads[0].sessions.push(id.clone());
+        assert_eq!(state.threads[0].sessions, ["s1"]);
+        state.threads[0].task = Some(RunningTask::turn(6).0);
         assert_eq!(pick(&mut state, agy, "gemini-4-neon"), claude);
-        state.threads[0].sessions.clear();
+        state.threads[0].task = None;
         assert_eq!(pick(&mut state, agy, "gemini-4-neon"), agy);
 
-        // Its session comes with its first turn.
-        let (task, _cancel, _) = RunningTask::turn(7);
-        state.threads[0].task = Some(task);
+        // A new session that doesn't start leaves the old one as it was.
+        start(&mut state, 6, "third");
+        let failed = TaskUpdate::TurnFinished {
+            bound: None,
+            outcome: Err("`agy` isn't there".into()),
+            interrupted: false,
+            checkpoint: None,
+        };
+        state.handle_task_update(6, failed);
+        let thread = &mut state.threads[0];
+        assert_eq!((thread.antigravity.as_ref(), thread.turns.len()), (None, 2));
+        assert_eq!(thread.sessions, ["s1"]);
+        thread.snapshot.messages.truncate(4);
+
+        start(&mut state, 7, "third");
+        let recap = state.recap(0).unwrap();
+        assert!(recap.contains("first") && recap.contains("two"), "{recap}");
+        assert!(!recap.contains("third"), "the prompt itself: {recap}");
         state.handle_task_update(7, TaskUpdate::Antigravity("agy-1".into()));
-        state.threads[0].task = None;
-        assert_eq!(state.threads[0].antigravity.as_deref(), Some("agy-1"));
-        assert_eq!(pick(&mut state, claude, "claude-opus-5-5"), agy);
-        assert!(state.compact_thread(0, None).is_err());
-        let back = state.threads[0].rewind_point(0).unwrap_err();
-        assert!(back.contains("Antigravity"), "{back}");
-        state.fork_thread(0, id.clone(), new_id(), None, None);
-        assert_eq!(state.threads.len(), 1, "no fork without its conversation");
-        assert!(state.threads[0].task.is_none());
-        state.restart_thread(0);
-        assert_eq!(state.threads[0].antigravity, None);
+        end(&mut state, 7, "three");
+        let thread = &state.threads[0];
+        assert_eq!(thread.antigravity.as_deref(), Some("agy-1"));
+        assert!(thread.sessions.is_empty() && thread.turns.is_empty());
+        assert_eq!(thread.dropped, ["s1"], "it isn't a thread of its own now");
+        assert!(!thread.snapshot.messages[1].rewind_point);
+        let notice = &thread.snapshot.messages[4];
+        assert!(
+            notice.content.contains("starts with a recap"),
+            "{}",
+            notice.content
+        );
         let entry = &state.registry.threads[&id];
-        assert_eq!(entry.antigravity, None, "not the dropped session's thread");
+        assert_eq!(entry.antigravity.as_deref(), Some("agy-1"));
+        assert_eq!(state.forks.messages("agy-1").unwrap().messages.len(), 7);
+        let _ = std::fs::remove_dir_all(state.forks.dir());
+    }
+
+    #[test]
+    fn a_thread_that_leaves_antigravity_keeps_what_it_showed() {
+        let mut state = daemon(Registry::default(), Vec::new());
+        let _id = antigravity_turn(&mut state);
+        end(&mut state, 7, "It's full.");
+        with_antigravity(&mut state);
+        assert_eq!(
+            pick(&mut state, HarnessKind::Claude, "claude-opus-5-5"),
+            HarnessKind::Claude
+        );
+        start(&mut state, 8, "Boil it");
+        assert!(state.recap(0).unwrap().contains("It's full."));
+        assert!(matches!(state.threads[0].plan(), AgentPlan::Spawn(_)));
+        state.record_session(0, "s-1".into(), SessionChange::Spawned);
+        let thread = &state.threads[0];
+        assert_eq!(
+            (thread.antigravity.as_ref(), &thread.sessions[..]),
+            (None, &["s-1".into()][..])
+        );
+        // Nanocode's transcript has the rest.
+        let kept = state.forks.messages("s-1").unwrap();
+        assert_eq!((kept.messages.len(), kept.covers), (3, 0));
+        assert!(kept.messages[2].content.contains("recap"));
+        assert_eq!(thread.snapshot.messages.len(), 5);
         assert_eq!(state.forks.messages("agy-1"), None);
+        assert_eq!(
+            state.registry.threads[&thread.snapshot.id].antigravity,
+            None
+        );
+        let _ = std::fs::remove_dir_all(state.forks.dir());
+    }
+
+    #[test]
+    fn antigravity_threads_fork_and_go_back() {
+        let mut state = daemon(Registry::default(), Vec::new());
+        let id = antigravity_turn(&mut state);
+        let finish = |state: &mut DaemonState, task, at: Option<&str>| {
+            let finished = TaskUpdate::TurnFinished {
+                bound: None,
+                outcome: Ok("Done".into()),
+                interrupted: false,
+                checkpoint: at.map(|at| Point::Antigravity(at.into())),
+            };
+            state.handle_task_update(task, finished);
+        };
+        finish(&mut state, 7, Some("step-1"));
+        for (task, at) in [(8, Some("step-3")), (9, None)] {
+            start(&mut state, task, "More");
+            finish(&mut state, task, at);
+        }
+        let ids: Vec<_> = state.threads[0]
+            .snapshot
+            .messages
+            .iter()
+            .map(|m| m.id.clone())
+            .collect();
+        let error = state.threads[0].rewind_point(5).err().unwrap();
+        assert!(error.contains("said something"), "{error}");
+        let forked = |session: &str| TaskUpdate::ForkFinished {
+            source: None,
+            fork: Ok(Forked::Antigravity(session.into())),
+        };
+
+        let task = |state: &mut DaemonState, kind| {
+            state.threads[0].task = Some(RunningTask {
+                kind,
+                ..RunningTask::turn(10).0
+            });
+        };
+        let kind = TaskKind::Fork {
+            new_thread_id: "fork".into(),
+            title: None,
+            upto: Some(ids[3].clone()),
+        };
+        task(&mut state, kind);
+        state.handle_task_update(10, forked("agy-2"));
+        let fork = &state.threads[0];
+        assert_eq!(fork.antigravity.as_deref(), Some("agy-2"));
+        assert_eq!(fork.snapshot.messages.len(), 5, "two turns and the notice");
+        assert_eq!(state.forks.messages("agy-2").unwrap().points.len(), 2);
+        assert!(matches!(fork.rewind_point(1), Ok(Point::Antigravity(at)) if at == "step-1"));
+
+        // Back in the source, which goes on in a fork of its own conversation.
+        state.threads.swap(0, 1);
+        assert_eq!(state.threads[0].snapshot.id, id);
+        let kind = TaskKind::Rewind {
+            upto: ids[1].clone(),
+            prompt: None,
+        };
+        task(&mut state, kind);
+        state.handle_task_update(10, forked("agy-3"));
+        let thread = &state.threads[0];
+        assert_eq!(thread.antigravity.as_deref(), Some("agy-3"));
+        assert_eq!(thread.snapshot.messages.len(), 2);
+        assert!(thread.rewind_point(1).is_ok());
+        assert_eq!(state.forks.messages("agy-1"), None);
+        assert_eq!(state.forks.messages("agy-3").unwrap().points.len(), 1);
+        assert_eq!(
+            state.registry.threads[&id].antigravity.as_deref(),
+            Some("agy-3")
+        );
         let _ = std::fs::remove_dir_all(state.forks.dir());
     }
 
@@ -3408,7 +3721,7 @@ mod tests {
             bound: None,
             outcome: Ok(String::new()),
             interrupted: false,
-            checkpoint: None,
+            checkpoint: Some(Point::Antigravity("step-1".into())),
         };
         state.handle_task_update(7, finished);
         let mut again = restarted(&state);
@@ -3418,10 +3731,17 @@ mod tests {
         // A turn that starts before the history arrives doesn't replace it.
         prompt(&mut again, &id, "Now boil it");
         assert_eq!(history(&again).len(), 2);
-        let kept = history(&again);
-        again.show_history(&id, Ok(kept));
+        let kept = again.forks.messages("agy-1").unwrap();
+        again.show_history(&id, Ok(kept.messages), kept.points);
         let said: Vec<_> = history(&again).into_iter().map(|m| m.content).collect();
         assert_eq!(said, ["Fill the kettle", "It's full.", "Now boil it", ""]);
+        // Its turns can still be gone back to.
+        let reply = &again.threads[0].snapshot.messages[1];
+        assert!(reply.rewind_point);
+        assert!(matches!(
+            again.threads[0].rewind_point(1),
+            Ok(Point::Antigravity(at)) if at == "step-1"
+        ));
 
         // Its conversation turned out to be deleted.
         let (task, _cancel, _) = RunningTask::turn(8);
@@ -3429,7 +3749,9 @@ mod tests {
         again.handle_task_update(8, TaskUpdate::Antigravity("agy-2".into()));
         let messages = &again.threads[0].snapshot.messages;
         assert_eq!(messages[2].role, MessageRole::System);
-        assert!(messages[2].content.contains("without the earlier context"));
+        assert!(messages[2].content.contains("with a recap"));
+        assert!(!messages[1].rewind_point, "the new one doesn't have it");
+        assert!(again.threads[0].rewind_point(1).is_err());
         assert_eq!(again.forks.messages("agy-1"), None);
         assert_eq!(again.forks.messages("agy-2").unwrap().messages.len(), 5);
 
@@ -3521,9 +3843,9 @@ mod tests {
     }
 
     /// A turn result to go back to (without a real session behind it).
-    fn point() -> ForkRequest {
+    fn point() -> Point {
         let result = nanocode::TurnResult::from_backend(None, String::new(), None, None);
-        ForkRequest::at_turn(&result)
+        Point::Nanocode(Box::new(ForkRequest::at_turn(&result)))
     }
 
     /// A thread with two finished turns jarvisd ran: `[first, one, second, two]`, both
@@ -3571,7 +3893,7 @@ mod tests {
                 bound: None,
                 outcome: Ok("done".into()),
                 interrupted: false,
-                checkpoint: Some(Box::new(point())),
+                checkpoint: Some(point()),
             },
         );
         let thread = &state.threads[0];
@@ -3607,10 +3929,10 @@ mod tests {
 
         // A turn from before a restart (no result kept) can't be gone back to.
         state.threads[0].turns.remove(&ids[1]);
-        assert_eq!(state.rollback(0, &ids[0]), Err(UNAVAILABLE_POINT));
+        assert_eq!(state.rollback(0, &ids[0]), Err(UNAVAILABLE_POINT.into()));
         assert_eq!(
             state.edit_prompt(0, &ids[2], "x".into()),
-            Err(UNAVAILABLE_POINT)
+            Err(UNAVAILABLE_POINT.into())
         );
         assert!(
             state.edit_prompt(0, &ids[1], "x".into()).is_err(),
@@ -3819,7 +4141,7 @@ mod tests {
         let mut state = daemon(Registry::default(), Vec::new());
         let _stopped = compacting(&mut state);
         state.handle_task_update(7, TaskUpdate::Covered(2));
-        let outcome = Ok((70_000, 5_000));
+        let outcome = Ok(Some((70_000, 5_000)));
         let bound = None;
         state.handle_task_update(7, TaskUpdate::CompactFinished { bound, outcome });
         let thread = &state.threads[0];
@@ -4666,7 +4988,7 @@ mod tests {
             said(MessageRole::User, ""),
             said(MessageRole::Assistant, "a red square"),
         ];
-        restarted.show_history(&id, Ok(history));
+        restarted.show_history(&id, Ok(history), BTreeMap::new());
         let messages = &restarted.threads[0].snapshot.messages;
         assert!(messages[0].attachments.is_empty());
         assert_eq!(messages[2].attachments, std::slice::from_ref(&sent));
@@ -4777,7 +5099,7 @@ mod tests {
             "claude-opus-5-5",
             id,
         );
-        state.show_history(id, Ok(history));
+        state.show_history(id, Ok(history), BTreeMap::new());
         let contents: Vec<_> = state.threads[0]
             .snapshot
             .messages

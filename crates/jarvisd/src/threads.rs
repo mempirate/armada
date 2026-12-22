@@ -30,6 +30,8 @@ pub(crate) const MAX_HOPS: u32 = 10;
 pub(crate) const STOPPING: &str = "JARVIS is shutting down";
 /// The most text `read_thread` returns, in bytes.
 const READ_LIMIT: usize = 20_000;
+/// How much of a thread a recap tells, in bytes.
+const RECAP_LIMIT: usize = 24_000;
 /// The longest message `message_thread` takes, in bytes.
 const MESSAGE_LIMIT: usize = 64 * 1024;
 
@@ -260,25 +262,7 @@ fn state(thread: &ThreadSnapshot) -> &'static str {
 pub(crate) fn read(thread: &ThreadSnapshot, before: Option<usize>) -> String {
     let count = thread.messages.len();
     let end = before.map_or(count, |before| before.saturating_sub(1).min(count));
-    let mut shown = Vec::new();
-    let mut size = 0;
-    for (at, message) in thread.messages[..end].iter().enumerate().rev() {
-        let mut text = format!("#{} {}", at + 1, describe(message));
-        if text.len() > READ_LIMIT {
-            // The end of a long message has its conclusion.
-            let mut cut = text.len() - READ_LIMIT;
-            while !text.is_char_boundary(cut) {
-                cut += 1;
-            }
-            text = format!("#{} (its end) …{}", at + 1, &text[cut..]);
-        }
-        size += text.len();
-        if size > READ_LIMIT && !shown.is_empty() {
-            break;
-        }
-        shown.push(text);
-    }
-    shown.reverse();
+    let shown = latest(thread.messages[..end].iter().enumerate(), READ_LIMIT);
     let first = end + 1 - shown.len();
     let state = state(thread);
     let mut text = format!("Thread \"{}\", {state}, {count} messages.\n", thread.title);
@@ -292,6 +276,56 @@ pub(crate) fn read(thread: &ThreadSnapshot, before: Option<usize>) -> String {
         let _ = write!(text, "\n{message}\n");
     }
     text
+}
+
+/// The latest of the numbered `messages` that fit in `limit` bytes, at least one, oldest first.
+fn latest<'a>(
+    messages: impl DoubleEndedIterator<Item = (usize, &'a ChatMessage)>,
+    limit: usize,
+) -> Vec<String> {
+    let mut shown = Vec::new();
+    let mut size = 0;
+    for (at, message) in messages.rev() {
+        let mut text = format!("#{} {}", at + 1, describe(message));
+        if text.len() > limit {
+            // The end of a long message has its conclusion.
+            let mut cut = text.len() - limit;
+            while !text.is_char_boundary(cut) {
+                cut += 1;
+            }
+            text = format!("#{} (its end) …{}", at + 1, &text[cut..]);
+        }
+        size += text.len();
+        if size > limit && !shown.is_empty() {
+            break;
+        }
+        shown.push(text);
+    }
+    shown.reverse();
+    shown
+}
+
+/// Tells an agent what `messages` said, which it wasn't there for: the thread moves to it from
+/// a harness whose sessions it can't continue. `None` when nothing was said.
+pub(crate) fn recap(messages: &[ChatMessage]) -> Option<String> {
+    let said = |m: &&ChatMessage| matches!(m.role, MessageRole::User | MessageRole::Assistant);
+    let said: Vec<_> = messages.iter().filter(said).enumerate().collect();
+    let count = said.len();
+    let shown = latest(said.into_iter(), RECAP_LIMIT);
+    if shown.is_empty() {
+        return None;
+    }
+    let earlier = match count - shown.len() {
+        0 => String::new(),
+        left => format!(" The {left} before them are left out."),
+    };
+    Some(format!(
+        "<conversation_so_far>\n{}\n</conversation_so_far>\n\
+         This conversation was with another agent until now, and you take over from it. Above are \
+         its latest messages, without what tools returned.{earlier} Files may have changed \
+         since. Go on from there with the user's next message.",
+        shown.join("\n\n")
+    ))
 }
 
 fn describe(message: &ChatMessage) -> String {
@@ -371,6 +405,31 @@ pub(crate) fn received(text: &str) -> Option<(ThreadRef, &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_recap_has_the_latest_of_what_was_said() {
+        let message = |role, text: &str| ChatMessage::new("m".into(), role, text.into());
+        assert_eq!(recap(&[message(MessageRole::System, "Forked")]), None);
+        let mut messages = vec![
+            message(MessageRole::User, "Name a fruit"),
+            message(MessageRole::System, "Switched"),
+            message(MessageRole::Assistant, "PLUM"),
+        ];
+        let all = recap(&messages).unwrap();
+        assert!(
+            all.contains("#1 User:\nName a fruit\n\n#2 Agent:\nPLUM\n</"),
+            "{all}"
+        );
+        assert!(
+            !all.contains("Switched") && !all.contains("left out"),
+            "{all}"
+        );
+
+        messages.push(message(MessageRole::User, &"é".repeat(RECAP_LIMIT)));
+        let cut = recap(&messages).unwrap();
+        assert!(cut.len() < RECAP_LIMIT + 700, "{}", cut.len());
+        assert!(!cut.contains("PLUM") && cut.contains("The 2 before them are left out."));
+    }
 
     #[test]
     fn a_delivered_message_tells_who_sent_it() {

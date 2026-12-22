@@ -339,6 +339,21 @@ async fn build_runtime(
         .await?)
 }
 
+/// Where a session can be forked from, right after one of its turns.
+#[derive(Clone)]
+pub(crate) enum Point {
+    Nanocode(Box<ForkRequest>),
+    /// The id of the turn's last message in Antigravity.
+    Antigravity(String),
+}
+
+/// A session that was just forked.
+pub(crate) enum Forked {
+    Nanocode(Box<BoundAgent>),
+    /// Its id in Antigravity.
+    Antigravity(String),
+}
+
 pub(crate) enum TaskUpdate {
     Event(TurnEvent),
     Notice(String),
@@ -367,21 +382,21 @@ pub(crate) enum TaskUpdate {
         bound: Option<Box<BoundAgent>>,
         outcome: Result<String, String>,
         interrupted: bool,
-        checkpoint: Option<Box<ForkRequest>>,
+        checkpoint: Option<Point>,
     },
     /// `source` is the forked thread's agent, handed back.
     ForkFinished {
         source: Option<Box<BoundAgent>>,
-        fork: Result<Box<BoundAgent>, String>,
+        fork: Result<Forked, String>,
     },
     /// The task's session was compacted, or prompted out of sight: the first so many items of
     /// its transcript are covered by what the thread shows once the task ends.
     Covered(usize),
-    /// `outcome` is about how many tokens the conversation took before and takes now, or an
-    /// error ready to show; `Err(None)` when the user stopped it.
+    /// `outcome` is about how many tokens the conversation took before and takes now, if
+    /// that's known, or an error ready to show; `Err(None)` when the user stopped it.
     CompactFinished {
         bound: Option<Box<BoundAgent>>,
-        outcome: Result<(u64, u64), Option<String>>,
+        outcome: Result<Option<(u64, u64)>, Option<String>>,
     },
     /// The turn couldn't take steer `id` (it was ending): it runs after the turn instead.
     SteerRefused(String),
@@ -404,7 +419,11 @@ impl TaskUpdate {
             }
             Self::ForkFinished { source, fork } => source
                 .iter()
-                .chain(fork.as_ref().ok())
+                .chain(match fork {
+                    Ok(Forked::Nanocode(fork)) => Some(fork),
+                    // The registry keeps apart whose sessions Antigravity's are.
+                    Ok(Forked::Antigravity(_)) | Err(_) => None,
+                })
                 .map(|b| bound(b))
                 .collect(),
             Self::Starting(session) => vec![session.clone()],
@@ -431,7 +450,10 @@ impl TaskUpdate {
     pub(crate) fn release(self) {
         let agents = match self {
             Self::TurnFinished { bound, .. } | Self::CompactFinished { bound, .. } => vec![bound],
-            Self::ForkFinished { source, fork } => vec![source, fork.ok()],
+            Self::ForkFinished { source, fork } => match fork {
+                Ok(Forked::Nanocode(fork)) => vec![source, Some(fork)],
+                Ok(Forked::Antigravity(_)) | Err(_) => vec![source],
+            },
             Self::Event(_)
             | Self::Notice(_)
             | Self::Covered(_)
@@ -503,6 +525,8 @@ pub(crate) struct TurnJob {
     pub(crate) bound: Option<IdleAgent>,
     pub(crate) target: Target,
     pub(crate) prompt: nanocode::backend::Prompt,
+    /// What the thread said before, for the session it starts after one in Antigravity.
+    pub(crate) recap: Option<String>,
     /// The thread's title, saved to any session the turn opens or starts.
     pub(crate) title: Option<SessionTitle>,
     /// Resolves with `()` to interrupt the turn, or with an error when the thread is closed.
@@ -520,6 +544,7 @@ impl TurnJob {
             bound,
             target,
             prompt,
+            recap,
             title,
             mut cancel,
             mut steers,
@@ -569,6 +594,14 @@ impl TurnJob {
         if bound.catch_up() {
             send(TaskUpdate::Yielded);
             return follow(&handle, bound, cancel, steers, send).await;
+        }
+
+        // Claude gets it with the prompt, Codex before it.
+        if let Some(recap) = recap
+            && let Err(err) = bound.agent.append_developer_message(recap).await
+        {
+            let err = format!("Could not pass the conversation on: {err}");
+            return finish(Some(bound), Err(err));
         }
 
         // A request id and an acknowledged prompt, as the Nanocode CLI sends them: with them,
@@ -649,7 +682,7 @@ impl TurnJob {
                 let checkpoint = result
                     .boundary()
                     .is_some()
-                    .then(|| Box::new(ForkRequest::at_turn(&result)));
+                    .then(|| Point::Nanocode(Box::new(ForkRequest::at_turn(&result))));
                 (Ok(result.final_message().to_owned()), checkpoint)
             }
             Err(err) => (Err(format!("Nanocode turn failed: {err}")), None),
@@ -773,7 +806,7 @@ pub(crate) async fn follow(
     // another one started.
     let checkpoint = if outcome.is_ok() && bound.agent.turn_controls().is_empty() {
         let point = bound.agent.checkpoint().await.ok();
-        point.map(|point| Box::new(ForkRequest::at(point)))
+        point.map(|point| Point::Nanocode(Box::new(ForkRequest::at(point))))
     } else {
         None
     };
@@ -902,14 +935,14 @@ impl ForkJob {
         };
         let fork = fork
             .map(|(agent, events)| {
-                Box::new(BoundAgent {
+                Forked::Nanocode(Box::new(BoundAgent {
                     harness: source.harness,
                     model: source.model.clone(),
                     effort: source.effort,
                     agent,
                     events,
                     woken: None,
-                })
+                }))
             })
             .map_err(|err| format!("Could not fork the Nanocode session: {err}"));
         finish(Some(source), fork);
@@ -1001,7 +1034,7 @@ impl CompactJob {
                     Some(bound) => context_size(&bound.agent).await,
                     None => 0,
                 };
-                Ok((before, after))
+                Ok(Some((before, after)))
             }
             Some(Err(err)) => Err(Some(err)),
             None => Err(None),

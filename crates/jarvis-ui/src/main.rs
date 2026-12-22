@@ -3839,6 +3839,16 @@ fn build_app() -> App<AppState> {
                 *s = demo::state();
                 s.overlay = ActiveOverlay::command_menu(CommandMenuMode::Compact, 0);
             }),
+            ("compact-antigravity", |s: &mut AppState| {
+                *s = demo::state();
+                let current = s.current_thread().map(|t| t.id.clone());
+                for thread in &mut s.threads {
+                    if Some(&thread.id) == current.as_ref() {
+                        thread.harness = HarnessKind::Antigravity;
+                    }
+                }
+                s.overlay = ActiveOverlay::command_menu(CommandMenuMode::Compact, 0);
+            }),
             ("mention", demo::with_mention),
             ("threads", demo::with_threads),
             ("thread-mention", demo::with_thread_mention),

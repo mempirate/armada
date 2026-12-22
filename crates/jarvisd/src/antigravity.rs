@@ -18,7 +18,7 @@ use nanocode_sync::oneshot;
 use serde_json::{Value, json};
 
 use crate::acp::{self, Acp, AcpError, Incoming};
-use crate::agents::{SteerCommand, TaskUpdate};
+use crate::agents::{Forked, Point, SteerCommand, TaskUpdate};
 use crate::mcp::{self, ThreadServer, thread_tool};
 use crate::parts::{TurnEvent, one_line, tool_part, truncate_output};
 
@@ -68,8 +68,8 @@ impl Setup {
     }
 }
 
-/// One Antigravity turn, run as its own task.
-pub(crate) struct AntigravityTurn {
+/// A thread's conversation in Antigravity, and the settings it goes on with.
+pub(crate) struct Conversation {
     pub(crate) acp: Acp,
     pub(crate) setup: Setup,
     /// The thread's id.
@@ -79,16 +79,55 @@ pub(crate) struct AntigravityTurn {
     pub(crate) workspace: PathBuf,
     pub(crate) model: String,
     pub(crate) effort: EffortLevel,
+}
+
+/// One Antigravity turn, run as its own task.
+pub(crate) struct AntigravityTurn {
+    pub(crate) conversation: Conversation,
     pub(crate) prompt: Prompt,
+    /// What the thread said before, should the turn start a new session.
+    pub(crate) recap: Option<String>,
     /// What the user adds to the turn while it runs.
     pub(crate) steers: UnboundedReceiver<SteerCommand>,
     /// Resolves with `()` to interrupt the turn, or with an error when the thread is closed.
     pub(crate) cancel: oneshot::Receiver<()>,
 }
 
+impl Conversation {
+    fn params(&self, resumed: bool) -> Value {
+        self.setup.params(&self.thread, &self.workspace, resumed)
+    }
+
+    /// Opens the thread's session with its settings, or a new one when there's none (any
+    /// more). Returns its id, and whether it's new.
+    async fn open(&self, send: &impl Fn(TaskUpdate)) -> Result<(String, bool), String> {
+        let session = self.session.as_deref();
+        let mut opened = self.acp.open(session, self.params(session.is_some())).await;
+        // Its conversation may have been deleted in `agy`: the thread goes on in a new one.
+        if let (Err(AcpError::Refused { code: -32603, .. }), Some(id)) = (&opened, &self.session)
+            && self.acp.is_gone(id).await
+        {
+            opened = self.acp.open(None, self.params(false)).await;
+        }
+        let session = opened.map_err(|err| err.to_string())?;
+        let new = self.session.as_ref() != Some(&session);
+        if new {
+            send(TaskUpdate::Antigravity(session.clone()));
+        }
+        self.configure(&session).await?;
+        Ok((session, new))
+    }
+
+    async fn configure(&self, session: &str) -> Result<(), String> {
+        let configured = self.acp.configure(session, &self.model, self.effort.id());
+        configured.await.map_err(|err| err.to_string())
+    }
+}
+
 impl AntigravityTurn {
     pub(crate) async fn run(mut self, send: impl Fn(TaskUpdate)) {
-        let (outcome, interrupted) = match self.turn(&send).await {
+        let mut last = None;
+        let (outcome, interrupted) = match self.turn(&send, &mut last).await {
             Ok(interrupted) => (Ok(String::new()), interrupted),
             Err(message) => (Err(message), false),
         };
@@ -96,27 +135,35 @@ impl AntigravityTurn {
             bound: None,
             outcome,
             interrupted,
-            checkpoint: None,
+            checkpoint: last.map(Point::Antigravity),
         });
     }
 
-    /// Runs the turn, and returns whether it was interrupted.
-    async fn turn(&mut self, send: &impl Fn(TaskUpdate)) -> Result<bool, String> {
-        let opening = nanocode_executor::timeout(OPEN_TIMEOUT, self.open(send)).await;
-        let session = opening.map_err(|_| "Antigravity (`agy`) doesn't answer".to_owned())??;
+    /// Runs the turn, and returns whether it was interrupted. `last` becomes the id of its last
+    /// message.
+    async fn turn(
+        &mut self,
+        send: &impl Fn(TaskUpdate),
+        last: &mut Option<String>,
+    ) -> Result<bool, String> {
+        let acp = self.conversation.acp.clone();
+        let opening = nanocode_executor::timeout(OPEN_TIMEOUT, self.conversation.open(send)).await;
+        let (session, new) =
+            opening.map_err(|_| "Antigravity (`agy`) doesn't answer".to_owned())??;
         match self.cancel.try_recv() {
             Err(oneshot::error::TryRecvError::Empty) => {}
             // Interrupted while the session opened: there's nothing to stop yet.
             Ok(()) => return Ok(true),
             Err(oneshot::error::TryRecvError::Closed) => {
-                self.acp.close(&session);
+                acp.close(&session);
                 return Ok(true);
             }
         }
 
-        let mut incoming = self.acp.listen(&session);
+        let mut incoming = acp.listen(&session);
         let mut feed = Feed::default();
-        let prompted = self.acp.prompt(&session, blocks(&self.prompt));
+        let recap = self.recap.take().filter(|_| new);
+        let prompted = acp.prompt(&session, blocks(recap.as_deref(), &self.prompt));
         // The turn's prompt and the steers after it, less the ones `agy` answered.
         let mut prompts = VecDeque::from([Prompted {
             number: prompted.map_err(|err| err.to_string())?,
@@ -128,7 +175,7 @@ impl AntigravityTurn {
         let reply = loop {
             if feed.takes_steers() {
                 for (id, prompt) in held.drain(..) {
-                    match self.acp.prompt(&session, blocks(&prompt)) {
+                    match acp.prompt(&session, blocks(None, &prompt)) {
                         Ok(number) => {
                             accepted.insert(id.clone());
                             prompts.push_back(Prompted {
@@ -146,6 +193,11 @@ impl AntigravityTurn {
                     let (number, reply) = match message {
                         Some(Incoming::Answer { prompt, reply }) => (prompt, reply),
                         Some(message) => {
+                            if let Incoming::Update(update) = &message
+                                && let Some(id) = update.get("messageId").and_then(Value::as_str)
+                            {
+                                *last = Some(id.to_owned());
+                            }
                             self.receive(message, &mut feed, send);
                             continue;
                         }
@@ -183,7 +235,7 @@ impl AntigravityTurn {
                     }
                     SteerCommand::Permit { call_id, allow } => {
                         if let Some((id, answer)) = feed.permit(call_id, allow) {
-                            self.acp.respond(&id, answer);
+                            acp.respond(&id, answer);
                         }
                     }
                 },
@@ -191,12 +243,12 @@ impl AntigravityTurn {
                 stop = &mut self.cancel, if !feed.stopping => {
                     feed.stopping = true;
                     if stop.is_err() {
-                        self.acp.close(&session);
+                        acp.close(&session);
                         return Ok(true);
                     }
-                    self.acp.cancel(&session);
+                    acp.cancel(&session);
                     for (_, (id, _)) in feed.asked.drain() {
-                        self.acp.respond(&id, acp::withdrawn());
+                        acp.respond(&id, acp::withdrawn());
                     }
                     feed.stop_by = Some(Box::pin(nanocode_executor::sleep(STOP_TIMEOUT)));
                 }
@@ -230,31 +282,11 @@ impl AntigravityTurn {
         }
     }
 
-    /// Opens the thread's session with the turn's settings.
-    async fn open(&self, send: &impl Fn(TaskUpdate)) -> Result<String, String> {
-        let params = |resumed| self.setup.params(&self.thread, &self.workspace, resumed);
-        let session = self.session.as_deref();
-        let mut opened = self.acp.open(session, params(session.is_some())).await;
-        // Its conversation may have been deleted in `agy`: the thread goes on in a new one.
-        if let (Err(AcpError::Refused { code: -32603, .. }), Some(id)) = (&opened, &self.session)
-            && self.acp.is_gone(id).await
-        {
-            opened = self.acp.open(None, params(false)).await;
-        }
-        let session = opened.map_err(|err| err.to_string())?;
-        if self.session.as_ref() != Some(&session) {
-            send(TaskUpdate::Antigravity(session.clone()));
-        }
-        let configured = self.acp.configure(&session, &self.model, self.effort.id());
-        configured.await.map_err(|err| err.to_string())?;
-        Ok(session)
-    }
-
     fn receive(&self, message: Incoming, feed: &mut Feed, send: &impl Fn(TaskUpdate)) {
         match message {
             Incoming::Update(update) => {
                 if let Some(tokens) = feed.new_window(&update) {
-                    let model = self.model.clone();
+                    let model = self.conversation.model.clone();
                     send(TaskUpdate::ContextWindow { model, tokens });
                 }
                 for id in feed.read(&update) {
@@ -277,10 +309,10 @@ impl AntigravityTurn {
             {
                 let call = str_at(&request, "/toolCall/toolCallId");
                 feed.resuming.insert(call.to_owned());
-                self.acp.respond(&id, acp::allowed(&request));
+                self.conversation.acp.respond(&id, acp::allowed(&request));
             }
             Incoming::Permission { id, .. } if feed.stopping => {
-                self.acp.respond(&id, acp::withdrawn());
+                self.conversation.acp.respond(&id, acp::withdrawn());
             }
             Incoming::Permission { id, request } => {
                 send(TaskUpdate::Event(feed.ask(id, request)));
@@ -297,12 +329,13 @@ struct Prompted {
     steer: Option<String>,
 }
 
-/// `prompt` as ACP's content blocks.
-fn blocks(prompt: &Prompt) -> Value {
+/// `prompt` as ACP's content blocks, after a `recap` of what the thread said before.
+fn blocks(recap: Option<&str>, prompt: &Prompt) -> Value {
     use nanocode::backend::PromptInput;
     let text = |text: &str| json!({"type": "text", "text": text});
+    let recap = recap.map(text);
     let items = match &prompt.instruction {
-        PromptInput::Text(said) => return json!([text(said)]),
+        PromptInput::Text(said) => return recap.into_iter().chain([text(said)]).collect(),
         PromptInput::Content(items) => items,
     };
     let blocks = items.iter().filter_map(|item| match item {
@@ -318,7 +351,124 @@ fn blocks(prompt: &Prompt) -> Value {
         // JARVIS sends nothing else.
         _ => None,
     });
-    blocks.collect()
+    recap.into_iter().chain(blocks).collect()
+}
+
+/// Forks a thread's conversation into a new session, as its own task.
+pub(crate) struct AntigravityFork {
+    /// The conversation, with the id of the thread that the new session is for.
+    pub(crate) conversation: Conversation,
+    /// The last message of the turn to fork right after; `None` forks all there is.
+    pub(crate) after: Option<String>,
+}
+
+impl AntigravityFork {
+    pub(crate) async fn run(self, send: impl Fn(TaskUpdate)) {
+        let of = &self.conversation;
+        let forked = async {
+            let session = of.session.as_deref().ok_or("it has none yet")?;
+            // A fork has the instructions already.
+            let fork = of.acp.fork(session, self.after.as_deref(), of.params(true));
+            let fork = nanocode_executor::timeout(OPEN_TIMEOUT, fork).await;
+            let fork = fork.map_err(|_| "`agy` doesn't answer")?;
+            fork.map_err(|err| err.to_string())
+        };
+        let fork = forked.await.map(Forked::Antigravity);
+        send(TaskUpdate::ForkFinished {
+            source: None,
+            fork: fork.map_err(|err| format!("Could not fork Antigravity's conversation: {err}")),
+        });
+    }
+}
+
+/// Compacts a thread's conversation, as its own task.
+pub(crate) struct AntigravityCompact {
+    pub(crate) conversation: Conversation,
+    /// What the user asked of the summary.
+    pub(crate) instructions: Option<String>,
+    pub(crate) cancel: oneshot::Receiver<()>,
+}
+
+impl AntigravityCompact {
+    pub(crate) async fn run(mut self, send: impl Fn(TaskUpdate)) {
+        let outcome = match self.compact().await {
+            // The next model call tells how much is left.
+            Ok(true) => Ok(None),
+            Ok(false) => Err(None),
+            Err(err) => Err(Some(err)),
+        };
+        send(TaskUpdate::CompactFinished {
+            bound: None,
+            outcome,
+        });
+    }
+
+    /// Returns whether it got to the end, rather than being stopped.
+    async fn compact(&mut self) -> Result<bool, String> {
+        let of = &self.conversation;
+        let session = of.session.clone().ok_or("it has none yet")?;
+        let opening = async {
+            let opened = of.acp.open(Some(&session), of.params(true)).await;
+            opened.map_err(|err| err.to_string())?;
+            of.configure(&session).await
+        };
+        let opened = nanocode_executor::timeout(OPEN_TIMEOUT, opening).await;
+        opened.map_err(|_| "Antigravity (`agy`) doesn't answer".to_owned())??;
+        // What follows `/compact` is a prompt for after it, so what the user asks of the
+        // summary goes ahead of it, out of their sight.
+        if let Some(instructions) = &self.instructions {
+            let note = format!(
+                "I'm having this conversation compacted right after this message: a summary will \
+                 replace everything so far. When writing that summary, follow these instructions \
+                 of mine, also where they go against its usual form:\n\n{instructions}\n\nFor \
+                 now, use no tools and answer only \"OK\"."
+            );
+            if !self.prompt(&session, &note).await? {
+                return Ok(false);
+            }
+        }
+        self.prompt(&session, "/compact").await
+    }
+
+    /// Prompts `session` with `text`, and returns whether that ran to its end.
+    async fn prompt(&mut self, session: &str, text: &str) -> Result<bool, String> {
+        let acp = &self.conversation.acp;
+        let mut incoming = acp.listen(session);
+        let sent = acp.prompt(session, json!([{"type": "text", "text": text}]));
+        sent.map_err(|err| err.to_string())?;
+        let mut stop_by = None;
+        loop {
+            nanocode_sync::select! {
+                message = incoming.recv() => match message {
+                    Some(Incoming::Answer { reply, .. }) => {
+                        let reply = reply.map_err(|err| err.to_string())?;
+                        let reason = reply.get("stopReason").and_then(Value::as_str);
+                        return Ok(reason != Some("cancelled") && stop_by.is_none());
+                    }
+                    Some(Incoming::Permission { id, request }) => {
+                        acp.respond(&id, acp::declined(&request));
+                    }
+                    Some(Incoming::Update(_)) => {}
+                    None => return Err(acp::stopped().to_string()),
+                },
+                // An interrupt, or the thread was closed.
+                stop = &mut self.cancel, if stop_by.is_none() => {
+                    if stop.is_err() {
+                        acp.close(session);
+                        return Ok(false);
+                    }
+                    acp.cancel(session);
+                    stop_by = Some(Box::pin(nanocode_executor::sleep(STOP_TIMEOUT)));
+                }
+                () = async {
+                    match &mut stop_by {
+                        Some(by) => by.await,
+                        None => std::future::pending().await,
+                    }
+                } => return Ok(false),
+            }
+        }
+    }
 }
 
 /// Turns a running turn's updates into the thread's events.
@@ -776,6 +926,8 @@ mod tests {
         context: (u64, usize),
         /// The calls that waited for the user's approval.
         asked: Vec<jarvis_proto::ToolPart>,
+        /// Where to go back to after it.
+        point: Option<String>,
     }
 
     /// What happens to a turn at its first tool call, or when it asks for approval.
@@ -813,6 +965,20 @@ mod tests {
         run_with(acp, session, Prompt::new(prompt), Then::Go)
     }
 
+    const RECAP: &str = "Before, the user named a fruit.";
+
+    fn conversation(acp: &Acp, session: Option<&str>) -> Conversation {
+        Conversation {
+            acp: acp.clone(),
+            setup: setup(),
+            thread: "t-1".into(),
+            session: session.map(str::to_owned),
+            workspace: "/work/kettle".into(),
+            model: "gemini-4-neon".into(),
+            effort: EffortLevel::Low,
+        }
+    }
+
     fn setup() -> Setup {
         Setup {
             instructions: "Replies show in JARVIS.".into(),
@@ -822,6 +988,16 @@ mod tests {
 
     /// Runs `prompt` in `session`.
     fn run_with(acp: &Acp, session: Option<&str>, prompt: Prompt, then: Then<'_>) -> Ran {
+        run_turn(acp, session, prompt, None, then)
+    }
+
+    fn run_turn(
+        acp: &Acp,
+        session: Option<&str>,
+        prompt: Prompt,
+        recap: Option<&str>,
+        then: Then<'_>,
+    ) -> Ran {
         let exec = nanocode_executor::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -850,16 +1026,12 @@ mod tests {
             refused: Vec::new(),
             context: (0, 0),
             asked: Vec::new(),
+            point: None,
         });
         let turn = AntigravityTurn {
-            acp: acp.clone(),
-            setup: setup(),
-            thread: "t-1".into(),
-            session: session.map(str::to_owned),
-            workspace: "/work/kettle".into(),
-            model: "gemini-4-neon".into(),
-            effort: EffortLevel::Low,
+            conversation: conversation(acp, session),
             prompt,
+            recap: recap.map(str::to_owned),
             steers,
             cancel,
         };
@@ -919,8 +1091,13 @@ mod tests {
                 TaskUpdate::TurnFinished {
                     outcome,
                     interrupted,
+                    checkpoint,
                     ..
                 } => {
+                    ran.point = checkpoint.map(|point| match point {
+                        Point::Antigravity(message) => message,
+                        Point::Nanocode(_) => panic!("not Antigravity's"),
+                    });
                     finish_message(&mut ran.reply, outcome.clone(), None);
                     (ran.outcome, ran.interrupted) = (outcome, interrupted);
                 }
@@ -1192,7 +1369,7 @@ mod tests {
                 detail,
             },
         ]);
-        let sent = blocks(&prompt);
+        let sent = blocks(None, &prompt);
         assert_eq!(sent[0], json!({"type": "text", "text": said}));
         let image = json!({"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo="});
         assert_eq!(sent[1], image);
@@ -1202,7 +1379,7 @@ mod tests {
         acp.shut_down();
 
         std::fs::remove_file(path).unwrap();
-        let sent = blocks(&prompt);
+        let sent = blocks(None, &prompt);
         assert!(sent[1]["text"].as_str().unwrap().contains("not be read"));
     }
 
@@ -1266,6 +1443,92 @@ mod tests {
         acp.shut_down();
     }
 
+    fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
+        let exec = nanocode_executor::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let limit = Duration::from_secs(20);
+        let ended = exec.block_on(async { nanocode_executor::timeout(limit, future).await.ok() });
+        ended.expect("it doesn't end")
+    }
+
+    #[test]
+    fn a_fork_starts_right_after_a_turn() {
+        let acp = mock_agy::acp(&["fork"]);
+        let first = run(&acp, None, "Remember the fruit PLUM. Say only OK.");
+        assert_eq!(first.point.as_deref(), Some("step-1"));
+        let session = first.session.unwrap();
+        let second = run(
+            &acp,
+            Some(&session),
+            "Now remember the fruit KIWI. Say only OK.",
+        );
+        assert_eq!(second.point.as_deref(), Some("step-3"));
+
+        let fork = |after: &str| {
+            let job = AntigravityFork {
+                conversation: conversation(&acp, Some(&session)),
+                after: Some(after.into()),
+            };
+            let forked = RefCell::new(None);
+            block_on(job.run(|update| {
+                let TaskUpdate::ForkFinished { fork, .. } = update else {
+                    panic!("not a fork's update");
+                };
+                *forked.borrow_mut() = Some(fork);
+            }));
+            match forked.into_inner().unwrap() {
+                Ok(Forked::Antigravity(session)) => Ok(session),
+                Ok(Forked::Nanocode(_)) => panic!("not Antigravity's"),
+                Err(err) => Err(err),
+            }
+        };
+        let forked = fork("step-1").unwrap();
+        assert_ne!(forked, session);
+        let prompt = "Without tools: which fruits did I ask you to remember? List only them.";
+        assert_eq!(
+            run(&acp, Some(&forked), prompt).reply.content,
+            "PLUM\nPINEAPPLE"
+        );
+        let error = fork("step-999").unwrap_err();
+        assert!(error.contains("has no step 999"), "{error}");
+        acp.shut_down();
+    }
+
+    #[test]
+    fn a_compaction_stops_or_follows_its_instructions() {
+        let acp = mock_agy::acp(&["compact"]);
+        let session = run(&acp, None, "Fruit PLUM. Say only OK.").session.unwrap();
+        run(&acp, Some(&session), "Fruit KIWI. Say only OK.");
+        let compact = |instructions: Option<&str>, stop: bool| {
+            let (cancel_tx, cancel) = oneshot::channel();
+            let job = AntigravityCompact {
+                conversation: conversation(&acp, Some(&session)),
+                instructions: instructions.map(str::to_owned),
+                cancel,
+            };
+            if stop {
+                cancel_tx.send(()).unwrap();
+            }
+            let ended = RefCell::new(None);
+            block_on(job.run(|update| {
+                let TaskUpdate::CompactFinished { outcome, .. } = update else {
+                    panic!("not a compaction's update");
+                };
+                *ended.borrow_mut() = Some(outcome);
+            }));
+            ended.into_inner().unwrap()
+        };
+        assert_eq!(compact(None, true), Err(None));
+        // The recording has the prompt that passes them on.
+        let asked = "Mention that my code word is ZEBRA.";
+        assert_eq!(compact(Some(asked), false), Ok(None));
+        let prompt = "Without tools: what is my code word? One word.";
+        assert_eq!(run(&acp, Some(&session), prompt).reply.content, "ZEBRA");
+        acp.shut_down();
+    }
+
     #[test]
     fn a_turn_after_agy_stopped_resumes_the_session() {
         let acp = mock_agy::acp(&["tools!", "crash-resume"]);
@@ -1273,7 +1536,14 @@ mod tests {
         assert!(error.ends_with("unexpectedly: out of kettles"), "{error}");
         let session = "bef47dfe-7dd2-49a7-b87c-5d409345d6ff";
         let prompt = "Without tools: which fruit did I name? One word.";
-        let ran = run(&acp, Some(session), prompt);
+        // It has what was said before.
+        let ran = run_turn(
+            &acp,
+            Some(session),
+            Prompt::new(prompt),
+            Some(RECAP),
+            Then::Go,
+        );
         assert_eq!((ran.session, ran.reply.content.as_str()), (None, "PLUM"));
         acp.shut_down();
     }
@@ -1282,7 +1552,8 @@ mod tests {
     fn a_deleted_conversation_starts_over_but_an_unreadable_one_fails() {
         let acp = mock_agy::acp(&["gone"]);
         let deleted = "f1c8a8e1-2f09-413b-8824-3619853e6d5d";
-        let ran = run(&acp, Some(deleted), "Say only HELLO.");
+        let hello = Prompt::new("Say only HELLO.");
+        let ran = run_turn(&acp, Some(deleted), hello, Some(RECAP), Then::Go);
         assert_eq!(ran.reply.content, "HELLO");
         let session = ran.session.unwrap();
         assert_ne!(session, deleted);

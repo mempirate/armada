@@ -80,7 +80,13 @@ fn serve() {
         let asked: Value = serde_json::from_str(&line.unwrap()).unwrap();
         let id = asked.get("id").cloned().unwrap_or_default();
         let method = asked.get("method").and_then(Value::as_str);
-        let text = |msg: &Value| msg.pointer("/params/prompt/0/text").cloned();
+        // What tells two requests of a kind apart: a prompt's texts, or a fork's point.
+        let key = |msg: &Value| {
+            let blocks = msg.pointer("/params/prompt").and_then(Value::as_array);
+            let texts = blocks.into_iter().flatten().filter_map(|b| b.get("text"));
+            let point = msg.pointer("/params/_meta/jetbrains");
+            texts.chain(point).cloned().collect::<Vec<_>>()
+        };
         let found = match method {
             Some(SET_OPTION) => {
                 let params = &asked["params"];
@@ -100,8 +106,10 @@ fn serve() {
                 eprintln!("out of kettles");
                 std::process::exit(3);
             }
-            Some(method) => rows.iter().position(|row| {
-                row.sent() && row.method() == Some(method) && text(&row.msg) == text(&asked)
+            // The next one like it, as the same prompt can come twice, or else any.
+            Some(method) => (at..rows.len()).chain(0..at).find(|&n| {
+                let row = &rows[n];
+                row.sent() && row.method() == Some(method) && key(&row.msg) == key(&asked)
             }),
             // An answer to a request of `agy`'s: the one it got then.
             None => (at..rows.len())

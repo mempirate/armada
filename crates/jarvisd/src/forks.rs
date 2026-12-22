@@ -17,6 +17,7 @@
 //! Antigravity's sessions aren't in Nanocode's store at all: `<session>.json` holds all their
 //! thread shows, written as each turn starts and ends.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -39,6 +40,10 @@ pub(crate) struct Kept {
     /// How many items the transcript starts with that `messages` cover already: what a
     /// compaction left in it. A fork's has none.
     pub(crate) covers: usize,
+    /// Where a session of Antigravity's can be forked from right after a turn, by the id of
+    /// the turn's last message. They outlast jarvisd, unlike Nanocode's.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) points: BTreeMap<String, String>,
 }
 
 /// [`Kept`] as stored: at first, only forks were, as a list of messages.
@@ -49,16 +54,26 @@ enum Stored {
     Kept {
         messages: Vec<ChatMessage>,
         covers: usize,
+        #[serde(default)]
+        points: BTreeMap<String, String>,
     },
 }
 
 impl From<Stored> for Kept {
     fn from(stored: Stored) -> Self {
-        let (messages, covers) = match stored {
-            Stored::Fork(messages) => (messages, 0),
-            Stored::Kept { messages, covers } => (messages, covers),
+        let (messages, covers, points) = match stored {
+            Stored::Fork(messages) => (messages, 0, BTreeMap::new()),
+            Stored::Kept {
+                messages,
+                covers,
+                points,
+            } => (messages, covers, points),
         };
-        Self { messages, covers }
+        Self {
+            messages,
+            covers,
+            points,
+        }
     }
 }
 
@@ -148,9 +163,9 @@ impl ForkStore {
         let bytes = std::fs::read(self.messages_path(session)).ok()?;
         match serde_json::from_slice::<Kept>(&bytes) {
             Ok(mut kept) => {
-                // Only turns run since jarvisd started can be gone back to.
+                // Else only turns run since jarvisd started can be gone back to.
                 for message in &mut kept.messages {
-                    message.rewind_point = false;
+                    message.rewind_point = kept.points.contains_key(&message.id);
                     if message.streaming {
                         let stopped = "jarvisd stopped before this turn finished";
                         finish_message(message, Err(stopped.to_owned()), None);

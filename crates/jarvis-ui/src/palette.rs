@@ -1021,6 +1021,13 @@ fn build_command_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         CommandMenuMode::ModelSelect => "Search models",
         CommandMenuMode::EffortSelect => "Reasoning effort",
         CommandMenuMode::Workspace => "Open a folder or search workspaces",
+        // It gets them as a prompt before it writes the summary.
+        CommandMenuMode::Compact
+            if s.current_thread()
+                .is_some_and(|t| t.harness == HarnessKind::Antigravity) =>
+        {
+            "What should the summary keep? (a hint for Antigravity)"
+        }
         CommandMenuMode::Compact => "What should the summary keep? (optional)",
     };
 
