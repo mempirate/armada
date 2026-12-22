@@ -1,0 +1,875 @@
+use serde::{Deserialize, Serialize};
+
+mod images;
+pub use images::{
+    Attachment, ImageSource, MAX_IMAGES, MAX_PROMPT_IMAGE_BYTES, MAX_SHOWN_IMAGE_BYTES,
+    NewAttachment, b64, image_extension, image_mime,
+};
+
+pub const DEFAULT_DAEMON_ADDR: &str = "127.0.0.1:7742";
+
+/// Longest thread title, in chars.
+pub const TITLE_LIMIT: usize = 80;
+/// Longest title a thread takes from its first prompt, in chars.
+const PROMPT_TITLE_LIMIT: usize = 48;
+
+/// A fresh id for a thread, message or queued prompt: a UUIDv7, so ids sort by creation.
+pub fn new_id() -> String {
+    uuid::Uuid::now_v7().to_string()
+}
+
+/// Whether `id` is a UUIDv7, as every id is: Codex rejects any other session id, and a
+/// thread's id becomes its first session's.
+pub fn is_id(id: &str) -> bool {
+    uuid::Uuid::try_parse(id).is_ok_and(|id| id.get_version_num() == 7)
+}
+
+/// A title as one line: runs of whitespace (newlines included) become one space, control
+/// characters go, and it is capped at [`TITLE_LIMIT`] chars. `None` when nothing is left.
+pub fn normalize_title(raw: &str) -> Option<String> {
+    let line = raw
+        .split_whitespace()
+        .map(|word| word.chars().filter(|c| !c.is_control()).collect::<String>())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    (!line.is_empty()).then(|| line.chars().take(TITLE_LIMIT).collect())
+}
+
+/// The title a thread takes from its first prompt: the prompt's first non-blank line,
+/// normalized, and cut at a word boundary with an ellipsis when it is long.
+pub fn prompt_title(prompt: &str) -> Option<String> {
+    let line = prompt.lines().find(|line| !line.trim().is_empty())?;
+    let title = normalize_title(line)?;
+    if title.chars().count() <= PROMPT_TITLE_LIMIT {
+        return Some(title);
+    }
+    let cut: String = title.chars().take(PROMPT_TITLE_LIMIT).collect();
+    let cut = match cut.rfind(' ') {
+        // Keep the cut at a word boundary unless that would drop most of the line.
+        Some(space) if space >= PROMPT_TITLE_LIMIT / 2 => &cut[..space],
+        _ => cut.as_str(),
+    };
+    Some(format!("{}…", cut.trim_end()))
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessKind {
+    #[default]
+    Claude,
+    Codex,
+    Antigravity,
+    Pi,
+    LocalEcho,
+}
+
+impl HarnessKind {
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Antigravity => "antigravity",
+            Self::Pi => "pi",
+            Self::LocalEcho => "local_echo",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude",
+            Self::Codex => "Codex",
+            Self::Antigravity => "Antigravity",
+            Self::Pi => "Pi",
+            Self::LocalEcho => "Local Echo",
+        }
+    }
+
+    /// Local Echo is only available in debug builds and disabled in release mode.
+    pub const fn is_enabled(self) -> bool {
+        match self {
+            Self::LocalEcho => cfg!(debug_assertions),
+            Self::Claude | Self::Codex | Self::Antigravity | Self::Pi => true,
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "claude" => Some(Self::Claude),
+            "codex" => Some(Self::Codex),
+            "antigravity" => Some(Self::Antigravity),
+            "pi" => Some(Self::Pi),
+            "local_echo" => Some(Self::LocalEcho),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EffortLevel {
+    None,
+    Low,
+    #[default]
+    Medium,
+    High,
+    Xhigh,
+    Max,
+    Ultra,
+    Persistent,
+}
+
+impl EffortLevel {
+    pub const ALL: [Self; 8] = [
+        Self::None,
+        Self::Low,
+        Self::Medium,
+        Self::High,
+        Self::Xhigh,
+        Self::Max,
+        Self::Ultra,
+        Self::Persistent,
+    ];
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Xhigh => "xhigh",
+            Self::Max => "max",
+            Self::Ultra => "ultra",
+            Self::Persistent => "persistent",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::Low => "Low",
+            Self::Medium => "Medium",
+            Self::High => "High",
+            Self::Xhigh => "XHigh",
+            Self::Max => "Max",
+            Self::Ultra => "Ultra",
+            Self::Persistent => "Persistent",
+        }
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::None => "No extended reasoning",
+            Self::Low => "Fast, light reasoning",
+            Self::Medium => "Balanced speed and depth",
+            Self::High => "Thorough multi-step reasoning",
+            Self::Xhigh => "Extra-high reasoning budget",
+            Self::Max => "Maximum reasoning effort",
+            Self::Ultra => "Ultra-deep reasoning budget",
+            Self::Persistent => "Persistent extended reasoning",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|e| e.id() == id)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelEntry {
+    pub harness: HarnessKind,
+    pub id: String,
+    pub name: String,
+    pub detail: String,
+    pub context_window: usize,
+    pub efforts: Vec<EffortLevel>,
+    pub default_effort: EffortLevel,
+}
+
+impl ModelEntry {
+    /// Stable composite key distinguishing the same model ID across harnesses (e.g. Claude vs Pi).
+    pub fn choice_key(&self) -> String {
+        format!("{}:{}", self.harness.id(), self.id)
+    }
+
+    pub fn parse_choice_key(key: &str) -> Option<(HarnessKind, String)> {
+        let (harness_id, model_id) = key.split_once(':')?;
+        let harness = HarnessKind::from_id(harness_id)?;
+        Some((harness, model_id.to_owned()))
+    }
+
+    pub fn normalize_effort(&self, effort: EffortLevel) -> EffortLevel {
+        if self.efforts.contains(&effort) {
+            effort
+        } else {
+            self.default_effort
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadStatus {
+    Idle,
+    Busy,
+    Error,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageRole {
+    User,
+    Assistant,
+    System,
+    Tool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub id: String,
+    pub role: MessageRole,
+    pub content: String,
+    pub harness: Option<HarnessKind>,
+    /// The model that wrote an assistant message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub streaming: bool,
+    /// When the message was created, in Unix seconds.
+    #[serde(default)]
+    pub sent_at: Option<u64>,
+    /// An assistant turn's steps in order: text, reasoning, tool calls and errors.
+    /// `content` stays the concatenation of the text parts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<MessagePart>,
+    /// How long the turn took, once it has finished.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    /// The user stopped the turn before it finished (see [`ClientRequest::InterruptTurn`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub interrupted: bool,
+    /// jarvisd can fork or roll the thread back to right after this assistant turn. Only
+    /// turns jarvisd ran since it started, in the thread's current conversation (not before
+    /// a harness switch), are.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rewind_point: bool,
+    /// The images a user message carries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
+    /// A user message sent into a running turn, which the agent read mid-turn.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub steered: bool,
+}
+
+impl ChatMessage {
+    /// A finished message with no parts, harness or model.
+    pub fn new(id: String, role: MessageRole, content: String) -> Self {
+        Self {
+            id,
+            role,
+            content,
+            harness: None,
+            model: None,
+            streaming: false,
+            sent_at: None,
+            parts: Vec::new(),
+            duration_ms: None,
+            interrupted: false,
+            rewind_point: false,
+            attachments: Vec::new(),
+            steered: false,
+        }
+    }
+
+    /// Appends streamed answer text, extending the last part when it is text.
+    pub fn push_text(&mut self, delta: &str) {
+        self.content.push_str(delta);
+        match self.parts.last_mut() {
+            Some(MessagePart::Text { text }) => text.push_str(delta),
+            _ => self.parts.push(MessagePart::Text {
+                text: delta.to_owned(),
+            }),
+        }
+    }
+
+    /// Appends streamed reasoning, extending the last part when it is reasoning.
+    pub fn push_reasoning(&mut self, delta: &str) {
+        match self.parts.last_mut() {
+            Some(MessagePart::Reasoning { text }) => text.push_str(delta),
+            _ => self.parts.push(MessagePart::Reasoning {
+                text: delta.to_owned(),
+            }),
+        }
+    }
+
+    /// Replaces the part at `index`, or appends it when `index` is the next free slot.
+    /// Returns false (and changes nothing) for an index past the end.
+    pub fn set_part(&mut self, index: usize, part: MessagePart) -> bool {
+        match index.cmp(&self.parts.len()) {
+            std::cmp::Ordering::Less => self.parts[index] = part,
+            std::cmp::Ordering::Equal => self.parts.push(part),
+            std::cmp::Ordering::Greater => return false,
+        }
+        true
+    }
+}
+
+/// One step of an assistant turn.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum MessagePart {
+    Text {
+        text: String,
+    },
+    Reasoning {
+        text: String,
+    },
+    Tool(ToolPart),
+    /// A turn-level failure, e.g. the model call or run failed.
+    Error {
+        message: String,
+    },
+}
+
+/// A tool call, summarised by the daemon so clients need no per-harness knowledge.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolPart {
+    pub call_id: String,
+    /// The harness's raw tool name, e.g. `Bash` or `exec_command`.
+    pub tool: String,
+    pub kind: ToolKind,
+    /// A short verb-like label, e.g. "Read", "Shell", or the subagent's name.
+    pub title: String,
+    /// One line describing the target: a path, command, pattern, URL or subagent task.
+    pub subject: String,
+    pub state: ToolState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    /// Tool output or error text, truncated by the daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolKind {
+    Read,
+    Search,
+    Edit,
+    Shell,
+    Fetch,
+    Subagent,
+    Todo,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolState {
+    Running,
+    Completed,
+    Failed,
+    /// The turn ended (or was cancelled) before the call finished.
+    Stopped,
+}
+
+/// The current time in Unix seconds, for [`ChatMessage::sent_at`].
+pub fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// A prompt sent while its thread was busy, waiting for its turn, or (`steering`) sent
+/// into the running turn and waiting for the agent to read it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedPrompt {
+    pub id: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
+    /// In the running turn: the agent reads it at its next step (after the tool it's
+    /// running), when it leaves the queue for the transcript. A turn that ends first runs it
+    /// next, as a queued prompt.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub steering: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadSnapshot {
+    pub id: String,
+    pub title: String,
+    /// The directory the thread's agent works in.
+    pub workspace: String,
+    pub harness: HarnessKind,
+    pub model: String,
+    pub effort: EffortLevel,
+    /// The Nanocode session the thread's next turn continues, once it has one.
+    pub nanocode_session_id: Option<String>,
+    pub status: ThreadStatus,
+    pub messages: Vec<ChatMessage>,
+    /// Prompts waiting for the running turn to finish, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queued: Vec<QueuedPrompt>,
+    /// When the thread was created, in Unix seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<u64>,
+    /// How many tokens the thread's context holds, as of its latest model call (that call's
+    /// input and output). `None` until a call in this daemon's lifetime reports it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u64>,
+    /// Put away: listed apart until it's restored, or a prompt is sent to it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub archived: bool,
+    /// When the user last viewed the thread, in Unix seconds: a reply that finished after it
+    /// is unread. `None` when jarvisd doesn't track it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen_at: Option<u64>,
+}
+
+impl ThreadSnapshot {
+    /// When the thread's latest reply finished, in Unix seconds; `None` while it streams.
+    pub fn replied_at(&self) -> Option<u64> {
+        let reply = self
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == MessageRole::Assistant)?;
+        if reply.streaming {
+            return None;
+        }
+        Some(reply.sent_at? + reply.duration_ms.unwrap_or(0) / 1000)
+    }
+
+    /// Whether the thread waits on the user: its latest reply finished after they last
+    /// viewed it.
+    pub fn unread(&self) -> bool {
+        self.status != ThreadStatus::Busy
+            && self
+                .seen_at
+                .zip(self.replied_at())
+                .is_some_and(|(seen, replied)| replied > seen)
+    }
+
+    /// When something last happened in the thread, in Unix seconds: it was created, a message
+    /// was sent, or a turn finished. `None` when the thread has no timestamps at all.
+    pub fn last_activity(&self) -> Option<u64> {
+        let messages = self.messages.iter().filter_map(|m| {
+            let finished = m.duration_ms.map_or(0, |ms| ms / 1000);
+            Some(m.sent_at? + finished)
+        });
+        self.created_at.into_iter().chain(messages).max()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillSummary {
+    pub name: String,
+    pub scope: String,
+    pub path: String,
+}
+
+/// A directory the daemon runs threads in.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceSummary {
+    /// The canonical path; threads name their workspace by it.
+    pub path: String,
+    pub skills: Vec<SkillSummary>,
+}
+
+impl WorkspaceSummary {
+    /// The directory's own name, e.g. `jarvis` for `/src/jarvis`.
+    pub fn name(&self) -> &str {
+        workspace_name(&self.path)
+    }
+}
+
+/// The last component of a workspace path.
+pub fn workspace_name(path: &str) -> &str {
+    path.trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .filter(|name| !name.is_empty())
+        .unwrap_or(path)
+}
+
+/// A subscription's usage limits (e.g. Claude's 5-hour and weekly limits), as its provider
+/// last reported them to jarvisd. Absent for harnesses without a subscription to measure.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageLimits {
+    /// The harness whose subscription these limits belong to.
+    pub harness: HarnessKind,
+    /// The plan, e.g. `plus` or `pro`, when the provider names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    /// The limit windows, shortest first.
+    pub windows: Vec<UsageWindow>,
+    /// When jarvisd fetched these, in Unix seconds.
+    pub fetched_at: u64,
+}
+
+impl UsageLimits {
+    /// The window closest to its limit.
+    pub fn tightest(&self) -> Option<&UsageWindow> {
+        self.windows.iter().max_by_key(|w| w.used_percent)
+    }
+}
+
+/// One rolling limit window of a subscription.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageWindow {
+    /// A short label for tight spaces, e.g. `5h` or `Week`.
+    pub label: String,
+    /// What the window is, e.g. "5-hour limit" or "Weekly Opus limit".
+    pub name: String,
+    /// How much of the window's allowance is used, 0–100.
+    pub used_percent: u8,
+    /// When the window resets, in Unix seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<u64>,
+}
+
+impl UsageWindow {
+    pub fn is_exhausted(&self) -> bool {
+        self.used_percent >= 100
+    }
+}
+
+/// How long until `at` (Unix seconds) from `now`, as a short phrase like `2h 14m` or
+/// `3d 4h`. `None` once `at` has passed.
+pub fn format_until(at: u64, now: u64) -> Option<String> {
+    let secs = at.checked_sub(now).filter(|&s| s > 0)?;
+    let (days, hours, mins) = (secs / 86_400, secs % 86_400 / 3_600, secs % 3_600 / 60);
+    Some(match (days, hours, mins) {
+        (0, 0, 0) => "<1m".to_owned(),
+        (0, 0, m) => format!("{m}m"),
+        (0, h, 0) => format!("{h}h"),
+        (0, h, m) => format!("{h}h {m}m"),
+        (d, 0, _) => format!("{d}d"),
+        (d, h, _) => format!("{d}d {h}h"),
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ClientRequest {
+    ListState,
+    /// Adds a directory to the daemon's workspaces (it is remembered across restarts).
+    OpenWorkspace {
+        path: String,
+    },
+    /// Starts an empty thread with the client-chosen id (see [`new_id`]), so the client
+    /// knows the thread when it arrives. Without a model, the daemon picks its default.
+    CreateThread {
+        id: String,
+        workspace: String,
+        title: Option<String>,
+        harness: Option<HarnessKind>,
+        model: Option<String>,
+        effort: Option<EffortLevel>,
+    },
+    SetModel {
+        thread_id: String,
+        harness: HarnessKind,
+        model: String,
+    },
+    SetEffort {
+        thread_id: String,
+        effort: EffortLevel,
+    },
+    /// Starts a turn, or queues the prompt while the thread is busy.
+    SendPrompt {
+        thread_id: String,
+        text: String,
+        /// Edits an earlier prompt: the thread rolls back to just before user message
+        /// `replaces` (dropping it and everything after) and runs `text` there instead. The
+        /// thread must be idle, and the assistant turn before it a `rewind_point` (or none,
+        /// for the first prompt).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replaces: Option<String>,
+        /// Images sent with the prompt, which may then have no text.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<NewAttachment>,
+        /// While a turn runs, sends the prompt into it (see [`QueuedPrompt::steering`])
+        /// instead of queueing it for after.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        steer: bool,
+    },
+    /// Sends a queued prompt into the running turn now (see [`QueuedPrompt::steering`]).
+    SteerQueued {
+        thread_id: String,
+        prompt_id: String,
+    },
+    /// Drops a queued prompt before it runs, or takes a steering one back before the agent
+    /// reads it (too late, it stays and a notice says so).
+    RemoveQueued {
+        thread_id: String,
+        prompt_id: String,
+    },
+    /// Stops the thread's running turn, keeping what it streamed so far, and drops its queued
+    /// and steering prompts so none starts in its place (the client takes their text back). Nothing
+    /// happens when no turn is running.
+    InterruptTurn {
+        thread_id: String,
+    },
+    /// Forks a thread into a new one with the client-chosen id `new_thread_id`.
+    ForkThread {
+        source_thread_id: String,
+        new_thread_id: String,
+        title: Option<String>,
+        /// Forks from right after this message's turn (a user message's turn is its reply,
+        /// which must be a `rewind_point`) instead of from the latest one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at_message: Option<String>,
+    },
+    /// Rolls the thread back, in place, to right after message `message_id`'s turn: the
+    /// messages after it go, and the thread continues from there. The turn must be a
+    /// `rewind_point` and the thread idle. The dropped session stays in Nanocode's store.
+    RollbackThread {
+        thread_id: String,
+        message_id: String,
+    },
+    /// Sets a thread's title. The thread keeps it: its first prompt no longer names it.
+    RenameThread {
+        thread_id: String,
+        title: String,
+    },
+    CloseThread {
+        thread_id: String,
+    },
+    /// The user viewed the thread: its replies so far are read.
+    MarkSeen {
+        thread_id: String,
+    },
+    /// Archives the threads, or restores them from the archive.
+    ArchiveThreads {
+        thread_ids: Vec<String>,
+        archived: bool,
+    },
+    /// Asks for an image's bytes: one sent with a prompt, or one a reply shows. The answer
+    /// is an `ImageLoaded` for this client alone.
+    FetchImage {
+        thread_id: String,
+        source: ImageSource,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ServerEvent {
+    StateSnapshot {
+        threads: Vec<ThreadSnapshot>,
+        workspaces: Vec<WorkspaceSummary>,
+        models: Vec<ModelEntry>,
+        /// The usage limits jarvisd knows, one per harness.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        usage: Vec<UsageLimits>,
+    },
+    /// A harness's subscription usage limits, freshly fetched.
+    UsageUpdated {
+        usage: UsageLimits,
+    },
+    /// A workspace was opened, or its skills changed.
+    WorkspaceUpdated {
+        workspace: WorkspaceSummary,
+    },
+    /// The answer to this client's `OpenWorkspace`, after the workspace's
+    /// `WorkspaceUpdated`: `requested` is the path as sent, and `path` the workspace opened,
+    /// or `None` when it couldn't be (an `Error` says why).
+    WorkspaceOpened {
+        requested: String,
+        path: Option<String>,
+    },
+    ThreadUpdated {
+        thread: ThreadSnapshot,
+    },
+    ThreadClosed {
+        thread_id: String,
+    },
+    /// A thread was archived or restored, or viewed (`MarkSeen`).
+    ThreadMarked {
+        thread_id: String,
+        archived: bool,
+        seen_at: Option<u64>,
+    },
+    /// A thread's model call reported how many tokens its context holds now.
+    ContextUpdated {
+        thread_id: String,
+        tokens: u64,
+    },
+    /// A thread's queued prompts changed.
+    QueueUpdated {
+        thread_id: String,
+        queued: Vec<QueuedPrompt>,
+    },
+    /// Streamed answer text for a message; apply with [`ChatMessage::push_text`].
+    Delta {
+        thread_id: String,
+        message_id: String,
+        text: String,
+    },
+    /// Streamed reasoning for a message; apply with [`ChatMessage::push_reasoning`].
+    ReasoningDelta {
+        thread_id: String,
+        message_id: String,
+        text: String,
+    },
+    /// A new or changed part (usually a tool call); apply with [`ChatMessage::set_part`].
+    PartUpdated {
+        thread_id: String,
+        message_id: String,
+        index: usize,
+        part: MessagePart,
+    },
+    Notice {
+        thread_id: Option<String>,
+        text: String,
+    },
+    /// The answer to `FetchImage`: the image's type and bytes (base64), or why there are none.
+    ImageLoaded {
+        thread_id: String,
+        source: ImageSource,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mime: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    Error {
+        thread_id: Option<String>,
+        message: String,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deltas_extend_matching_parts_and_tools_split_them() {
+        let mut msg = ChatMessage::new("m".into(), MessageRole::Assistant, String::new());
+        msg.streaming = true;
+        msg.push_reasoning("think");
+        msg.push_reasoning("ing");
+        msg.push_text("Hel");
+        msg.push_text("lo");
+        let tool = MessagePart::Tool(ToolPart {
+            call_id: "c".into(),
+            tool: "Bash".into(),
+            kind: ToolKind::Shell,
+            title: "Shell".into(),
+            subject: "ls".into(),
+            state: ToolState::Running,
+            duration_ms: None,
+            output: None,
+        });
+        assert!(msg.set_part(2, tool.clone()));
+        assert!(!msg.set_part(4, tool));
+        msg.push_text("!");
+        assert_eq!(msg.content, "Hello!");
+        assert_eq!(msg.parts.len(), 4);
+        assert_eq!(
+            msg.parts[0],
+            MessagePart::Reasoning {
+                text: "thinking".into()
+            }
+        );
+        assert_eq!(
+            msg.parts[1],
+            MessagePart::Text {
+                text: "Hello".into()
+            }
+        );
+        assert_eq!(msg.parts[3], MessagePart::Text { text: "!".into() });
+    }
+
+    #[test]
+    fn last_activity_is_the_latest_creation_message_or_turn_end() {
+        let message = |sent_at, duration_ms| ChatMessage {
+            sent_at,
+            duration_ms,
+            ..ChatMessage::new("m".into(), MessageRole::Assistant, String::new())
+        };
+        let mut thread = ThreadSnapshot {
+            id: "t".into(),
+            title: "T".into(),
+            workspace: "/w".into(),
+            harness: HarnessKind::Claude,
+            model: String::new(),
+            effort: EffortLevel::Medium,
+            nanocode_session_id: None,
+            status: ThreadStatus::Idle,
+            messages: Vec::new(),
+            queued: Vec::new(),
+            created_at: None,
+            context_tokens: None,
+            archived: false,
+            seen_at: None,
+        };
+        assert_eq!(thread.last_activity(), None);
+        thread.created_at = Some(1_000);
+        assert_eq!(thread.last_activity(), Some(1_000));
+        // A turn that started at 1 100 and ran 45.9 s ended at 1 145.
+        thread.messages = vec![
+            message(Some(1_050), None),
+            message(Some(1_100), Some(45_900)),
+        ];
+        assert_eq!(thread.last_activity(), Some(1_145));
+        thread.messages.push(message(None, None));
+        assert_eq!(thread.last_activity(), Some(1_145));
+    }
+
+    #[test]
+    fn titles_are_one_clean_line() {
+        assert_eq!(
+            normalize_title("  Release\n\tprep \u{7} "),
+            Some("Release prep".into())
+        );
+        assert_eq!(normalize_title(" \n\t "), None);
+        assert_eq!(
+            normalize_title(&"x".repeat(200)).unwrap().len(),
+            TITLE_LIMIT
+        );
+
+        assert_eq!(
+            prompt_title("\n  Fix the flaky build\nand more"),
+            Some("Fix the flaky build".into())
+        );
+        let long = prompt_title(
+            "Summarise every open plan in the repository and rank them by how risky they are",
+        )
+        .unwrap();
+        assert!(long.ends_with('…') && long.chars().count() <= PROMPT_TITLE_LIMIT + 1);
+        assert_eq!(long, "Summarise every open plan in the repository and…");
+        assert_eq!(prompt_title("   \n  "), None);
+    }
+
+    #[test]
+    fn reset_times_read_as_short_durations() {
+        assert_eq!(format_until(100, 200), None);
+        assert_eq!(format_until(200, 200), None);
+        assert_eq!(format_until(230, 200), Some("<1m".into()));
+        assert_eq!(format_until(200 + 14 * 60, 200), Some("14m".into()));
+        assert_eq!(
+            format_until(200 + 2 * 3600 + 14 * 60, 200),
+            Some("2h 14m".into())
+        );
+        assert_eq!(
+            format_until(200 + 3 * 86_400 + 4 * 3600 + 59, 200),
+            Some("3d 4h".into())
+        );
+        assert_eq!(format_until(200 + 4 * 3600 + 30, 200), Some("4h".into()));
+        assert_eq!(format_until(200 + 4 * 86_400 + 600, 200), Some("4d".into()));
+    }
+
+    #[test]
+    fn ids_are_uuids_and_workspaces_have_names() {
+        let id = new_id();
+        assert!(is_id(&id));
+        assert_ne!(id, new_id());
+        assert!(!is_id("welcome"));
+        assert!(!is_id("67e55044-10b1-426f-9247-bb680e5fe0c8"), "a UUIDv4");
+        assert_eq!(workspace_name("/src/jarvis/"), "jarvis");
+        assert_eq!(workspace_name("/"), "/");
+    }
+}
