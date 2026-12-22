@@ -352,6 +352,11 @@ pub(crate) enum TaskUpdate {
     },
     /// The task's thread is in this session of Antigravity's now.
     Antigravity(String),
+    /// How many tokens a model of Antigravity's takes, which only its sessions tell.
+    ContextWindow {
+        model: String,
+        tokens: usize,
+    },
     /// Nanocode had started a turn before the prompt could: the task runs that one, and the
     /// prompt is the daemon's again.
     Yielded,
@@ -407,6 +412,7 @@ impl TaskUpdate {
             | Self::Notice(_)
             | Self::Covered(_)
             | Self::Antigravity(_)
+            | Self::ContextWindow { .. }
             | Self::Yielded
             | Self::SteerRefused(_)
             | Self::SteerWithdrawn { .. } => Vec::new(),
@@ -431,6 +437,7 @@ impl TaskUpdate {
             | Self::Covered(_)
             | Self::Starting(_)
             | Self::Antigravity(_)
+            | Self::ContextWindow { .. }
             | Self::Yielded
             | Self::Session { .. }
             | Self::SteerRefused(_)

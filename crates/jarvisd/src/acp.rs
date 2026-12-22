@@ -5,7 +5,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant};
@@ -50,6 +49,8 @@ pub(crate) enum Incoming {
     Update(Value),
     /// A `session/request_permission`'s `params`, to answer with [`Acp::respond`] under `id`.
     Permission { id: Value, request: Value },
+    /// The answer to the [`Acp::prompt`] that returned `prompt`.
+    Answer { prompt: u64, reply: Reply },
 }
 
 type Reply = Result<Value, AcpError>;
@@ -71,9 +72,25 @@ struct Process {
     /// Set once `initialize` was answered.
     ready: Arc<OnceCell<()>>,
     next_id: u64,
-    pending: HashMap<u64, oneshot::Sender<Reply>>,
+    pending: HashMap<u64, Asker>,
     /// The sessions this process has open.
     sessions: HashMap<String, Session>,
+}
+
+/// Who waits for the answer to a request.
+enum Asker {
+    Call(oneshot::Sender<Reply>),
+    /// A turn, which gets it among the session's updates: in the order `agy` sent them.
+    Turn(UnboundedSender<Incoming>),
+}
+
+impl Asker {
+    fn answer(self, id: u64, reply: Reply) {
+        match self {
+            Self::Call(asker) => drop(asker.send(reply)),
+            Self::Turn(listener) => drop(listener.send(Incoming::Answer { prompt: id, reply })),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -122,6 +139,19 @@ impl Options {
     }
 }
 
+impl Process {
+    /// Sends a request, whose answer goes to `asker`, and returns its number.
+    fn send(&mut self, method: &str, params: Value, asker: Asker) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.pending.insert(id, asker);
+        let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        // A closed pipe also ends the reader, which fails what's pending.
+        let _ = self.out.send(request);
+        id
+    }
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -150,9 +180,13 @@ impl Acp {
         }
     }
 
-    /// Opens a session for work in `cwd`: a new one, or `session`, resumed if this process
-    /// doesn't have it open. Returns its id.
-    pub(crate) async fn open(&self, session: Option<&str>, cwd: &Path) -> Result<String, AcpError> {
+    /// Opens a session with `params`: a new one, or `session`, resumed if this process doesn't
+    /// have it open. Returns its id.
+    pub(crate) async fn open(
+        &self,
+        session: Option<&str>,
+        mut params: Value,
+    ) -> Result<String, AcpError> {
         let known = |id: &&str| {
             let process = lock(&self.process);
             let sessions = process.as_ref().map(|p| &p.sessions);
@@ -161,7 +195,6 @@ impl Acp {
         if let Some(id) = session.filter(known) {
             return Ok(id.to_owned());
         }
-        let mut params = json!({"cwd": cwd, "mcpServers": []});
         let method = match session {
             Some(id) => {
                 params["sessionId"] = id.into();
@@ -258,15 +291,18 @@ impl Acp {
         rx
     }
 
-    /// Prompts session `id` with `text`; the turn's end answers. Everything the turn sent
-    /// reaches the session's listener before the answer does.
-    pub(crate) fn prompt(
-        &self,
-        id: &str,
-        text: &str,
-    ) -> Result<oneshot::Receiver<Reply>, AcpError> {
-        let prompt = json!([{"type": "text", "text": text}]);
-        self.call("session/prompt", json!({"sessionId": id, "prompt": prompt}))
+    /// Prompts session `id` with content blocks `prompt`. The turn's end answers, which reaches
+    /// the session's listener after everything the turn sent, under the number this returns.
+    /// Prompted during a turn, `agy` answers one of the two at once, and the turn's end the
+    /// other.
+    pub(crate) fn prompt(&self, id: &str, prompt: Value) -> Result<u64, AcpError> {
+        let mut slot = lock(&self.process);
+        let process = slot.as_mut().ok_or_else(stopped)?;
+        let session = process.sessions.get(id);
+        let listener = session.and_then(|session| session.listener.clone());
+        let asker = Asker::Turn(listener.ok_or_else(stopped)?);
+        let params = json!({"sessionId": id, "prompt": prompt});
+        Ok(process.send("session/prompt", params, asker))
     }
 
     /// Stops session `id`'s running turn, whose prompt is then answered.
@@ -342,13 +378,8 @@ impl Acp {
     fn call(&self, method: &str, params: Value) -> Result<oneshot::Receiver<Reply>, AcpError> {
         let mut slot = lock(&self.process);
         let process = slot.as_mut().ok_or_else(stopped)?;
-        let id = process.next_id;
-        process.next_id += 1;
         let (tx, rx) = oneshot::channel();
-        process.pending.insert(id, tx);
-        let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-        // A closed pipe also ends the reader, which fails what's pending.
-        let _ = process.out.send(request);
+        process.send(method, params, Asker::Call(tx));
         Ok(rx)
     }
 
@@ -402,8 +433,8 @@ impl Acp {
             let gone = lock(&slot).take_if(|process| process.id == id);
             if let Some(process) = gone {
                 let error = AcpError::Stopped(why_stopped(&lock(&log)));
-                for (_, reply) in process.pending {
-                    let _ = reply.send(Err(error.clone()));
+                for (id, asker) in process.pending {
+                    asker.answer(id, Err(error.clone()));
                 }
             }
             // Reaps it.
@@ -425,7 +456,7 @@ async fn answer(reply: oneshot::Receiver<Reply>) -> Reply {
     reply.await.unwrap_or_else(|_| Err(stopped()))
 }
 
-fn stopped() -> AcpError {
+pub(crate) fn stopped() -> AcpError {
     AcpError::Stopped("Antigravity (`agy`) stopped".to_owned())
 }
 
@@ -473,11 +504,11 @@ fn receive(slot: &Slot, id: u32, mut message: Value) {
     };
     let request = message.get("id").filter(|id| !id.is_null()).cloned();
     let Some(method) = message.get("method").and_then(Value::as_str) else {
-        let reply = request
+        let asked = request
             .and_then(|id| id.as_u64())
-            .and_then(|id| process.pending.remove(&id));
-        if let Some(reply) = reply {
-            let _ = reply.send(read_reply(message));
+            .and_then(|id| Some((id, process.pending.remove(&id)?)));
+        if let Some((id, asker)) = asked {
+            asker.answer(id, read_reply(message));
         }
         return;
     };
@@ -550,9 +581,10 @@ mod tests {
             .unwrap();
         let acp = mock_agy::acp(&["config"]);
         exec.block_on(async {
-            let cwd = Path::new("/work/kettle");
-            let id = acp.open(None, cwd).await.unwrap();
-            assert_eq!(acp.open(Some(&id), cwd).await.unwrap(), id, "open already");
+            let params = json!({"cwd": "/work/kettle", "mcpServers": []});
+            let id = acp.open(None, params.clone()).await.unwrap();
+            let again = acp.open(Some(&id), params).await.unwrap();
+            assert_eq!(again, id, "open already");
             let settings = |acp: &Acp| {
                 let now = acp.options(&id).unwrap();
                 [now.mode, now.model, now.effort]

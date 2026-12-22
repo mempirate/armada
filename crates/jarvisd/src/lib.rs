@@ -10,7 +10,7 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use antigravity::AntigravityTurn;
+use antigravity::{AntigravityTurn, Setup};
 use attachments::AttachmentStore;
 use jarvis_proto::{
     Attachment, ChatMessage, ClientRequest, EffortLevel, HarnessKind, ImageSource,
@@ -27,7 +27,7 @@ use nanocode_sync::oneshot;
 use acp::Acp;
 use agents::{
     AgentPlan, BoundAgent, CompactJob, ForkJob, IdleAgent, RuntimeHandle, Runtimes, SessionChange,
-    SteerCommand, Target, TaskUpdate, TurnJob, close_agent,
+    SteerCommand, Target, TaskUpdate, TurnJob, close_agent, surface_instructions,
 };
 use clients::{Client, ClientId, Clients, spawn_client_io};
 use files::FileIndex;
@@ -444,6 +444,7 @@ impl RunningTask {
 /// Antigravity, as the user's own `agy` runs it.
 struct Antigravity {
     acp: Acp,
+    setup: Setup,
     /// Where its models are kept between runs.
     cache: PathBuf,
     fetch: Fetch,
@@ -704,12 +705,12 @@ impl DaemonState {
     }
 
     fn record_antigravity_models(&mut self, fetched: std::result::Result<Vec<ModelEntry>, String>) {
-        let Some(Antigravity { cache, fetch, .. }) = &mut self.antigravity else {
+        let Some(Antigravity { fetch, .. }) = &mut self.antigravity else {
             return;
         };
         fetch.in_flight = false;
         fetch.last = Some(Instant::now());
-        let offered = match fetched {
+        let mut offered = match fetched {
             Ok(offered) => offered,
             Err(err) => {
                 if fetch.error.as_ref() != Some(&err) {
@@ -721,18 +722,43 @@ impl DaemonState {
         };
         fetch.error = None;
         let known = |m: &&ModelEntry| m.harness == HarnessKind::Antigravity;
+        // `agy models` leaves out the context windows, which its sessions told.
+        for model in &mut offered {
+            let told = self.models.iter().filter(known).find(|m| m.id == model.id);
+            model.context_window = told.map_or(0, |m| m.context_window);
+        }
         if self.models.iter().filter(known).eq(&offered) {
             return;
-        }
-        if let Err(err) = antigravity::save_models(cache, &offered) {
-            eprintln!("jarvisd: saving {}: {err}", cache.display());
         }
         self.models
             .retain(|m| m.harness != HarnessKind::Antigravity);
         self.models.extend(offered);
+        self.antigravity_models_changed();
+    }
+
+    /// Keeps Antigravity's models for the next start, and tells the clients.
+    fn antigravity_models_changed(&mut self) {
+        let known = |m: &&ModelEntry| m.harness == HarnessKind::Antigravity;
+        let offered: Vec<_> = self.models.iter().filter(known).cloned().collect();
+        if let Some(Antigravity { cache, .. }) = &self.antigravity
+            && let Err(err) = antigravity::save_models(cache, &offered)
+        {
+            eprintln!("jarvisd: saving {}: {err}", cache.display());
+        }
         self.clients.broadcast(&ServerEvent::ModelsUpdated {
             models: self.models.clone(),
         });
+    }
+
+    /// Records that Antigravity's `model` takes `tokens`.
+    fn record_context_window(&mut self, model: &str, tokens: usize) {
+        let of = |m: &&mut ModelEntry| m.harness == HarnessKind::Antigravity && m.id == model;
+        if let Some(entry) = self.models.iter_mut().find(of)
+            && entry.context_window != tokens
+        {
+            entry.context_window = tokens;
+            self.antigravity_models_changed();
+        }
     }
 
     fn record_usage(
@@ -2320,22 +2346,25 @@ impl DaemonState {
 
     /// Runs an Antigravity turn as its own task, which reports back like a Nanocode one.
     fn spawn_antigravity_turn(&mut self, idx: usize, prompt: UserPrompt) {
-        let Some(acp) = self.antigravity.as_ref().map(|a| a.acp.clone()) else {
+        let Some(Antigravity { acp, setup, .. }) = &self.antigravity else {
             return self.settle(idx, Err("Antigravity isn't available".to_owned()), None);
         };
+        let (acp, setup) = (acp.clone(), setup.clone());
+        let text = prompt.agent_text();
+        let harness = HarnessKind::Antigravity;
+        let prompt = self.attachments.prompt(&text, &prompt.attachments, harness);
         let id = self.next_task_id();
-        let (mut task, cancel, _) = RunningTask::turn(id);
-        // It takes no steers yet: they stay queued, for after the turn.
-        task.steering.tx = None;
+        let (task, cancel, steers) = RunningTask::turn(id);
         let thread = &mut self.threads[idx];
         let turn = AntigravityTurn {
             acp,
+            setup,
             session: thread.antigravity.clone(),
             workspace: thread.workspace(),
             model: thread.snapshot.model.clone(),
             effort: thread.snapshot.effort,
-            prompt: prompt.agent_text().into_owned(),
-            images: !prompt.attachments.is_empty(),
+            prompt,
+            steers,
             cancel,
         };
         thread.task = Some(task);
@@ -2506,6 +2535,9 @@ impl DaemonState {
                 self.broadcast_thread(idx);
             }
             TaskUpdate::Antigravity(session) => self.record_antigravity_session(idx, session),
+            TaskUpdate::ContextWindow { model, tokens } => {
+                self.record_context_window(&model, tokens);
+            }
             TaskUpdate::Yielded => self.yielded(idx),
             TaskUpdate::SteerRefused(id) => {
                 let thread = &mut self.threads[idx];
@@ -2898,9 +2930,13 @@ pub fn run_daemon(addr: &str, home: PathBuf) -> Result<()> {
     exec.block_on(async move {
         let forks = ForkStore::new(home.join("forks"));
         let (subagent_inbox, thread_inbox) = (inbox_tx.clone(), inbox_tx.clone());
+        let shown = home.join("shown");
         let acp = antigravity::client();
         let antigravity = Some(Antigravity {
             acp: acp.clone(),
+            setup: Setup {
+                instructions: surface_instructions(&shown).into(),
+            },
             cache: home.join("antigravity.json"),
             fetch: Fetch::default(),
         });
@@ -2916,7 +2952,7 @@ pub fn run_daemon(addr: &str, home: PathBuf) -> Result<()> {
                     runtimes: Ok(Runtimes::new(
                         gate_store,
                         forks.clone(),
-                        &home.join("shown"),
+                        &shown,
                         std::sync::Arc::new(move |news| {
                             drop(subagent_inbox.send(Inbox::Subagent(news)));
                         }),
@@ -3341,12 +3377,16 @@ mod tests {
         let others = state.models.clone();
         state.antigravity = Some(Antigravity {
             acp: mock_agy::acp(&["config"]),
+            setup: Setup {
+                instructions: "".into(),
+            },
             cache: home.join("antigravity.json"),
             fetch: Fetch::default(),
         });
         let model = |id: &str| ModelEntry {
             harness: HarnessKind::Antigravity,
             id: id.into(),
+            context_window: 0,
             ..others[0].clone()
         };
         let ids = |state: &DaemonState| -> Vec<String> {
@@ -3357,12 +3397,21 @@ mod tests {
         assert_eq!(ids(&state), ["a", "b"]);
         state.record_antigravity_models(Err("offline".into()));
         assert_eq!(ids(&state), ["a", "b"]);
+
+        // A session told how much one takes, which the list doesn't.
+        let told = ModelEntry {
+            context_window: 1_048_576,
+            ..model("b")
+        };
+        state.record_context_window("b", 1_048_576);
+        state.record_context_window("gone", 1);
+        assert_eq!(state.models[others.len()..], [model("a"), told.clone()]);
         state.record_antigravity_models(Ok(vec![model("b")]));
         assert_eq!(ids(&state), ["b"]);
         assert_eq!(state.models[..others.len()], others[..]);
         assert_eq!(
             antigravity::load_models(&home.join("antigravity.json")),
-            [model("b")]
+            [told]
         );
         std::fs::remove_dir_all(home).unwrap();
     }

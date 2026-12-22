@@ -1,19 +1,23 @@
 //! Antigravity threads: their turns, run by `agy` over ACP ([`crate::acp`]) and reported like
 //! Nanocode's, and the models `agy` offers. See plans/ANTIGRAVITY.md.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use jarvis_proto::{EffortLevel, HarnessKind, ModelEntry, ToolKind, ToolState};
+use jarvis_proto::{EffortLevel, HarnessKind, ModelEntry, ToolKind, ToolState, b64, image_mime};
+use nanocode::backend::Prompt;
+use nanocode::codex::UserInput;
+use nanocode_sync::mpsc::UnboundedReceiver;
 use nanocode_sync::oneshot;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::acp::{self, Acp, AcpError, Incoming};
-use crate::agents::TaskUpdate;
+use crate::agents::{SteerCommand, TaskUpdate};
 use crate::parts::{TurnEvent, one_line, tool_part, truncate_output};
 
 /// How long opening a session may take: about a second, unless `agy` hangs.
@@ -40,17 +44,38 @@ pub(crate) fn client() -> Acp {
     })
 }
 
+/// What jarvisd gives every session it opens.
+#[derive(Clone)]
+pub(crate) struct Setup {
+    /// What agents learn about the app their replies show in.
+    pub(crate) instructions: Arc<str>,
+}
+
+impl Setup {
+    /// What opens a session for work in `workspace`: a new one, or a `resumed` one, which still
+    /// has its instructions and would add them again.
+    fn params(&self, workspace: &Path, resumed: bool) -> Value {
+        let mut params = json!({"cwd": workspace, "mcpServers": []});
+        if !resumed {
+            let prompt = json!({"systemPrompt": {"append": &*self.instructions}});
+            params["_meta"] = json!({"antigravity": prompt});
+        }
+        params
+    }
+}
+
 /// One Antigravity turn, run as its own task.
 pub(crate) struct AntigravityTurn {
     pub(crate) acp: Acp,
+    pub(crate) setup: Setup,
     /// The thread's session, or `None` to start one.
     pub(crate) session: Option<String>,
     pub(crate) workspace: PathBuf,
     pub(crate) model: String,
     pub(crate) effort: EffortLevel,
-    pub(crate) prompt: String,
-    /// Whether images came with the prompt.
-    pub(crate) images: bool,
+    pub(crate) prompt: Prompt,
+    /// What the user adds to the turn while it runs.
+    pub(crate) steers: UnboundedReceiver<SteerCommand>,
     /// Resolves with `()` to interrupt the turn, or with an error when the thread is closed.
     pub(crate) cancel: oneshot::Receiver<()>,
 }
@@ -71,9 +96,6 @@ impl AntigravityTurn {
 
     /// Runs the turn, and returns whether it was interrupted.
     async fn turn(&mut self, send: &impl Fn(TaskUpdate)) -> Result<bool, String> {
-        if self.images {
-            return Err("JARVIS can't send images to Antigravity yet".to_owned());
-        }
         let opening = nanocode_executor::timeout(OPEN_TIMEOUT, self.open(send)).await;
         let session = opening.map_err(|_| "Antigravity (`agy`) doesn't answer".to_owned())??;
         match self.cancel.try_recv() {
@@ -88,12 +110,63 @@ impl AntigravityTurn {
 
         let mut incoming = self.acp.listen(&session);
         let mut feed = Feed::default();
-        let prompted = self.acp.prompt(&session, &self.prompt);
-        let mut reply = prompted.map_err(|err| err.to_string())?;
+        let prompted = self.acp.prompt(&session, blocks(&self.prompt));
+        // The turn's prompt and the steers after it, less the ones `agy` answered.
+        let mut prompts = VecDeque::from([Prompted {
+            number: prompted.map_err(|err| err.to_string())?,
+            steer: None,
+        }]);
+        let mut accepted = HashSet::new();
         let reply = loop {
             nanocode_sync::select! {
-                Some(message) = incoming.recv() => self.receive(message, &mut feed, send),
-                reply = &mut reply => break Some(reply),
+                message = incoming.recv() => {
+                    let (number, reply) = match message {
+                        Some(Incoming::Answer { prompt, reply }) => (prompt, reply),
+                        Some(message) => {
+                            self.receive(message, &mut feed, send);
+                            continue;
+                        }
+                        // jarvisd ended the process.
+                        None => break Some(Err(acp::stopped())),
+                    };
+                    let Some(at) = prompts.iter().position(|p| p.number == number) else {
+                        continue;
+                    };
+                    let answered = prompts.remove(at).and_then(|prompt| prompt.steer);
+                    if prompts.is_empty() {
+                        answered.into_iter().for_each(|id| feed.taken(id));
+                        break Some(reply);
+                    }
+                    // The turn goes on with the others. `agy` may take ones that come together
+                    // in either order.
+                    if let (Err(err @ AcpError::Refused { .. }), Some(id)) = (&reply, &answered) {
+                        accepted.remove(id);
+                        send(TaskUpdate::Notice(format!(
+                            "Could not steer the turn ({err}): the message runs after it"
+                        )));
+                        send(TaskUpdate::SteerRefused(id.clone()));
+                    } else if !feed.stopping {
+                        let next = prompts.get_mut(at).and_then(|prompt| prompt.steer.take());
+                        answered.into_iter().chain(next).for_each(|id| feed.taken(id));
+                    }
+                }
+                Some(command) = self.steers.recv(), if !feed.stopping => match command {
+                    SteerCommand::Send { id, prompt } => {
+                        match self.acp.prompt(&session, blocks(&prompt)) {
+                            Ok(number) => {
+                                accepted.insert(id.clone());
+                                prompts.push_back(Prompted { number, steer: Some(id) });
+                            }
+                            // `agy` is gone, and the turn with it.
+                            Err(_) => send(TaskUpdate::SteerRefused(id)),
+                        }
+                    }
+                    SteerCommand::Withdraw(id) => {
+                        // `agy` can't give one back.
+                        let withdrawn = !accepted.contains(&id);
+                        send(TaskUpdate::SteerWithdrawn { id, withdrawn });
+                    }
+                },
                 // `Ok` is an interrupt; an error means the thread was closed.
                 stop = &mut self.cancel, if !feed.stopping => {
                     feed.stopping = true;
@@ -112,17 +185,16 @@ impl AntigravityTurn {
                 } => break None,
             }
         };
-        // What the turn sent before it ended.
-        while let Ok(message) = incoming.try_recv() {
-            self.receive(message, &mut feed, send);
+        // `agy` has the ones the turn ended without getting to.
+        for (id, _) in feed.steers.drain(..) {
+            send(TaskUpdate::Event(TurnEvent::Steered(id)));
         }
         if feed.stopping {
             return Ok(true);
         }
-        let reply = match reply {
-            Some(Ok(reply)) => reply.map_err(|err| err.to_string())?,
-            _ => return Err("Antigravity (`agy`) stopped".to_owned()),
-        };
+        // Only a turn that was told to stop isn't waited for.
+        let reply = reply.unwrap_or_else(|| Err(acp::stopped()));
+        let reply = reply.map_err(|err| err.to_string())?;
         match reply.get("stopReason").and_then(Value::as_str) {
             Some("cancelled") => Ok(true),
             Some("refusal") => Err("Antigravity's model refused to go on".to_owned()),
@@ -143,15 +215,14 @@ impl AntigravityTurn {
 
     /// Opens the thread's session with the turn's settings.
     async fn open(&self, send: &impl Fn(TaskUpdate)) -> Result<String, String> {
-        let mut opened = self
-            .acp
-            .open(self.session.as_deref(), &self.workspace)
-            .await;
+        let params = |resumed| self.setup.params(&self.workspace, resumed);
+        let session = self.session.as_deref();
+        let mut opened = self.acp.open(session, params(session.is_some())).await;
         // Its conversation may have been deleted in `agy`: the thread goes on in a new one.
         if let (Err(AcpError::Refused { code: -32603, .. }), Some(id)) = (&opened, &self.session)
             && self.acp.is_gone(id).await
         {
-            opened = self.acp.open(None, &self.workspace).await;
+            opened = self.acp.open(None, params(false)).await;
         }
         let session = opened.map_err(|err| err.to_string())?;
         if self.session.as_ref() != Some(&session) {
@@ -165,16 +236,57 @@ impl AntigravityTurn {
     fn receive(&self, message: Incoming, feed: &mut Feed, send: &impl Fn(TaskUpdate)) {
         match message {
             Incoming::Update(update) => {
+                if let Some(tokens) = feed.new_window(&update) {
+                    let model = self.model.clone();
+                    send(TaskUpdate::ContextWindow { model, tokens });
+                }
+                for id in feed.read(&update) {
+                    send(TaskUpdate::Event(TurnEvent::Steered(id)));
+                }
                 if let Some(event) = feed.event(&update) {
                     send(TaskUpdate::Event(event));
                 }
             }
+            // The turn's own (see `turn`).
+            Incoming::Answer { .. } => {}
             Incoming::Permission { id, request } => {
                 self.acp.respond(&id, acp::declined(&request));
                 feed.declined(&request);
             }
         }
     }
+}
+
+/// A prompt `agy` hasn't answered.
+struct Prompted {
+    /// Its number, which the answer comes with.
+    number: u64,
+    /// Which steer it is, until the turn took it.
+    steer: Option<String>,
+}
+
+/// `prompt` as ACP's content blocks.
+fn blocks(prompt: &Prompt) -> Value {
+    use nanocode::backend::PromptInput;
+    let text = |text: &str| json!({"type": "text", "text": text});
+    let items = match &prompt.instruction {
+        PromptInput::Text(said) => return json!([text(said)]),
+        PromptInput::Content(items) => items,
+    };
+    let blocks = items.iter().filter_map(|item| match item {
+        UserInput::Text { text: said } => Some(text(said)),
+        UserInput::LocalImage { path, .. } => Some(match std::fs::read(path) {
+            Ok(bytes) => json!({
+                "type": "image",
+                "mimeType": image_mime(&bytes).unwrap_or("image/png"),
+                "data": b64::encode(&bytes),
+            }),
+            Err(err) => text(&format!("[an image could not be read: {err}]")),
+        }),
+        // JARVIS sends nothing else.
+        _ => None,
+    });
+    blocks.collect()
 }
 
 /// Turns a running turn's updates into the thread's events.
@@ -186,6 +298,15 @@ struct Feed {
     declined: HashSet<String>,
     /// The declined call the turn ended with, unless it goes on after all.
     ended_by: Option<String>,
+    /// How many model calls have ended. Each ends with a `usage_update`, which comes after
+    /// what the model said and before the tools it called.
+    calls: usize,
+    /// The model said something since then: another call is under way.
+    speaking: bool,
+    /// The steers the turn took, each with the number of the first model call that reads it.
+    steers: Vec<(String, usize)>,
+    /// The size of the context window, as last reported.
+    window: usize,
     /// The turn was told to stop.
     stopping: bool,
     /// When to stop waiting for it to.
@@ -198,11 +319,47 @@ fn str_at<'a>(value: &'a Value, pointer: &str) -> &'a str {
 }
 
 impl Feed {
+    /// The turn took steer `id`. A model call that is under way doesn't know it yet, which
+    /// only shows once it said something: before, the steer shows a call early.
+    fn taken(&mut self, id: String) {
+        let next = self.calls + 1 + usize::from(self.speaking);
+        self.steers.push((id, next));
+    }
+
+    /// The steers the agent had read when it did what `update` says, and that weren't shown.
+    fn read(&mut self, update: &Value) -> Vec<String> {
+        let call = match str_at(update, "/sessionUpdate") {
+            "agent_message_chunk" | "agent_thought_chunk" => self.calls + 1,
+            "tool_call" => self.calls,
+            _ => return Vec::new(),
+        };
+        let read = self.steers.extract_if(.., |(_, first)| *first <= call);
+        read.map(|(id, _)| id).collect()
+    }
+
+    /// The context window `update` reports, if it's news.
+    fn new_window(&mut self, update: &Value) -> Option<usize> {
+        if str_at(update, "/sessionUpdate") != "usage_update" {
+            return None;
+        }
+        let size = usize::try_from(update.get("size")?.as_u64()?).ok()?;
+        (std::mem::replace(&mut self.window, size) != size).then_some(size)
+    }
+
     fn event(&mut self, update: &Value) -> Option<TurnEvent> {
         let text = || Some(str_at(update, "/content/text").to_owned()).filter(|t| !t.is_empty());
-        let event = match str_at(update, "/sessionUpdate") {
+        let kind = str_at(update, "/sessionUpdate");
+        self.speaking |= matches!(kind, "agent_message_chunk" | "agent_thought_chunk");
+        let event = match kind {
             "agent_message_chunk" => TurnEvent::Text(text()?),
             "agent_thought_chunk" => TurnEvent::Reasoning(text()?),
+            "usage_update" => {
+                self.calls += 1;
+                self.speaking = false;
+                // A new session starts at none.
+                let used = update.get("used")?.as_u64().filter(|&used| used > 0)?;
+                return Some(TurnEvent::Context(used));
+            }
             "tool_call" => {
                 let call = str_at(update, "/toolCallId").to_owned();
                 self.started.insert(call.clone(), Instant::now());
@@ -440,6 +597,22 @@ mod tests {
         session: Option<String>,
         outcome: Result<String, String>,
         interrupted: bool,
+        /// Each steer, with how many parts the reply had when the agent read it.
+        steered: Vec<(String, usize)>,
+        /// The steers the turn left to the daemon.
+        refused: Vec<String>,
+        /// The last size of the context, and the model's window.
+        context: (u64, usize),
+    }
+
+    /// What happens to a turn at its first tool call.
+    enum Then<'a> {
+        Go,
+        Stop,
+        /// It's steered with this prompt, as steer "s1", which is then asked back.
+        Steer(&'a str),
+        /// The same, but at once.
+        SteerAtOnce(&'a str),
     }
 
     impl Ran {
@@ -454,39 +627,79 @@ mod tests {
         }
     }
 
-    /// Runs `prompt` in `session`, interrupting it at its first tool call if `stop`.
-    fn run(acp: &Acp, session: Option<&str>, prompt: &str, stop: bool) -> Ran {
+    fn run(acp: &Acp, session: Option<&str>, prompt: &str) -> Ran {
+        run_with(acp, session, Prompt::new(prompt), Then::Go)
+    }
+
+    fn setup() -> Setup {
+        Setup {
+            instructions: "Replies show in JARVIS.".into(),
+        }
+    }
+
+    /// Runs `prompt` in `session`.
+    fn run_with(acp: &Acp, session: Option<&str>, prompt: Prompt, then: Then<'_>) -> Ran {
         let exec = nanocode_executor::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
         let (cancel_tx, cancel) = oneshot::channel();
-        let cancel_tx = RefCell::new(Some(cancel_tx));
+        let (steer_tx, steers) = nanocode_sync::mpsc::unbounded_channel();
+        let steer = |text: &str| {
+            let (id, prompt) = ("s1".to_owned(), Prompt::new(text));
+            steer_tx
+                .send(SteerCommand::Send { id, prompt })
+                .ok()
+                .unwrap();
+            let back = SteerCommand::Withdraw("s1".into());
+            steer_tx.send(back).ok().unwrap();
+        };
+        if let Then::SteerAtOnce(text) = then {
+            steer(text);
+        }
+        let first_call = RefCell::new(Some((cancel_tx, then)));
         let ran = RefCell::new(Ran {
             reply: ChatMessage::new(new_id(), MessageRole::Assistant, String::new()),
             session: None,
             outcome: Err("still running".into()),
             interrupted: false,
+            steered: Vec::new(),
+            refused: Vec::new(),
+            context: (0, 0),
         });
         let turn = AntigravityTurn {
             acp: acp.clone(),
+            setup: setup(),
             session: session.map(str::to_owned),
             workspace: "/work/kettle".into(),
             model: "gemini-4-neon".into(),
             effort: EffortLevel::Low,
-            prompt: prompt.into(),
-            images: false,
+            prompt,
+            steers,
             cancel,
         };
         exec.block_on(turn.run(|update| {
             let ran = &mut *ran.borrow_mut();
             match update {
+                TaskUpdate::Event(TurnEvent::Steered(id)) => {
+                    ran.steered.push((id, ran.reply.parts.len()));
+                }
+                TaskUpdate::Event(TurnEvent::Context(tokens)) => ran.context.0 = tokens,
+                TaskUpdate::ContextWindow { tokens, .. } => ran.context.1 = tokens,
+                TaskUpdate::SteerRefused(id) => ran.refused.push(id),
+                TaskUpdate::SteerWithdrawn { withdrawn, .. } => assert!(!withdrawn),
                 TaskUpdate::Event(event) => {
-                    if stop
-                        && matches!(event, TurnEvent::ToolCall(_))
-                        && let Some(cancel) = cancel_tx.borrow_mut().take()
-                    {
-                        cancel.send(()).unwrap();
+                    if matches!(event, TurnEvent::ToolCall(_)) {
+                        let mut first = first_call.borrow_mut();
+                        match first.take() {
+                            Some((cancel, Then::Stop)) => cancel.send(()).unwrap(),
+                            Some((cancel, Then::Steer(text))) => {
+                                steer(text);
+                                *first = Some((cancel, Then::Go));
+                            }
+                            // Dropping it would close the thread.
+                            go => *first = go,
+                        }
                     }
                     apply_event(&mut ran.reply, "", event);
                 }
@@ -508,9 +721,10 @@ mod tests {
     #[test]
     fn a_turn_shows_its_steps_and_a_declined_call_says_why_it_ended() {
         let acp = mock_agy::acp(&["tools"]);
-        let ran = run(&acp, None, LIST, false);
+        let ran = run(&acp, None, LIST);
         assert_eq!(ran.outcome, Ok(String::new()));
         assert!(!ran.interrupted);
+        assert_eq!(ran.context, (14_811, 1_048_576));
         let tools: Vec<_> = ran
             .tools()
             .iter()
@@ -534,7 +748,7 @@ mod tests {
 
         // The next turn stays in the session.
         let session = ran.session.unwrap();
-        let ran = run(&acp, Some(&session), THREADS, false);
+        let ran = run(&acp, Some(&session), THREADS);
         assert_eq!(ran.session, None);
         assert_eq!(ran.tools()[0].state, ToolState::Failed);
         assert_eq!(ran.tools()[0].output.as_deref(), Some(DECLINED));
@@ -547,24 +761,119 @@ mod tests {
     fn an_interrupt_stops_the_running_command() {
         let acp = mock_agy::acp(&["steer-cancel"]);
         let prompt = "Run `sleep 30; echo late` with run_command and wait for it to finish.";
-        let ran = run(&acp, None, prompt, true);
+        let ran = run_with(&acp, None, Prompt::new(prompt), Then::Stop);
         assert!(ran.interrupted);
         assert_eq!(ran.outcome, Ok(String::new()));
         assert_eq!(ran.tools()[0].state, ToolState::Stopped);
         assert_eq!(ran.tools()[0].output, None);
-        let ran = run(&acp, ran.session.as_deref(), "Say only OK.", false);
+        let ran = run(&acp, ran.session.as_deref(), "Say only OK.");
         assert_eq!(ran.reply.content, "OK");
         acp.shut_down();
     }
 
     #[test]
+    fn a_steer_shows_where_the_agent_read_it_and_the_turn_goes_on() {
+        let acp = mock_agy::acp(&["steer-cancel"]);
+        let prompt = "Run `sleep 6; echo first` with run_command and wait for it, then say what \
+             it printed in one sentence.";
+        let steer = Then::Steer("Also include the word BANANA in your answer.");
+        let ran = run_with(&acp, None, Prompt::new(prompt), steer);
+        assert_eq!(ran.outcome, Ok(String::new()));
+        assert_eq!(ran.reply.content, "The command printed `first` (BANANA).");
+        assert_eq!(ran.tools()[0].state, ToolState::Completed);
+        // After the call it was sent during, before the answer.
+        assert_eq!(ran.steered, [("s1".to_owned(), 1)]);
+        assert!(ran.refused.is_empty());
+        acp.shut_down();
+    }
+
+    #[test]
+    fn a_steer_agy_takes_before_the_prompt_leaves_the_turn_running() {
+        let acp = mock_agy::acp(&["steer-early"]);
+        let prompt = Prompt::new("Without tools: say ONE.");
+        let ran = run_with(&acp, None, prompt, Then::SteerAtOnce("And say TWO."));
+        assert_eq!(ran.outcome, Ok(String::new()));
+        assert_eq!(ran.reply.content, "ONE\nTWO");
+        assert_eq!(ran.steered, [("s1".to_owned(), 0)]);
+        acp.shut_down();
+    }
+
+    #[test]
+    fn a_steer_waits_for_the_model_call_under_way_and_its_tools() {
+        let chunk = |text: &str| {
+            json!({
+                "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text},
+            })
+        };
+        let usage = json!({"sessionUpdate": "usage_update", "used": 9, "size": 10});
+        let call = json!({"sessionUpdate": "tool_call", "toolCallId": "a", "name": "run_command"});
+        let mut feed = Feed::default();
+        let mut read = |update: &Value, taken: Option<&str>| {
+            let read = feed.read(update);
+            feed.event(update);
+            taken.into_iter().for_each(|id| feed.taken(id.to_owned()));
+            read
+        };
+        assert!(read(&usage, None).is_empty());
+        assert!(read(&chunk("I'll"), Some("s1")).is_empty());
+        assert!(read(&chunk(" look"), None).is_empty());
+        assert!(read(&usage, None).is_empty());
+        assert!(
+            read(&call, Some("s2")).is_empty(),
+            "the call it said that in"
+        );
+        assert_eq!(read(&chunk("Sure"), None), ["s1", "s2"]);
+        // The next call may start with a tool.
+        assert!(read(&usage, None).is_empty());
+        assert!(read(&call, Some("s3")).is_empty());
+        assert!(read(&usage, None).is_empty());
+        assert_eq!(read(&call, None), ["s3"]);
+    }
+
+    #[test]
+    fn images_go_along_with_the_prompt() {
+        let path = std::env::temp_dir().join(format!("jarvisd-image-{}.png", new_id()));
+        std::fs::write(&path, b"\x89PNG\r\n\x1a\n").unwrap();
+        let said = "What colour is this? One word. Also remember the fruit PLUM.";
+        let (text, detail) = (said.to_owned(), None);
+        let image = path.clone();
+        let prompt = Prompt::content([
+            UserInput::Text { text },
+            UserInput::LocalImage {
+                path: image,
+                detail,
+            },
+        ]);
+        let sent = blocks(&prompt);
+        assert_eq!(sent[0], json!({"type": "text", "text": said}));
+        let image = json!({"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo="});
+        assert_eq!(sent[1], image);
+        let acp = mock_agy::acp(&["image-compact"]);
+        let ran = run_with(&acp, None, prompt.clone(), Then::Go);
+        assert_eq!(ran.reply.content, "Red");
+        acp.shut_down();
+
+        std::fs::remove_file(path).unwrap();
+        let sent = blocks(&prompt);
+        assert!(sent[1]["text"].as_str().unwrap().contains("not be read"));
+    }
+
+    #[test]
+    fn sessions_get_the_instructions_once() {
+        let params = |resumed| setup().params(Path::new("/work/kettle"), resumed);
+        let append = "/_meta/antigravity/systemPrompt/append";
+        assert!(params(false).pointer(append).is_some());
+        assert!(params(true).pointer(append).is_none());
+    }
+
+    #[test]
     fn a_turn_after_agy_stopped_resumes_the_session() {
         let acp = mock_agy::acp(&["tools!", "crash-resume"]);
-        let error = run(&acp, None, LIST, false).outcome.unwrap_err();
+        let error = run(&acp, None, LIST).outcome.unwrap_err();
         assert!(error.ends_with("unexpectedly: out of kettles"), "{error}");
         let session = "bef47dfe-7dd2-49a7-b87c-5d409345d6ff";
         let prompt = "Without tools: which fruit did I name? One word.";
-        let ran = run(&acp, Some(session), prompt, false);
+        let ran = run(&acp, Some(session), prompt);
         assert_eq!((ran.session, ran.reply.content.as_str()), (None, "PLUM"));
         acp.shut_down();
     }
@@ -573,7 +882,7 @@ mod tests {
     fn a_deleted_conversation_starts_over_but_an_unreadable_one_fails() {
         let acp = mock_agy::acp(&["gone"]);
         let deleted = "f1c8a8e1-2f09-413b-8824-3619853e6d5d";
-        let ran = run(&acp, Some(deleted), "Say only HELLO.", false);
+        let ran = run(&acp, Some(deleted), "Say only HELLO.");
         assert_eq!(ran.reply.content, "HELLO");
         let session = ran.session.unwrap();
         assert_ne!(session, deleted);
@@ -581,7 +890,7 @@ mod tests {
 
         // `agy` still lists it: starting over would lose it.
         let acp = mock_agy::acp(&["gone-listed"]);
-        let ran = run(&acp, Some(deleted), "Say only HELLO.", false);
+        let ran = run(&acp, Some(deleted), "Say only HELLO.");
         assert_eq!(ran.session, None);
         let error = ran.outcome.unwrap_err();
         assert!(error.contains("Failed to read session"), "{error}");
@@ -591,11 +900,11 @@ mod tests {
     #[test]
     fn failures_say_what_to_do() {
         let acp = mock_agy::acp(&["signed-out"]);
-        let error = run(&acp, None, "Hi", false).outcome.unwrap_err();
+        let error = run(&acp, None, "Hi").outcome.unwrap_err();
         assert!(error.contains("agy login"), "{error}");
         acp.shut_down();
         let missing = Acp::new(|| Command::new("/nonexistent/agy"));
-        let error = run(&missing, None, "Hi", false).outcome.unwrap_err();
+        let error = run(&missing, None, "Hi").outcome.unwrap_err();
         assert!(error.contains("JARVIS_AGY_BIN"), "{error}");
     }
 
