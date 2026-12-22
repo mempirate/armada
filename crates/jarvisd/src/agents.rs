@@ -14,6 +14,7 @@ use nanocode::{
 use nanocode_sync::mpsc::UnboundedReceiver;
 use nanocode_sync::{OnceCell, oneshot};
 
+use crate::forks::ForkStore;
 use crate::models::{effort_from_thinking, thinking_from_effort};
 use crate::parts::{TurnEvent, decode_event};
 use crate::sessions::harness_of;
@@ -32,6 +33,7 @@ pub(crate) struct BoundAgent {
 /// store, so one session catalog sees every workspace's sessions.
 pub(crate) struct Runtimes {
     gates: gates::SharedGates,
+    forks: ForkStore,
     /// What agents learn about the app their replies show in ([`surface_instructions`]).
     instructions: Arc<str>,
     cells: HashMap<PathBuf, Arc<OnceCell<Nanocode>>>,
@@ -39,9 +41,10 @@ pub(crate) struct Runtimes {
 
 impl Runtimes {
     /// Runtimes whose agents keep images they show in `shown`.
-    pub(crate) fn new(gates: gates::SharedGates, shown: &Path) -> Self {
+    pub(crate) fn new(gates: gates::SharedGates, forks: ForkStore, shown: &Path) -> Self {
         Self {
             gates,
+            forks,
             instructions: surface_instructions(shown).into(),
             cells: HashMap::new(),
         }
@@ -50,6 +53,7 @@ impl Runtimes {
     pub(crate) fn for_workspace(&mut self, workspace: &Path) -> RuntimeHandle {
         RuntimeHandle {
             gates: Arc::clone(&self.gates),
+            forks: self.forks.clone(),
             instructions: Arc::clone(&self.instructions),
             workspace: workspace.to_path_buf(),
             cell: Arc::clone(self.cells.entry(workspace.to_path_buf()).or_default()),
@@ -61,6 +65,7 @@ impl Runtimes {
 #[derive(Clone)]
 pub(crate) struct RuntimeHandle {
     gates: gates::SharedGates,
+    forks: ForkStore,
     instructions: Arc<str>,
     workspace: PathBuf,
     cell: Arc<OnceCell<Nanocode>>,
@@ -78,6 +83,24 @@ impl RuntimeHandle {
                     self.workspace.display()
                 )
             })
+    }
+
+    /// Reopens stored session `id`, or a fork that isn't stored yet.
+    async fn open_session(
+        &self,
+        runtime: &Nanocode,
+        id: &str,
+    ) -> Result<(Agent, AgentEvents), String> {
+        let stored = self.gates.tip(&gates::log::Session::new(id)).await;
+        if !matches!(stored, Ok(Some(_)))
+            && let Some(resumed) = self.forks.reopen(runtime, id).await
+        {
+            return resumed;
+        }
+        runtime
+            .open_session(id)
+            .await
+            .map_err(|err| err.to_string())
     }
 }
 
@@ -291,7 +314,7 @@ pub(crate) struct TurnJob {
 impl TurnJob {
     pub(crate) async fn run(self, send: impl Fn(TaskUpdate)) {
         let Self {
-            runtime,
+            runtime: handle,
             plan,
             bound,
             target,
@@ -309,11 +332,12 @@ impl TurnJob {
             });
         };
         let finish = |bound: Option<BoundAgent>, outcome| end(bound, outcome, false, None);
-        let runtime = match runtime.get().await {
+        let runtime = match handle.get().await {
             Ok(runtime) => runtime,
             Err(err) => return finish(bound, Err(err)),
         };
-        let (mut bound, fresh) = match prepare_agent(&runtime, plan, bound, &target, &send).await {
+        let prepared = prepare_agent(&handle, &runtime, plan, bound, &target, &send).await;
+        let (mut bound, fresh) = match prepared {
             Ok(prepared) => prepared,
             Err(err) => return finish(None, Err(err)),
         };
@@ -391,6 +415,7 @@ impl TurnJob {
         let (outcome, checkpoint) = match outcome {
             Err(_) if interrupted => (Ok(String::new()), None),
             Ok(result) => {
+                handle.forks.started(bound.agent.session_id());
                 // Only a turn with a boundary can be forked from, as in the Nanocode CLI.
                 let checkpoint = result
                     .boundary()
@@ -482,7 +507,7 @@ impl ForkJob {
         };
         let source = match self.bound {
             Some(bound) => bound,
-            None => match open_agent(&runtime, &self.session).await {
+            None => match open_agent(&self.runtime, &runtime, &self.session).await {
                 Ok(bound) => {
                     send(TaskUpdate::Session {
                         agent: bound.agent.clone(),
@@ -498,10 +523,11 @@ impl ForkJob {
                 }
             },
         };
-        let fork = source
-            .agent
-            .fork(self.point)
-            .await
+        let fork = match source.agent.fork(self.point).await {
+            Ok((fork, _)) => self.runtime.forks.keep(&runtime, fork).await,
+            Err(err) => Err(err.to_string()),
+        };
+        let fork = fork
             .map(|(agent, events)| {
                 Box::new(BoundAgent {
                     harness: source.harness,
@@ -534,6 +560,7 @@ pub(crate) async fn save_title(agent: &Agent, title: SessionTitle) -> Result<(),
 /// and the session takes the model, or else in a new session that inherits the history.
 /// Also returns whether the agent is new to the thread.
 async fn prepare_agent(
+    handle: &RuntimeHandle,
     runtime: &Nanocode,
     plan: AgentPlan,
     bound: Option<BoundAgent>,
@@ -545,7 +572,7 @@ async fn prepare_agent(
     let (mut restart, mut session_id, mut fresh) = (None, None, false);
     let bound = match (bound, plan) {
         (Some(bound), _) => Some(bound),
-        (None, AgentPlan::Reopen(stored)) => match open_agent(runtime, &stored).await {
+        (None, AgentPlan::Reopen(stored)) => match open_agent(handle, runtime, &stored).await {
             Ok(bound) => {
                 send(TaskUpdate::Session {
                     agent: bound.agent.clone(),
@@ -641,11 +668,12 @@ async fn apply_effort(bound: &mut BoundAgent, effort: EffortLevel, send: &impl F
 }
 
 /// Reopens a stored session, as the CLI resumes one, with the settings it was left with.
-async fn open_agent(runtime: &Nanocode, session_id: &str) -> Result<BoundAgent, String> {
-    let (agent, events) = runtime
-        .open_session(session_id)
-        .await
-        .map_err(|err| err.to_string())?;
+async fn open_agent(
+    handle: &RuntimeHandle,
+    runtime: &Nanocode,
+    session_id: &str,
+) -> Result<BoundAgent, String> {
+    let (agent, events) = handle.open_session(runtime, session_id).await?;
     let settings = match harness_of(&agent.harness_family()) {
         Some(harness) => agent
             .settings()

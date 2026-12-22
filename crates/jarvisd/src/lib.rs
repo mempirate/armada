@@ -29,6 +29,7 @@ use agents::{
 };
 use clients::{Client, ClientId, Clients, spawn_client_io};
 use files::FileIndex;
+use forks::{ForkStore, Kept};
 use models::{default_model, model_entry, model_name, model_selection};
 use parts::{TurnEvent, apply_event, finish_message, replay_id, replay_steered};
 use registry::{Registry, RegistryWriter, ThreadEntry, ThreadSettings};
@@ -38,6 +39,7 @@ mod agents;
 mod attachments;
 mod clients;
 mod files;
+mod forks;
 mod models;
 mod parts;
 mod registry;
@@ -288,6 +290,8 @@ impl ThreadRecord {
             seen_at: self.snapshot.seen_at,
             attachments: self.prompt_attachments(),
             steers: self.steer_prompts(),
+            parent: self.snapshot.parent.clone(),
+            context_tokens: self.snapshot.context_tokens,
         }
     }
 
@@ -435,6 +439,7 @@ struct Backend {
     runtimes: std::result::Result<Runtimes, String>,
     /// Where the images sent with prompts are kept.
     attachments: AttachmentStore,
+    forks: ForkStore,
     catalog: Option<SessionCatalog>,
     /// Whether to fetch subscription usage limits from the providers.
     fetch_usage: bool,
@@ -456,6 +461,8 @@ struct DaemonState {
     registry: Registry,
     writer: RegistryWriter,
     attachments: AttachmentStore,
+    /// What forked sessions start with, which Nanocode doesn't keep.
+    forks: ForkStore,
     threads: Vec<ThreadRecord>,
     next_task_id: u64,
     /// Tasks still running for threads that were closed, with their thread ids: the
@@ -497,6 +504,7 @@ impl DaemonState {
             registry,
             writer,
             attachments: backend.attachments,
+            forks: backend.forks,
             threads: Vec::new(),
             next_task_id: 1,
             closed_tasks: HashMap::new(),
@@ -1125,8 +1133,18 @@ impl DaemonState {
                     self.closed_tasks.insert(task.id, thread_id.clone());
                 }
                 self.forget_images(&thread);
+                self.forks.remove(&thread.sessions);
                 if let Some(bound) = thread.agent {
                     nanocode_executor::spawn(close_agent(bound.agent));
+                }
+                // Its forks hang under what it was forked from itself.
+                for idx in 0..self.threads.len() {
+                    let snap = &mut self.threads[idx].snapshot;
+                    if snap.parent.as_ref() == Some(&thread_id) {
+                        snap.parent.clone_from(&thread.snapshot.parent);
+                        self.save_thread(idx);
+                        self.broadcast_thread(idx);
+                    }
                 }
                 self.clients
                     .broadcast(&ServerEvent::ThreadClosed { thread_id });
@@ -1195,6 +1213,7 @@ impl DaemonState {
             context_tokens: None,
             archived: false,
             seen_at: Some(unix_now()),
+            parent: None,
         };
         self.threads.insert(0, ThreadRecord::new(snapshot, kind));
         self.broadcast_thread(0);
@@ -1392,15 +1411,19 @@ impl DaemonState {
             nanocode_executor::spawn(close_agent(source.agent));
         }
         let session = bound.agent.session_id().to_owned();
-        thread.dropped.extend(thread.sessions.pop());
+        let left = thread.sessions.pop();
+        self.forks.remove(&left);
+        thread.dropped.extend(left);
         thread.sessions.push(session.clone());
         thread.snapshot.nanocode_session_id = Some(session);
         thread.handle = Some(bound.agent.clone());
         thread.agent = Some(*bound);
+        thread.snapshot.context_tokens = None;
         if let Some(end) = thread.snapshot.messages.iter().position(|m| m.id == upto) {
             thread.truncate_after(end);
         }
         thread.snapshot.status = ThreadStatus::Idle;
+        self.save_fork(idx);
         self.save_thread(idx);
         self.broadcast_thread(idx);
         if let Some(prompt) = prompt {
@@ -1418,12 +1441,65 @@ impl DaemonState {
         }
         thread.handle = None;
         let sessions = std::mem::take(&mut thread.sessions);
+        self.forks.remove(&sessions);
         thread.dropped.extend(sessions);
         thread.snapshot.nanocode_session_id = None;
+        thread.snapshot.context_tokens = None;
         thread.snapshot.messages.clear();
         thread.turns.clear();
         self.save_thread(idx);
         self.broadcast_thread(idx);
+    }
+
+    /// Keeps what thread `idx` shows as it starts in a fork, whose transcript won't have it.
+    fn save_fork(&mut self, idx: usize) {
+        self.keep_messages(idx, 0);
+    }
+
+    /// Keeps what thread `idx` shows, for after a restart: its session's transcript has none
+    /// of it but its first `covers` items.
+    fn keep_messages(&mut self, idx: usize, covers: usize) {
+        let snap = &self.threads[idx].snapshot;
+        let kept = Kept {
+            messages: snap.messages.clone(),
+            covers,
+        };
+        if let Some(session) = &snap.nanocode_session_id
+            && let Err(err) = self.forks.save_messages(session, &kept)
+        {
+            self.notice(
+                snap.id.clone(),
+                format!("Could not save the messages so far, which won't show after jarvisd restarts: {err}"),
+            );
+        }
+    }
+
+    /// The forks threads are in that Nanocode's store doesn't have yet, described like the
+    /// sessions `listed` that it does.
+    fn unstarted_forks(&self, listed: &[SessionSummary]) -> Vec<SessionSummary> {
+        let listed: HashSet<&str> = listed
+            .iter()
+            .map(|summary| summary.record.session_id.as_str())
+            .collect();
+        let open = self.registry.threads.values().filter(|entry| !entry.closed);
+        open.filter_map(|entry| {
+            let session = entry.sessions.last()?;
+            if listed.contains(session.as_str()) {
+                return None;
+            }
+            let since = self.forks.unstarted_since(session)?;
+            let settings = entry.settings.as_ref()?;
+            let model = model_selection(settings.harness, &settings.model).ok()?;
+            let workspace = Some(entry.workspace.clone());
+            let mut record = SessionRecord::root(session.clone(), model, workspace);
+            record.created_at_ms = since;
+            record.updated_at_ms = since;
+            Some(SessionSummary {
+                record,
+                preview: None,
+            })
+        })
+        .collect()
     }
 
     fn runtime_for(&mut self, idx: usize) -> std::result::Result<RuntimeHandle, String> {
@@ -1493,9 +1569,11 @@ impl DaemonState {
             messages,
             queued: Vec::new(),
             created_at: Some(unix_now()),
-            context_tokens: None,
+            // A fork from an earlier turn holds less, but not known how much.
+            context_tokens: src.context_tokens.filter(|_| upto.is_none()),
             archived: false,
             seen_at: Some(unix_now()),
+            parent: Some(src.id.clone()),
         };
         let mut record = ThreadRecord::new(snapshot, kind);
         record.sessions.extend(session);
@@ -1503,6 +1581,7 @@ impl DaemonState {
         record.handle = bound.as_ref().map(|b| b.agent.clone());
         record.agent = bound;
         self.threads.insert(0, record);
+        self.save_fork(0);
         self.broadcast_thread(0);
         self.save_thread(0);
         self.mirror_title(0);
@@ -1510,7 +1589,8 @@ impl DaemonState {
 
     /// Adds a thread for each group of listed sessions that no thread shows yet, newest
     /// first, and starts reading their histories.
-    fn add_sessions(&mut self, listed: Vec<SessionSummary>) {
+    fn add_sessions(&mut self, mut listed: Vec<SessionSummary>) {
+        listed.extend(self.unstarted_forks(&listed));
         let shown: HashSet<&str> = self
             .threads
             .iter()
@@ -1566,12 +1646,15 @@ impl DaemonState {
                 archived: false,
                 // Until it's viewed, what a thread said before jarvisd tracked it is read.
                 seen_at: Some(unix_now()),
+                parent: None,
             };
             let mut record = ThreadRecord::new(snapshot, kind);
             record.sessions = thread.session_ids;
             if let Some(entry) = self.registry.threads.get(&record.snapshot.id) {
                 record.dropped.clone_from(&entry.dropped);
                 record.snapshot.archived = entry.archived;
+                record.snapshot.parent.clone_from(&entry.parent);
+                record.snapshot.context_tokens = entry.context_tokens;
                 if entry.seen_at.is_some() {
                     record.snapshot.seen_at = entry.seen_at;
                 }
@@ -1611,11 +1694,15 @@ impl DaemonState {
             return;
         };
         let inbox = self.inbox.clone();
+        let forks = self.forks.clone();
         nanocode_executor::spawn(async move {
             let mut messages: Vec<ChatMessage> = Vec::new();
             for (n, session) in sessions.iter().enumerate() {
+                let kept = forks.messages(&session.id);
                 let items = match catalog.transcript(&session.id, &session.family).await {
                     Ok(items) => items,
+                    // A fork without a turn yet: there are only the messages before it.
+                    Err(_) if forks.unstarted_since(&session.id).is_some() => Vec::new(),
                     Err(err) => {
                         let messages = Err(err.to_string());
                         let _ = inbox.send(Inbox::History {
@@ -1625,7 +1712,12 @@ impl DaemonState {
                         return;
                     }
                 };
-                let items = {
+                let whole = kept.is_some();
+                let items = if let Some(kept) = kept {
+                    // Everything the thread showed, over what its other sessions tell.
+                    messages = kept.messages;
+                    items.into_iter().skip(kept.covers).collect()
+                } else {
                     let shown: Vec<&str> = messages
                         .iter()
                         .filter(|m| m.role == MessageRole::User)
@@ -1633,7 +1725,7 @@ impl DaemonState {
                         .collect();
                     new_items(&shown, items)
                 };
-                if n > 0 {
+                if n > 0 && !whole {
                     messages.push(ChatMessage::new(
                         replay_id(&session.id, 0),
                         MessageRole::System,
@@ -1800,6 +1892,7 @@ impl DaemonState {
         else {
             // The thread was closed mid-task: drop the update, but release its agents.
             self.claim_for_closed(task_id, &update);
+            self.forks.remove(&update.sessions());
             return update.release();
         };
         match update {
@@ -1895,6 +1988,8 @@ impl DaemonState {
                 // A turn spends the subscription's allowance: show what's left.
                 let harness = thread.snapshot.harness;
                 self.settle(idx, outcome, started);
+                // With the size of its context now.
+                self.save_thread(idx);
                 self.refresh_usage(harness, USAGE_MIN_AGE);
                 self.run_queued(idx);
             }
@@ -2161,6 +2256,7 @@ pub fn run_daemon(addr: &str, home: PathBuf) -> Result<()> {
         .build()?;
 
     exec.block_on(async move {
+        let forks = ForkStore::new(home.join("forks"));
         let (backend, sessions) = match gates::home_gates(&home).await {
             Ok(gate_store) => {
                 let catalog = SessionCatalog::new(std::sync::Arc::clone(&gate_store));
@@ -2170,7 +2266,12 @@ pub fn run_daemon(addr: &str, home: PathBuf) -> Result<()> {
                 });
                 let backend = Backend {
                     attachments: AttachmentStore::new(home.join("attachments")),
-                    runtimes: Ok(Runtimes::new(gate_store, &home.join("shown"))),
+                    runtimes: Ok(Runtimes::new(
+                        gate_store,
+                        forks.clone(),
+                        &home.join("shown"),
+                    )),
+                    forks,
                     catalog: Some(catalog),
                     fetch_usage: true,
                 };
@@ -2180,6 +2281,7 @@ pub fn run_daemon(addr: &str, home: PathBuf) -> Result<()> {
                 eprintln!("jarvisd: opening Nanocode's session store: {err}");
                 let backend = Backend {
                     attachments: AttachmentStore::new(home.join("attachments")),
+                    forks,
                     runtimes: Err(format!("Nanocode's session store failed to open: {err}")),
                     catalog: None,
                     fetch_usage: true,
@@ -2274,6 +2376,7 @@ mod tests {
             attachments: AttachmentStore::new(
                 std::env::temp_dir().join(format!("jarvisd-attachments-{}", new_id())),
             ),
+            forks: ForkStore::new(std::env::temp_dir().join(format!("jarvisd-forks-{}", new_id()))),
             runtimes: Err("no runtime in tests".into()),
             catalog: None,
             fetch_usage: false,
@@ -2663,6 +2766,73 @@ mod tests {
         assert_eq!(thread.snapshot.messages.len(), 4);
         assert_eq!(thread.sessions, ["s1"]);
         assert!(thread.dropped.is_empty());
+    }
+
+    #[test]
+    fn a_fork_without_a_turn_comes_back_after_a_restart() {
+        let mut state = daemon(Registry::default(), Vec::new());
+        let id = create(&mut state, Some("claude-opus-5-6"));
+        let thread = &mut state.threads[0];
+        thread.sessions = vec!["old".into(), "fork".into()];
+        thread.snapshot.nanocode_session_id = Some("fork".into());
+        let mut reply = ChatMessage::new("a".into(), MessageRole::Assistant, "Done".into());
+        reply.rewind_point = true;
+        thread.snapshot.messages = vec![reply];
+        state.save_thread(0);
+        state.save_fork(0);
+        let registry = state.registry.clone();
+
+        // Nanocode lists neither session: without a checkpoint there's nothing to continue.
+        let mut again = daemon(registry.clone(), Vec::new());
+        assert!(again.threads.is_empty());
+        let forks = state.forks.clone();
+        std::fs::write(forks.dir().join("fork.checkpoint.json"), "{}").unwrap();
+        again.forks = forks.clone();
+        again.add_sessions(Vec::new());
+        assert_eq!(again.threads[0].snapshot.id, id);
+        assert_eq!(again.threads[0].plan(), AgentPlan::Reopen("fork".into()));
+        let before = forks.messages("fork").unwrap().messages;
+        assert_eq!(before[0].content, "Done");
+        assert!(!before[0].rewind_point, "its turn isn't known any more");
+
+        // Once it has a turn, Nanocode's listing is what tells.
+        forks.started("fork");
+        assert_eq!(forks.unstarted_since("fork"), None);
+        again.handle_request(0, ClientRequest::CloseThread { thread_id: id });
+        assert_eq!(forks.messages("fork"), None);
+        let _ = std::fs::remove_dir_all(forks.dir());
+    }
+
+    #[test]
+    fn forks_know_their_parent_and_move_up_when_it_goes() {
+        let mut state = daemon(Registry::default(), Vec::new());
+        let first = create(&mut state, Some("claude-opus-5-6"));
+        let mut fork = |of: &str| {
+            let id = new_id();
+            state.handle_request(
+                0,
+                ClientRequest::ForkThread {
+                    source_thread_id: of.to_owned(),
+                    new_thread_id: id.clone(),
+                    title: None,
+                    at_message: None,
+                },
+            );
+            id
+        };
+        let second = fork(&first);
+        let third = fork(&second);
+        let parent = |state: &DaemonState, id: &str| {
+            let idx = state.thread_index(id).unwrap();
+            state.threads[idx].registry_entry().parent
+        };
+        assert_eq!(parent(&state, &first), None);
+        assert_eq!(parent(&state, &second), Some(first.clone()));
+        assert_eq!(parent(&state, &third), Some(second.clone()));
+        state.handle_request(0, ClientRequest::CloseThread { thread_id: second });
+        assert_eq!(parent(&state, &third), Some(first.clone()));
+        state.handle_request(0, ClientRequest::CloseThread { thread_id: first });
+        assert_eq!(parent(&state, &third), None);
     }
 
     #[test]

@@ -365,6 +365,8 @@ mod tests {
             seen_at: None,
             attachments: Default::default(),
             steers: Default::default(),
+            parent: None,
+            context_tokens: None,
         };
         registry.threads.insert(
             "t".into(),

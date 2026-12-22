@@ -1438,7 +1438,7 @@ impl AppState {
 }
 
 /// How many tokens the thread's context holds with the draft added, out of `max_tokens`:
-/// as its latest model call reported, or else estimated from its messages' text.
+/// as its latest model call reported, or else estimated from what it shows.
 fn thread_context_usage(
     thread: Option<&ThreadSnapshot>,
     draft: &str,
@@ -1448,13 +1448,21 @@ fn thread_context_usage(
     let reported = thread
         .and_then(|t| t.context_tokens)
         .map(|tokens| usize::try_from(tokens).unwrap_or(usize::MAX));
-    // Before a call reports (a new thread, or one restored after a restart), a rough
-    // estimate: it misses tool calls and their output, thinking and the system prompt.
+    // Before a call reports, a rough estimate: it misses the system prompt, and what
+    // jarvisd cut from long tool output.
     let thread_tokens = reported.unwrap_or_else(|| {
-        thread
-            .map(|t| t.messages.iter().map(|m| m.content.len()).sum::<usize>())
-            .unwrap_or(0)
-            .div_ceil(4)
+        let shown = |m: &ChatMessage| {
+            let steps = m.parts.iter().map(|part| match part {
+                jarvis_proto::MessagePart::Tool(tool) => {
+                    tool.subject.len() + tool.output.as_ref().map_or(0, String::len)
+                }
+                // `content` has the text, and models don't keep their reasoning for long.
+                _ => 0,
+            });
+            m.content.len() + steps.sum::<usize>()
+        };
+        let messages = thread.map_or(&[][..], |t| &t.messages);
+        messages.iter().map(shown).sum::<usize>().div_ceil(4)
     });
     (thread_tokens.saturating_add(draft_tokens), max_tokens)
 }
@@ -1602,6 +1610,9 @@ fn runs_when_opened(path: &Path) -> bool {
 /// How long a thread goes without activity before the sidebar moves it under "Inactive".
 const INACTIVE_AFTER: u64 = 72 * 60 * 60;
 
+/// How many levels of forks the sidebar indents: past that there's no room for titles.
+const MAX_INDENT: u8 = 4;
+
 /// Where the sidebar lists a thread.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Shelf {
@@ -1610,6 +1621,67 @@ enum Shelf {
     /// "Inactive": nothing happened in it for [`INACTIVE_AFTER`].
     Inactive,
     Archived,
+}
+
+/// Where each of `threads` is listed. One that threads in use were forked from stays with
+/// them, however long ago it was used itself.
+fn shelves(threads: &[ThreadSnapshot], now: u64) -> Vec<Shelf> {
+    let mut shelves: Vec<Shelf> = threads.iter().map(|t| shelf(t, now)).collect();
+    for i in 0..threads.len() {
+        if shelves[i] == Shelf::Workspace {
+            for above in ancestors(threads, i) {
+                if shelves[above] == Shelf::Inactive {
+                    shelves[above] = Shelf::Workspace;
+                }
+            }
+        }
+    }
+    shelves
+}
+
+/// The threads thread `i` was forked from, nearest first.
+fn ancestors(threads: &[ThreadSnapshot], i: usize) -> impl Iterator<Item = usize> + '_ {
+    let parent = |&i: &usize| {
+        let parent = threads[i].parent.as_ref()?;
+        threads.iter().position(|t| &t.id == parent)
+    };
+    // Bounded, so that no data can make it go round.
+    std::iter::successors(parent(&i), parent).take(threads.len())
+}
+
+/// Orders one section's threads (`members`, by index) as a tree: each fork right under the
+/// thread it came from, or the nearest one before that in the section, with how deep it is.
+/// A family is where its first member was.
+fn family_tree(threads: &[ThreadSnapshot], members: &[usize]) -> Vec<(usize, u8)> {
+    fn place(
+        at: usize,
+        depth: u8,
+        children: &[(usize, Option<usize>)],
+        out: &mut Vec<(usize, u8)>,
+    ) {
+        out.push((at, depth));
+        for (child, _) in children.iter().filter(|(_, parent)| *parent == Some(at)) {
+            // Bounded, as in `ancestors`.
+            if !out.iter().any(|(placed, _)| placed == child) {
+                place(*child, depth.saturating_add(1), children, out);
+            }
+        }
+    }
+    let above: Vec<(usize, Option<usize>)> = members
+        .iter()
+        .map(|&i| (i, ancestors(threads, i).find(|a| members.contains(a))))
+        .collect();
+    let mut out: Vec<(usize, u8)> = Vec::with_capacity(members.len());
+    for &i in members {
+        let root = ancestors(threads, i)
+            .filter(|a| members.contains(a))
+            .last()
+            .unwrap_or(i);
+        if !out.iter().any(|(placed, _)| *placed == root) {
+            place(root, 0, &above, &mut out);
+        }
+    }
+    out
 }
 
 fn shelf(thread: &ThreadSnapshot, now: u64) -> Shelf {
@@ -1799,7 +1871,7 @@ fn sidebar_view(s: &AppState, cx: &Cx<AppState>, k: &Kit) -> El {
     let mut next_change: Option<u64> = None;
     let mut note_change = |t: u64| next_change = Some(next_change.map_or(t, |n| n.min(t)));
     // A thread moves under "Inactive" once it has been idle for long enough.
-    let shelves: Vec<Shelf> = s.threads.iter().map(|t| shelf(t, now)).collect();
+    let shelves = shelves(&s.threads, now);
     for (thread, shelf) in s.threads.iter().zip(&shelves) {
         if *shelf == Shelf::Workspace
             && thread.status != ThreadStatus::Busy
@@ -1808,7 +1880,7 @@ fn sidebar_view(s: &AppState, cx: &Cx<AppState>, k: &Kit) -> El {
             note_change(at + INACTIVE_AFTER + 1);
         }
     }
-    let mut thread_row = |thread: &ThreadSnapshot, shelf: Shelf| {
+    let mut thread_row = |thread: &ThreadSnapshot, shelf: Shelf, depth: u8| {
         let selected = s.selected_thread == thread.id;
         let model_name = s
             .model_entry(thread.harness, &thread.model)
@@ -1878,6 +1950,7 @@ fn sidebar_view(s: &AppState, cx: &Cx<AppState>, k: &Kit) -> El {
                 .build(k);
             let mut r = SidebarRow::new(thread.title.as_str())
                 .height(k.text_size(48.0))
+                .depth(depth.min(MAX_INDENT))
                 .avatar(harness_avatar(thread.harness, 16.0, k))
                 .subtitle(preview.as_str())
                 .title_style(title_style)
@@ -1932,7 +2005,7 @@ fn sidebar_view(s: &AppState, cx: &Cx<AppState>, k: &Kit) -> El {
         }
         let version = (
             (&thread.title, thread.harness, model_name),
-            (thread.status as u8, unread, shelf as u8),
+            (thread.status as u8, unread, shelf as u8, depth),
             (selected, s.dark, k.text_size(1.0).to_bits()),
             preview.clone(),
         );
@@ -1940,12 +2013,14 @@ fn sidebar_view(s: &AppState, cx: &Cx<AppState>, k: &Kit) -> El {
     };
     let rows_in = |shelf_kind: Shelf,
                    workspace: Option<&str>,
-                   row: &mut dyn FnMut(&ThreadSnapshot, Shelf) -> El| {
-        s.threads
-            .iter()
-            .zip(&shelves)
-            .filter(|(t, sh)| **sh == shelf_kind && workspace.is_none_or(|w| t.workspace == w))
-            .map(|(t, sh)| row(t, *sh))
+                   row: &mut dyn FnMut(&ThreadSnapshot, Shelf, u8) -> El| {
+        let listed = |&i: &usize| {
+            shelves[i] == shelf_kind && workspace.is_none_or(|w| s.threads[i].workspace == w)
+        };
+        let members: Vec<usize> = (0..s.threads.len()).filter(listed).collect();
+        family_tree(&s.threads, &members)
+            .into_iter()
+            .map(|(i, depth)| row(&s.threads[i], shelf_kind, depth))
             .collect::<Vec<El>>()
     };
 
@@ -3548,6 +3623,11 @@ fn build_app() -> App<AppState> {
                     .chain(demo::queued())
                     .collect();
             }),
+            ("forks", demo::with_forks),
+            ("forks-dark", |s: &mut AppState| {
+                demo::with_forks(s);
+                s.dark = true;
+            }),
             ("mention", demo::with_mention),
             ("mention-dark", |s: &mut AppState| {
                 demo::with_mention(s);
@@ -3845,6 +3925,57 @@ mod tests {
             matches!(sent.as_slice(), [ClientRequest::ForkThread { .. }]),
             "{sent:?}"
         );
+    }
+
+    #[test]
+    fn forks_are_listed_under_the_thread_they_came_from() {
+        let mut state = AppState::new();
+        demo::with_forks(&mut state);
+        let threads = &mut state.threads;
+        let tree = |threads: &[ThreadSnapshot], shelf: Shelf| -> Vec<(String, u8)> {
+            let shelves = shelves(threads, jarvis_proto::unix_now());
+            let members: Vec<usize> = (0..threads.len())
+                .filter(|&i| shelves[i] == shelf && threads[i].workspace == demo::WORKSPACE)
+                .collect();
+            family_tree(threads, &members)
+                .into_iter()
+                .map(|(i, depth)| (threads[i].id.clone(), depth))
+                .collect()
+        };
+        let ids = |tree: &[(String, u8)]| -> Vec<String> {
+            tree.iter()
+                .map(|(id, depth)| format!("{}{id}", "-".repeat(usize::from(*depth))))
+                .collect()
+        };
+        let family = ["thread-1", "-fork-3", "-fork-1", "--fork-2"];
+        assert_eq!(ids(&tree(threads, Shelf::Workspace))[..4], family);
+
+        // A parent nobody used for long stays with a fork in use; its quiet fork goes.
+        let old = jarvis_proto::unix_now() - 2 * INACTIVE_AFTER;
+        for id in ["thread-1", "fork-3"] {
+            let thread = threads.iter_mut().find(|t| t.id == id).unwrap();
+            thread.status = ThreadStatus::Idle;
+            thread.created_at = Some(old);
+            thread.messages.clear();
+        }
+        let family = ["thread-1", "-fork-1", "--fork-2"];
+        assert_eq!(ids(&tree(threads, Shelf::Workspace))[..3], family);
+        let inactive = ids(&tree(threads, Shelf::Inactive));
+        assert!(inactive.contains(&"fork-3".to_owned()), "{inactive:?}");
+
+        // Without the thread between them, a fork hangs under the next one up.
+        let between = threads.iter_mut().find(|t| t.id == "fork-1").unwrap();
+        between.archived = true;
+        let family = ["thread-1", "-fork-2"];
+        assert_eq!(ids(&tree(threads, Shelf::Workspace))[..2], family);
+
+        // Threads that claim to come from each other don't hang the sidebar.
+        for (id, parent) in [("fork-1", "fork-2"), ("fork-2", "fork-1")] {
+            let thread = threads.iter_mut().find(|t| t.id == id).unwrap();
+            thread.archived = false;
+            thread.parent = Some(parent.into());
+        }
+        tree(threads, Shelf::Workspace);
     }
 
     #[test]

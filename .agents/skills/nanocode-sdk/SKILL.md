@@ -120,5 +120,6 @@ let mut result = std::pin::pin!(turn.result());
 ## Durability & Architectural Notes
 
 - **GateLog is linear append-only:** Each session is a single append-only log with periodic snapshots (no in-place tree branching). Implement **fork/handoff** by creating a new session seeded from a checkpoint/snapshot or handoff summary (`ForkRequest` / `ForkPoint` / `Lineage`).
+- **`Agent::fork` alone is never stored** (nanocode #1613), though `flush` succeeds: resume the fork from its own checkpoint, as `ForkStore::keep` does (`forks.rs`).
 - **Credentials:** `OpenAi::default()` and `ClaudeClient::default()` use Nanocode's standard SDK credential discovery (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or saved Nanocode auth). Support a clean local/demo fallback in JARVIS when no API key is configured so the prototype runs immediately out of the box.
 - **Hands & Tailscale:** `nanocode::hand` (`Hand::connect`, `Hand::listen`) and `HandTailscale` / `RemoteCodeModeHost` connect remote execution environments to the brain over WebSocket without requiring open inbound ports.

@@ -428,7 +428,7 @@ pub struct ThreadSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<u64>,
     /// How many tokens the thread's context holds, as of its latest model call (that call's
-    /// input and output). `None` until a call in this daemon's lifetime reports it.
+    /// input and output). `None` until a call reports it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_tokens: Option<u64>,
     /// Put away: listed apart until it's restored, or a prompt is sent to it.
@@ -438,6 +438,9 @@ pub struct ThreadSnapshot {
     /// is unread. `None` when jarvisd doesn't track it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seen_at: Option<u64>,
+    /// The thread this one was forked from, or the nearest one before it that's still there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
 }
 
 impl ThreadSnapshot {
@@ -832,6 +835,7 @@ mod tests {
             context_tokens: None,
             archived: false,
             seen_at: None,
+            parent: None,
         };
         assert_eq!(thread.last_activity(), None);
         thread.created_at = Some(1_000);

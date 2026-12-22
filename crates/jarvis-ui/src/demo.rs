@@ -36,6 +36,7 @@ pub(crate) fn state() -> AppState {
             context_tokens: None,
             archived: false,
             seen_at: None,
+            parent: None,
         }
     };
     let said = |id: &str, harness, model: &str, at, content: &str| ChatMessage {
@@ -660,3 +661,18 @@ pub(crate) fn with_mention(s: &mut AppState) {
 
 /// This repository, whose files the `mention` scene references.
 const REPO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+
+/// Forks of the shown thread, one of them forked again.
+pub fn with_forks(s: &mut AppState) {
+    *s = state();
+    let fork = |id: &str, title: &str, of: &ThreadSnapshot| ThreadSnapshot {
+        id: id.into(),
+        title: title.into(),
+        parent: Some(of.id.clone()),
+        ..of.clone()
+    };
+    let first = fork("fork-1", "Try the port fix in jarvisd", &s.threads[0]);
+    let deeper = fork("fork-2", "Port fix, with a test", &first);
+    let second = fork("fork-3", "Rewrite the README", &s.threads[0]);
+    s.threads.splice(0..0, [deeper, second, first]);
+}

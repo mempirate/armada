@@ -52,6 +52,13 @@ pub(crate) struct ThreadEntry {
     /// from prompts.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) steers: BTreeMap<usize, String>,
+    /// The thread this one was forked from (see [`jarvis_proto::ThreadSnapshot::parent`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) parent: Option<String>,
+    /// How many tokens the thread's context held (see
+    /// [`jarvis_proto::ThreadSnapshot::context_tokens`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) context_tokens: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -177,6 +184,8 @@ mod tests {
                     }],
                 )]),
                 steers: BTreeMap::from([(2, "Also check the docs".into())]),
+                parent: Some("t0".into()),
+                context_tokens: Some(84_000),
             },
         );
         write_atomic(&path, &registry).unwrap();
