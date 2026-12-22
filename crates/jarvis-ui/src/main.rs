@@ -162,8 +162,9 @@ pub(crate) struct AppState {
     pub(crate) diagram_zoom: rune_kit::ZoomPan,
     /// Parts the user opened in assistant messages, by message id.
     open_parts: HashMap<String, BTreeSet<usize>>,
-    /// Whether every turn's steps block shows open or folded, once Ctrl+O chose.
-    show_steps: Option<bool>,
+    /// Whether a turn's steps block shows open or folded, by message id, where the user
+    /// chose other than the default (see [`transcript::View::show_steps`]).
+    show_steps: HashMap<String, bool>,
     /// The time now, in Unix seconds: the poll keeps it current while a turn runs.
     now: u64,
     /// The thread whose sidebar row is an inline rename field, and the title typed in it.
@@ -209,7 +210,7 @@ impl AppState {
             overlay: ActiveOverlay::None,
             diagram_zoom: rune_kit::ZoomPan::new(),
             open_parts: HashMap::new(),
-            show_steps: None,
+            show_steps: HashMap::new(),
             now: unix_now(),
             renaming: None,
             rename_edit: TextEdit::new(""),
@@ -1057,7 +1058,7 @@ impl AppState {
             },
             rune::Key::Enter => {
                 let id = ids[at].to_owned();
-                self.toggle_part(&id, transcript::STEPS);
+                self.toggle_steps(&id);
                 return true;
             }
             _ => return false,
@@ -1209,25 +1210,36 @@ impl AppState {
         }
     }
 
-    /// Opens or folds every turn's steps block (Ctrl+O), running turn included: the
-    /// opposite of what the latest turn shows. Blocks toggled one by one follow too.
-    fn toggle_steps(&mut self) {
-        let view = transcript::View {
-            show_steps: self.show_steps,
-            now: self.now,
-        };
+    /// Opens or folds the latest turn's steps block (Ctrl+O), leaving earlier turns alone so
+    /// the transcript above doesn't move.
+    fn toggle_latest_steps(&mut self) {
         let latest = self.current_thread().and_then(|t| {
             t.messages
                 .iter()
                 .rev()
                 .find(|m| m.role == MessageRole::Assistant)
         });
-        let shown = latest.map_or(self.show_steps.unwrap_or(false), |msg| {
-            transcript::steps_open(msg, self.open_parts.get(&msg.id), view)
-        });
-        self.show_steps = Some(!shown);
-        for open in self.open_parts.values_mut() {
-            open.remove(&transcript::STEPS);
+        if let Some(id) = latest.map(|m| m.id.clone()) {
+            self.toggle_steps(&id);
+        }
+    }
+
+    /// Opens or folds an assistant message's steps block. A choice that differs from the
+    /// default is kept, so steps folded while their turn runs stay folded once it settles.
+    fn toggle_steps(&mut self, message_id: &str) {
+        let streaming = self
+            .current_thread()
+            .and_then(|t| t.messages.iter().find(|m| m.id == message_id))
+            .is_some_and(|m| m.streaming);
+        let open = !self
+            .show_steps
+            .get(message_id)
+            .copied()
+            .unwrap_or(streaming);
+        if open == streaming {
+            self.show_steps.remove(message_id);
+        } else {
+            self.show_steps.insert(message_id.to_owned(), open);
         }
     }
 
@@ -1244,6 +1256,9 @@ impl AppState {
 
     /// Opens or closes a part of an assistant message.
     fn toggle_part(&mut self, message_id: &str, index: usize) {
+        if index == transcript::STEPS {
+            return self.toggle_steps(message_id);
+        }
         let open = self.open_parts.entry(message_id.to_owned()).or_default();
         if !open.remove(&index) {
             open.insert(index);
@@ -2945,7 +2960,7 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                 let open = s.open_parts.get(&msg.id);
                 let model = message_model(s, msg);
                 let view = transcript::View {
-                    show_steps: s.show_steps,
+                    show_steps: s.show_steps.get(&msg.id).copied(),
                     // Only a running turn shows the clock, so only it rebuilds as it ticks.
                     now: if msg.streaming { s.now } else { 0 },
                 };
@@ -3250,7 +3265,7 @@ const TRANSCRIPT_PAD_X: f32 = 24.0;
 /// Space each side of an assistant reply in the reading column.
 const REPLY_PAD_X: f32 = 4.0;
 
-/// Ctrl+O, the literal Control key (not ⌘): opens or folds every turn's steps.
+/// Ctrl+O, the literal Control key (not ⌘): opens or folds the latest turn's steps.
 static TOGGLE_STEPS: LazyLock<Chord> =
     LazyLock::new(|| Chord::parse("ctrl+o").expect("a valid chord"));
 
@@ -3290,7 +3305,7 @@ fn on_key_capture(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if TOGGLE_STEPS.matches_tx(ev, tx) {
-        s.toggle_steps();
+        s.toggle_latest_steps();
         return true;
     }
     if ev.is_command('p') && !ev.mods.shift && !ev.mods.alt {
@@ -3499,7 +3514,7 @@ fn build_app() -> App<AppState> {
             }),
             ("expanded", |s: &mut AppState| {
                 *s = demo::state();
-                s.toggle_part("msg-2", usize::MAX); // the steps block
+                s.toggle_steps("msg-2");
                 s.toggle_part("msg-2", 0);
                 s.toggle_part("msg-2", 8);
             }),
@@ -3844,7 +3859,7 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_o_folds_and_opens_the_running_turns_steps_too() {
+    fn ctrl_o_folds_and_opens_only_the_running_turns_steps() {
         let mut rt = headless();
         let thread = rt.state.current_thread_mut().expect("demo thread");
         thread.messages.extend(demo::streaming_turn());
@@ -3863,13 +3878,21 @@ mod tests {
         rt.key(ctrl_o.clone());
         rt.frame(1.0 / 60.0);
         assert!(rt.find(running).is_none() && rt.find(settled).is_none());
+        rt.key(ctrl_o.clone());
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find(running).is_some() && rt.find(settled).is_none());
+        // Steps folded while the turn runs don't spring open when it settles.
         rt.key(ctrl_o);
         rt.frame(1.0 / 60.0);
-        assert!(rt.find(running).is_some() && rt.find(settled).is_some());
+        assert!(rt.find(running).is_none());
+        let thread = rt.state.current_thread_mut().unwrap();
+        thread.messages.last_mut().unwrap().streaming = false;
+        redraw(&mut rt);
+        assert!(rt.find(running).is_none() && rt.find(settled).is_none());
     }
 
     #[test]
-    fn ctrl_o_opens_and_folds_every_turns_steps() {
+    fn ctrl_o_opens_and_folds_the_latest_turns_steps() {
         let mut rt = headless();
         let ctrl_o = KeyEvent {
             key: Key::Text("o".into()),
@@ -3888,8 +3911,7 @@ mod tests {
         rt.key(ctrl_o.clone());
         rt.frame(1.0 / 60.0);
         assert!(rt.find(step).is_none());
-        // Ctrl+O flips what the latest turn shows: opened by hand, the next one folds it,
-        // and the hand-opened block then follows Ctrl+O like the rest.
+        // Ctrl+O flips what the turn shows: opened by hand, the next one folds it.
         rt.state.toggle_part("msg-2", transcript::STEPS);
         redraw(&mut rt);
         assert!(rt.find(step).is_some());
@@ -4283,8 +4305,7 @@ mod tests {
         press(&mut rt, Key::Escape);
         assert_eq!(cursor(&rt), Some("msg-2"));
         press(&mut rt, Key::Enter);
-        let open = rt.state.open_parts.get("msg-2");
-        assert!(open.is_some_and(|o| o.contains(&transcript::STEPS)));
+        assert_eq!(rt.state.show_steps.get("msg-2"), Some(&true));
 
         click(&mut rt, "composer-input");
         assert_eq!(rt.state.mode, Mode::Insert);

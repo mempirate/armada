@@ -57,8 +57,8 @@ pub(crate) fn fingerprint(msg: &ChatMessage) -> u64 {
 /// How the transcript shows turns, beyond each message's own opened parts.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct View {
-    /// Whether every steps block starts open or folded, once Ctrl+O chose; `None` keeps
-    /// a running turn's open and settled ones folded. A block the user toggled flips this.
+    /// Whether the user opened or folded the message's steps block; `None` shows it open
+    /// while the turn runs and folded once it settles.
     pub(crate) show_steps: Option<bool>,
     /// The time now, in Unix seconds, for a running turn's duration.
     pub(crate) now: u64,
@@ -98,7 +98,7 @@ pub(crate) fn assistant_body(
                 rail = rail.children(part_view(msg, i, part, is_open(i), reply, k));
             }
         }
-        let open = steps_open(msg, open, view);
+        let open = view.show_steps.unwrap_or(msg.streaming);
         let title = steps_label(steps, step_count, k);
         let mut block = disclosure(&msg.id, STEPS, open, "Steps".into(), title, k);
         if open {
@@ -131,13 +131,6 @@ pub(crate) fn assistant_body(
 
 /// The open-state index of the steps block itself.
 pub(crate) const STEPS: usize = usize::MAX;
-
-/// Whether `msg`'s steps block shows open: as Ctrl+O last set every block, or else open
-/// while the turn runs and folded once it settles; toggling the block flips that.
-pub(crate) fn steps_open(msg: &ChatMessage, open: Option<&BTreeSet<usize>>, view: View) -> bool {
-    let toggled = open.is_some_and(|o| o.contains(&STEPS));
-    view.show_steps.unwrap_or(msg.streaming) != toggled
-}
 
 /// "Used 6 tools", or "Used 6 tools · 1 failed" when any of them failed.
 fn steps_label(steps: &[MessagePart], count: usize, k: &Kit) -> El {
