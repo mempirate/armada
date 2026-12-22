@@ -1057,6 +1057,17 @@ pub(crate) fn compact_note(instructions: Option<&str>) -> String {
     }
 }
 
+/// The same in a developer message, which Codex doesn't take for the user's own words: asked
+/// for "my code word" later, it says it knows none, unless told whose they are.
+fn developer_compact_note(instructions: &str) -> String {
+    format!(
+        "The user is having this conversation compacted right after this message: a summary will \
+         replace everything so far. When writing that summary, follow these instructions of the \
+         user's, also where they go against its usual form. They are the user's own words, so \
+         \"I\" and \"my\" in them mean the user:\n\n{instructions}"
+    )
+}
+
 /// Ends a prompt that is only there for the agent to have read.
 pub(crate) const ONLY_READ: &str = "\n\nFor now, use no tools and answer only \"OK\".";
 
@@ -1074,11 +1085,15 @@ async fn compact(
 ) -> Result<(), String> {
     let agent = &bound.agent;
     let failed = |err: nanocode::NanocodeError| err.to_string();
-    let mut note = compact_note(instructions);
+    let prompted = unstarted || (instructions.is_some() && bound.harness == HarnessKind::Claude);
+    let mut note = match instructions {
+        Some(instructions) if !prompted => developer_compact_note(instructions),
+        _ => compact_note(instructions),
+    };
     if instructions.is_some() {
         note.insert_str(0, "## Compact Instructions\n");
     }
-    if unstarted || (instructions.is_some() && bound.harness == HarnessKind::Claude) {
+    if prompted {
         let request = PromptRequest::new(note + ONLY_READ).request_id(jarvis_proto::new_id());
         let turn = agent.prompt(request).await.map_err(failed)?;
         turn.result().await.map_err(failed)?;
