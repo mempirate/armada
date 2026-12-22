@@ -14,8 +14,8 @@ use attachments::AttachmentStore;
 use jarvis_proto::{
     Attachment, ChatMessage, ClientRequest, EffortLevel, HarnessKind, ImageSource,
     MAX_SHOWN_IMAGE_BYTES, MessagePart, MessageRole, ModelEntry, QueuedPrompt, ServerEvent,
-    SkillSummary, ThreadSnapshot, ThreadStatus, ToolState, UsageLimits, WorkspaceSummary, b64,
-    image_mime, is_id, new_id, normalize_title, prompt_title, unix_now,
+    SkillSummary, ThreadRef, ThreadSnapshot, ThreadStatus, ToolState, UsageLimits,
+    WorkspaceSummary, b64, image_mime, is_id, new_id, normalize_title, prompt_title, unix_now,
 };
 use nanocode::durability::{SessionRecord, SessionSummary};
 use nanocode::{Agent, ForkRequest, SessionTitle, gates};
@@ -46,6 +46,7 @@ mod parts;
 mod registry;
 mod sessions;
 mod subagents;
+mod threads;
 mod usage;
 mod web_search;
 
@@ -119,6 +120,8 @@ pub(crate) enum Inbox {
     Woke(String),
     /// News of a subagent of some thread's agent.
     Subagent(subagents::Report),
+    /// A thread's agent lists, reads or messages other threads.
+    Threads(threads::Request),
     /// A fresh listing of Nanocode's sessions.
     Sessions(Vec<SessionSummary>),
     /// A restored thread's history, read from its sessions' transcripts.
@@ -182,6 +185,9 @@ struct ThreadRecord {
     /// A session the running task is starting and hasn't reported yet.
     starting: Option<String>,
     title: TitleKind,
+    /// How many messages between threads, each prompted by the last, led to what the thread
+    /// works on; 0 once the user prompts it.
+    hops: u32,
     /// The point right after each turn the thread can fork or roll back to, by the turn's
     /// assistant message's id: turns run since jarvisd started, in the current conversation.
     turns: HashMap<String, ForkRequest>,
@@ -207,6 +213,7 @@ impl ThreadRecord {
             task: None,
             starting: None,
             title,
+            hops: 0,
             turns: HashMap::new(),
             dropped: Vec::new(),
             restored_attachments: None,
@@ -446,11 +453,22 @@ enum TaskKind {
     Compact,
 }
 
-/// A prompt as the user sent it: its text and images.
+/// A prompt as the user (or thread `from`) sent it: its text and images.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct UserPrompt {
     text: String,
     attachments: Vec<Attachment>,
+    from: Option<ThreadRef>,
+}
+
+impl UserPrompt {
+    /// The text its agent gets.
+    fn agent_text(&self) -> std::borrow::Cow<'_, str> {
+        match &self.from {
+            Some(from) => threads::delivered(from, &self.text).into(),
+            None => self.text.as_str().into(),
+        }
+    }
 }
 
 impl From<&str> for UserPrompt {
@@ -458,6 +476,7 @@ impl From<&str> for UserPrompt {
         Self {
             text: text.to_owned(),
             attachments: Vec::new(),
+            from: None,
         }
     }
 }
@@ -816,8 +835,9 @@ impl DaemonState {
                 }
             }
             Inbox::Woke(session) => self.follow_turn(&session),
-            Inbox::Subagent(report) => {
-                self.subagent_news(report);
+            Inbox::Subagent(report) => self.subagent_news(report),
+            Inbox::Threads(threads::Request { root, call, reply }) => {
+                let _ = reply.send(self.thread_call(&root, call));
             }
             Inbox::Sessions(sessions) => self.add_sessions(sessions),
             Inbox::History {
@@ -1000,33 +1020,17 @@ impl DaemonState {
                 let prompt = UserPrompt {
                     text: text.to_owned(),
                     attachments,
+                    from: None,
                 };
-                // Prompting an archived thread brings it back.
-                if self.threads[idx].snapshot.archived {
-                    self.threads[idx].snapshot.archived = false;
-                    self.mark_thread(idx);
-                }
+                self.unarchive(idx);
+                self.threads[idx].hops = 0;
                 if let Some(replaces) = replaces {
                     if let Err(message) = self.edit_prompt(idx, &replaces, prompt) {
                         self.reply_error(client, Some(thread_id), message);
                     }
                     return;
                 }
-                if self.threads[idx].task.is_some() {
-                    let id = new_id();
-                    self.threads[idx].snapshot.queued.push(QueuedPrompt {
-                        id: id.clone(),
-                        text: prompt.text,
-                        attachments: prompt.attachments,
-                        steering: false,
-                    });
-                    if steer {
-                        self.steer(idx, &id);
-                    }
-                    self.broadcast_queue(idx);
-                } else {
-                    self.start_turn(idx, prompt);
-                }
+                self.deliver(idx, prompt, steer);
             }
             ClientRequest::RemoveQueued {
                 thread_id,
@@ -1073,10 +1077,15 @@ impl DaemonState {
                 let Some(idx) = self.thread_index(&thread_id) else {
                     return self.reply_error(client, Some(thread_id), "Thread not found");
                 };
-                // Queued prompts would start in the stopped turn's place: the client keeps them.
-                if !self.threads[idx].snapshot.queued.is_empty() {
-                    self.threads[idx].snapshot.queued.clear();
+                // Queued prompts would start in the stopped turn's place: the client keeps the
+                // user's own.
+                let queued = std::mem::take(&mut self.threads[idx].snapshot.queued);
+                if !queued.is_empty() {
                     self.broadcast_queue(idx);
+                }
+                for from in queued.into_iter().filter_map(|prompt| prompt.from) {
+                    let text = format!("Dropped a waiting message from \"{}\"", from.title);
+                    self.notice(thread_id.clone(), text);
                 }
                 // A fork can't be interrupted, and a turn that already ended has nothing to stop.
                 if let Some(task) = &mut self.threads[idx].task
@@ -1233,6 +1242,132 @@ impl DaemonState {
                 self.clients
                     .broadcast(&ServerEvent::ThreadClosed { thread_id });
             }
+        }
+    }
+
+    /// Brings thread `idx` back if it's archived, as anything sent to it does.
+    fn unarchive(&mut self, idx: usize) {
+        if self.threads[idx].snapshot.archived {
+            self.threads[idx].snapshot.archived = false;
+            self.mark_thread(idx);
+        }
+    }
+
+    /// Runs `prompt` in thread `idx` now, or while it's busy sends it into the running turn
+    /// (`steer`) or queues it for after.
+    fn deliver(&mut self, idx: usize, prompt: UserPrompt, steer: bool) {
+        if self.threads[idx].task.is_none() {
+            return self.start_turn(idx, prompt);
+        }
+        let id = new_id();
+        self.threads[idx].snapshot.queued.push(QueuedPrompt {
+            id: id.clone(),
+            text: prompt.text,
+            attachments: prompt.attachments,
+            from: prompt.from,
+            steering: false,
+        });
+        if steer {
+            self.steer(idx, &id);
+        }
+        self.broadcast_queue(idx);
+    }
+
+    /// Answers a call the agent of the thread in session `root` made to list, read or message
+    /// the other threads of its workspace.
+    fn thread_call(
+        &mut self,
+        root: &str,
+        call: threads::Call,
+    ) -> std::result::Result<String, String> {
+        let caller = self
+            .threads
+            .iter()
+            .position(|t| t.sessions.iter().any(|s| s == root))
+            .ok_or("This thread was closed")?;
+        let from = &self.threads[caller].snapshot;
+        let (id, call) = match call {
+            threads::Call::List => {
+                let others =
+                    self.threads.iter().map(|t| &t.snapshot).filter(|t| {
+                        t.workspace == from.workspace && t.id != from.id && !t.archived
+                    });
+                return Ok(threads::list(from, others, unix_now()));
+            }
+            threads::Call::Read { id, before } => (id, Ok(before)),
+            threads::Call::Message { id, text } => (id, Err(text)),
+        };
+        if id == from.id {
+            return Err("That is this thread".to_owned());
+        }
+        let idx = self
+            .thread_index(&id)
+            .filter(|&idx| self.threads[idx].snapshot.workspace == from.workspace)
+            .ok_or_else(|| {
+                format!(
+                    "No thread in this workspace has the id `{id}`: see {}",
+                    threads::LIST
+                )
+            })?;
+        let text = match call {
+            Ok(before) => {
+                let thread = &self.threads[idx];
+                if thread.snapshot.messages.is_empty() && !thread.sessions.is_empty() {
+                    return Err("Its history is still loading: try again in a moment".to_owned());
+                }
+                return Ok(threads::read(&thread.snapshot, before));
+            }
+            Err(text) => text,
+        };
+        if let Some(error) = threads::message_error(&text) {
+            return Err(error);
+        }
+        if self.shutdown != Shutdown::Running {
+            return Err("JARVIS is shutting down".to_owned());
+        }
+        let hops = self.threads[caller].hops + 1;
+        if hops > threads::MAX_HOPS {
+            return Err(format!(
+                "Not sent: threads have passed on {} messages in a row without the user. Tell \
+                 the user where things stand and ask how to go on.",
+                threads::MAX_HOPS
+            ));
+        }
+        let prompt = UserPrompt {
+            text: text.trim().to_owned(),
+            attachments: Vec::new(),
+            from: Some(ThreadRef {
+                id: from.id.clone(),
+                title: from.title.clone(),
+            }),
+        };
+        self.unarchive(idx);
+        let thread = &mut self.threads[idx];
+        let busy = thread.task.is_some();
+        // An idle thread's last work is over: only this message leads to what it does next.
+        thread.hops = if busy { thread.hops.max(hops) } else { hops };
+        let title = thread.snapshot.title.clone();
+        self.deliver(idx, prompt, true);
+        if self.threads[idx].task.is_none() {
+            return Err(format!(
+                "\"{title}\" has the message, but its agent couldn't start"
+            ));
+        }
+        let how = if busy {
+            "its agent is busy and reads it at its next step"
+        } else {
+            "its agent started working on it"
+        };
+        Ok(format!("Delivered to \"{title}\": {how}."))
+    }
+
+    /// Puts the titles of the threads `part` names in place of their ids.
+    fn name_thread(&self, part: &mut MessagePart) {
+        if let MessagePart::Tool(tool) = part
+            && matches!(tool.tool.as_str(), threads::READ | threads::MESSAGE)
+            && let Some(idx) = self.thread_index(&tool.subject)
+        {
+            tool.subject.clone_from(&self.threads[idx].snapshot.title);
         }
     }
 
@@ -1496,7 +1631,7 @@ impl DaemonState {
             .iter()
             .position(|m| m.id == replaces)
             .ok_or("Message not found")?;
-        if messages[at].role != MessageRole::User {
+        if messages[at].role != MessageRole::User || messages[at].from.is_some() {
             return Err("Only your own messages can be edited");
         }
         let before = messages[..at]
@@ -1955,6 +2090,10 @@ impl DaemonState {
                         prompt.attachments.clone_from(images);
                     }
                 }
+                for part in messages.iter_mut().flat_map(|m| &mut m.parts) {
+                    self.name_thread(part);
+                }
+                let thread = &mut self.threads[idx];
                 thread.snapshot.messages.splice(0..0, messages);
                 self.broadcast_thread(idx);
             }
@@ -1979,6 +2118,7 @@ impl DaemonState {
         snap.messages.push(ChatMessage {
             sent_at: now,
             attachments: prompt.attachments.clone(),
+            from: prompt.from.clone(),
             ..ChatMessage::new(new_id(), MessageRole::User, prompt.text.clone())
         });
         snap.status = ThreadStatus::Busy;
@@ -2087,6 +2227,7 @@ impl DaemonState {
             id: id.clone(),
             text: prompt.content,
             attachments: prompt.attachments,
+            from: prompt.from,
             steering: false,
         };
         self.threads[idx].snapshot.queued.insert(0, queued);
@@ -2101,7 +2242,7 @@ impl DaemonState {
         let (harness, model, effort) = (snap.harness, snap.model.clone(), snap.effort);
         let prompt = self
             .attachments
-            .prompt(&prompt.text, &prompt.attachments, harness);
+            .prompt(&prompt.agent_text(), &prompt.attachments, harness);
         let selection = match model_selection(harness, &model) {
             Ok(selection) => selection,
             Err(err) => return self.settle(idx, Err(err), None),
@@ -2193,7 +2334,15 @@ impl DaemonState {
                 self.clients
                     .broadcast(&ServerEvent::ContextUpdated { thread_id, tokens });
             }
-            TaskUpdate::Event(event) => {
+            TaskUpdate::Event(mut event) => {
+                if let TurnEvent::ToolCall(tool) = event {
+                    let mut part = MessagePart::Tool(tool);
+                    self.name_thread(&mut part);
+                    let MessagePart::Tool(tool) = part else {
+                        return;
+                    };
+                    event = TurnEvent::ToolCall(tool);
+                }
                 // The streaming assistant message is always the last one during a turn.
                 let snap = &mut self.threads[idx].snapshot;
                 let Some(msg) = snap.messages.last_mut().filter(|m| m.streaming) else {
@@ -2391,10 +2540,11 @@ impl DaemonState {
         let user = UserPrompt {
             text: queued.text.clone(),
             attachments: queued.attachments.clone(),
+            from: queued.from.clone(),
         };
         let prompt = self
             .attachments
-            .prompt(&user.text, &user.attachments, harness);
+            .prompt(&user.agent_text(), &user.attachments, harness);
         let id = prompt_id.to_owned();
         if tx.send(SteerCommand::Send { id, prompt }).is_err() {
             return false;
@@ -2420,6 +2570,7 @@ impl DaemonState {
         thread.split_reply([ChatMessage {
             sent_at: Some(unix_now()),
             attachments: prompt.attachments,
+            from: prompt.from,
             steered: true,
             ..ChatMessage::new(new_id(), MessageRole::User, prompt.text)
         }]);
@@ -2438,6 +2589,7 @@ impl DaemonState {
             let prompt = UserPrompt {
                 text: next.text,
                 attachments: next.attachments,
+                from: next.from,
             };
             self.start_turn(idx, prompt);
         }
@@ -2508,7 +2660,7 @@ pub fn run_daemon(addr: &str, home: PathBuf) -> Result<()> {
 
     exec.block_on(async move {
         let forks = ForkStore::new(home.join("forks"));
-        let subagent_inbox = inbox_tx.clone();
+        let (subagent_inbox, thread_inbox) = (inbox_tx.clone(), inbox_tx.clone());
         let (backend, sessions) = match gates::home_gates(&home).await {
             Ok(gate_store) => {
                 let catalog = SessionCatalog::new(std::sync::Arc::clone(&gate_store));
@@ -2524,6 +2676,9 @@ pub fn run_daemon(addr: &str, home: PathBuf) -> Result<()> {
                         &home.join("shown"),
                         std::sync::Arc::new(move |news| {
                             drop(subagent_inbox.send(Inbox::Subagent(news)));
+                        }),
+                        std::sync::Arc::new(move |call| {
+                            drop(thread_inbox.send(Inbox::Threads(call)));
                         }),
                     )),
                     forks,
@@ -3404,6 +3559,63 @@ mod tests {
             ["Also check the docs", "Then the README", "Keep this"]
         );
         assert!(state.threads[0].snapshot.queued.is_empty());
+    }
+
+    #[test]
+    fn threads_reach_only_the_others_of_their_workspace() {
+        let mut state = daemon(Registry::default(), Vec::new());
+        let _steers = running(&mut state, "Working");
+        let asker = create(&mut state, None);
+        let asker_at = state.thread_index(&asker).unwrap();
+        let busy_at = 1 - asker_at;
+        state.threads[asker_at].sessions.push("asker".into());
+        state.threads[asker_at].snapshot.title = "Asker".into();
+        state.threads[busy_at].snapshot.title = "Busy one".into();
+        let busy = state.threads[busy_at].snapshot.id.clone();
+
+        let list = state.thread_call("asker", threads::Call::List).unwrap();
+        assert!(list.contains(&format!("- {busy} \"Busy one\"")), "{list}");
+        assert!(list.ends_with(&format!("This thread is {asker} \"Asker\".")));
+        let read = |id: &str| threads::Call::Read {
+            id: id.to_owned(),
+            before: None,
+        };
+        let text = state.thread_call("asker", read(&busy)).unwrap();
+        assert!(text.contains("#1 User:\nCheck it"), "{text}");
+        assert!(
+            text.contains("#2 Agent (still working):\nWorking"),
+            "{text}"
+        );
+        let message = |id: &str| threads::Call::Message {
+            id: id.to_owned(),
+            text: "Done?".to_owned(),
+        };
+        assert!(state.thread_call("asker", message(&asker)).is_err());
+        assert!(state.thread_call("nobody", threads::Call::List).is_err());
+
+        // A busy thread gets it as a steer from the asker, whose agent sees who sent it.
+        state.thread_call("asker", message(&busy)).unwrap();
+        let queued = &state.threads[busy_at].snapshot.queued[0];
+        assert_eq!((queued.text.as_str(), queued.steering), ("Done?", true));
+        assert_eq!(queued.from.as_ref().unwrap().id, asker);
+        assert_eq!(state.threads[busy_at].hops, 1);
+
+        // Esc drops it, and says so.
+        let interrupt = ClientRequest::InterruptTurn {
+            thread_id: busy.clone(),
+        };
+        state.handle_request(0, interrupt);
+        assert!(state.threads[busy_at].snapshot.queued.is_empty());
+
+        // Threads pass on only so many messages without the user.
+        state.threads[asker_at].hops = threads::MAX_HOPS;
+        assert!(state.thread_call("asker", message(&busy)).is_err());
+        prompt(&mut state, &asker, "Go on");
+        state.thread_call("asker", message(&busy)).unwrap();
+
+        state.threads[busy_at].snapshot.workspace = "/elsewhere".into();
+        assert!(state.thread_call("asker", read(&busy)).is_err());
+        assert!(state.thread_call("asker", message(&busy)).is_err());
     }
 
     #[test]

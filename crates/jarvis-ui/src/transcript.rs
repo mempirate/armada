@@ -214,7 +214,7 @@ pub(crate) fn has_diagram(msg: &ChatMessage) -> bool {
 /// Answer text. The images it shows (`![…](path)`) are files jarvisd sends; pressing one
 /// opens it. Web images aren't loaded, so they show their alt text. Inline code naming a
 /// file that exists (`src/main.rs:42`, as Claude Code cites code) is a link to it.
-fn answer(src: &str, streaming: bool, reply: &Reply, k: &Kit) -> El {
+pub(crate) fn answer(src: &str, streaming: bool, reply: &Reply, k: &Kit) -> El {
     let workspace = reply.workspace.clone();
     let style = diagrams::markdown_style(k, reply.room);
     let mut md = Markdown::new(src)
@@ -340,7 +340,10 @@ fn tool_title(t: &ToolPart, k: &Kit) -> El {
         (ToolState::Completed | ToolState::Failed, Some(ms)) => Some(faint(format_duration(ms), k)),
         _ => None,
     };
-    let code = !matches!(t.kind, ToolKind::Subagent | ToolKind::Todo);
+    let code = !matches!(
+        t.kind,
+        ToolKind::Subagent | ToolKind::Thread | ToolKind::Todo
+    );
     marked(Some(t.state), label(&t.title, &t.subject, code, meta, k), k)
 }
 
@@ -357,10 +360,10 @@ fn tool_row(msg_id: &str, i: usize, t: &ToolPart, open: bool, k: &Kit) -> El {
     let a11y = format!("{} {}", t.title, t.subject);
     let mut row = disclosure(msg_id, i, open, a11y, title, k);
     if open {
-        row = row.child(if t.kind == ToolKind::Shell {
-            console(&t.subject, output, k)
-        } else {
-            output_block(output, k)
+        row = row.child(match t.kind {
+            ToolKind::Shell => console(&t.subject, output, k),
+            ToolKind::Thread => output_frame(muted_markdown(output, k), k),
+            _ => output_block(output, k),
         });
     }
     row.build(k)
@@ -452,6 +455,7 @@ pub(crate) fn activity(latest: Option<&MessagePart>) -> &'static str {
             ToolKind::Edit => "Making edits…",
             ToolKind::Shell => "Running commands…",
             ToolKind::Subagent => "Delegating…",
+            ToolKind::Thread => "Checking other threads…",
             ToolKind::Todo | ToolKind::Other => "Working…",
         },
         Some(_) => "Working…",

@@ -261,6 +261,9 @@ pub struct ChatMessage {
     /// The images a user message carries.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<Attachment>,
+    /// The thread whose agent sent this user message, when the user didn't.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<ThreadRef>,
     /// A user message sent into a running turn, which the agent read mid-turn.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub steered: bool,
@@ -290,6 +293,7 @@ impl ChatMessage {
             interrupted: false,
             rewind_point: false,
             attachments: Vec::new(),
+            from: None,
             steered: false,
         }
     }
@@ -451,6 +455,9 @@ pub enum ToolKind {
     Shell,
     Fetch,
     Subagent,
+    /// Listing, reading or messaging the workspace's other threads. A message's text is
+    /// the part's output.
+    Thread,
     Todo,
     Other,
 }
@@ -480,6 +487,9 @@ pub struct QueuedPrompt {
     pub text: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<Attachment>,
+    /// The thread whose agent sent it, when the user didn't.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<ThreadRef>,
     /// In the running turn: the agent reads it at its next step (after the tool it's
     /// running), when it leaves the queue for the transcript. A turn that ends first runs it
     /// next, as a queued prompt.

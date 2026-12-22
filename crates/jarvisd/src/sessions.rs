@@ -288,7 +288,8 @@ pub(crate) fn new_items(shown: &[&str], items: Vec<TranscriptItem>) -> Vec<Trans
         if prompts == shown.len() {
             return items.into_iter().skip(at).collect();
         }
-        if shown[prompts] != text {
+        let said = crate::threads::received(text).map_or(text.as_str(), |(_, said)| said);
+        if shown[prompts] != said {
             return items;
         }
         prompts += 1;

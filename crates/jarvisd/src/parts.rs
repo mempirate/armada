@@ -14,6 +14,8 @@ use nanocode::durability::TranscriptItem;
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::threads;
+
 /// How much tool output a part keeps: the tail, where results and errors usually are.
 const OUTPUT_LIMIT: usize = 8 * 1024;
 /// Longest tool subject, in chars.
@@ -110,17 +112,11 @@ pub(crate) fn decode_event(
         AgentEventKind::ToolCall => {
             let call = event.decode_payload::<ToolCall>().ok()?;
             let args = call.decode_arguments().unwrap_or(Value::Null);
-            let (kind, title, subject) = classify_tool(&call.tool, &args);
-            Some(TurnEvent::ToolCall(ToolPart {
-                call_id: call.call_id,
-                tool: call.tool,
-                kind,
-                title,
-                subject,
-                state: ToolState::Running,
-                duration_ms: None,
-                output: None,
-            }))
+            Some(TurnEvent::ToolCall(tool_part(
+                call.call_id,
+                call.tool,
+                &args,
+            )))
         }
         AgentEventKind::ToolResult => {
             let result = event.decode_payload::<ToolResultPayload>().ok()?;
@@ -211,7 +207,10 @@ pub(crate) fn apply_event(
                 );
             tool.state = state;
             tool.duration_ms = duration_ms;
-            tool.output = output.filter(|_| keep_output);
+            // A message to a thread shows what it said, not that it was delivered.
+            if tool.tool != threads::MESSAGE || state == ToolState::Failed {
+                tool.output = output.filter(|_| keep_output);
+            }
             index
         }
         TurnEvent::Error(message) => {
@@ -257,6 +256,24 @@ pub(crate) fn finish_message(
                 .iter()
                 .any(|p| matches!(p, MessagePart::Error { .. })) => {}
         Err(message) => msg.parts.push(MessagePart::Error { message }),
+    }
+}
+
+/// Tool call `call_id` as it starts.
+fn tool_part(call_id: String, tool: String, args: &Value) -> ToolPart {
+    let (kind, title, subject) = classify_tool(&tool, args);
+    let message = (tool == threads::MESSAGE)
+        .then(|| args.get("message")?.as_str().map(str::to_owned))
+        .flatten();
+    ToolPart {
+        call_id,
+        tool,
+        kind,
+        title,
+        subject,
+        state: ToolState::Running,
+        duration_ms: None,
+        output: message,
     }
 }
 
@@ -330,6 +347,10 @@ pub(crate) fn classify_tool(tool: &str, args: &Value) -> (ToolKind, String, Stri
                 .into(),
         ),
         "send_agent_message" => (ToolKind::Subagent, "Subagent", arg(&["message"]).into()),
+        // The daemon puts the thread's title in place of its id.
+        threads::LIST => (ToolKind::Thread, "Listed threads", "".into()),
+        threads::READ => (ToolKind::Thread, "Read thread", arg(&["thread_id"]).into()),
+        threads::MESSAGE => (ToolKind::Thread, "Messaged", arg(&["thread_id"]).into()),
         _ => (ToolKind::Other, tool, short_args(args).into()),
     };
     (kind, title.to_owned(), one_line(&subject))
@@ -509,9 +530,14 @@ pub(crate) fn replay_steered(
                             ChatMessage::new(next_id(), MessageRole::System, content)
                         })),
                         None => {
+                            let (from, text) = match threads::received(&text) {
+                                Some((from, said)) => (Some(from), said.to_owned()),
+                                None => (None, text),
+                            };
                             let steered = steers.get(&prompts) == Some(&text);
                             prompts += 1;
                             messages.push(ChatMessage {
+                                from,
                                 steered,
                                 ..ChatMessage::new(next_id(), MessageRole::User, text)
                             });
@@ -528,20 +554,7 @@ pub(crate) fn replay_steered(
                     name,
                     arguments,
                     ..
-                } => {
-                    let args = stored_arguments(arguments);
-                    let (kind, title, subject) = classify_tool(&name, &args);
-                    TurnEvent::ToolCall(ToolPart {
-                        call_id,
-                        tool: name,
-                        kind,
-                        title,
-                        subject,
-                        state: ToolState::Running,
-                        duration_ms: None,
-                        output: None,
-                    })
-                }
+                } => TurnEvent::ToolCall(tool_part(call_id, name, &stored_arguments(arguments))),
                 TranscriptItem::ToolResult {
                     call_id,
                     output,
@@ -1187,6 +1200,46 @@ mod tests {
         assert_eq!(output(rich), "hi");
         assert_eq!(output("plain"), "plain");
         assert_eq!(output(r#"{"a":1,"b":2}"#), r#"{"a":1,"b":2}"#);
+    }
+
+    #[test]
+    fn a_replay_tells_other_threads_messages_from_prompts() {
+        let from = jarvis_proto::ThreadRef {
+            id: "t-1".into(),
+            title: "Asker".into(),
+        };
+        let items = vec![
+            TranscriptItem::User("Hello".into()),
+            TranscriptItem::User(threads::delivered(&from, "Done?")),
+            TranscriptItem::Tool {
+                call_id: "c".into(),
+                name: threads::MESSAGE.into(),
+                arguments: r#"{"thread_id":"t-1","message":"Yes,\nall done"}"#.into(),
+                parent_call_id: None,
+            },
+            TranscriptItem::ToolResult {
+                call_id: "c".into(),
+                output: "Delivered".into(),
+                outcome: ToolOutcome::Completed,
+            },
+        ];
+        let steers = BTreeMap::from([(1, "Done?".to_owned())]);
+        let messages = replay_steered(items, HarnessKind::Claude, "m", "s", &steers, 0);
+        assert_eq!(messages[0].from, None);
+        let received = &messages[1];
+        assert_eq!(received.from.as_ref(), Some(&from));
+        assert_eq!(
+            (received.content.as_str(), received.steered),
+            ("Done?", true)
+        );
+        let MessagePart::Tool(sent) = &messages[2].parts[0] else {
+            panic!("a tool call");
+        };
+        assert_eq!(
+            (sent.kind, sent.subject.as_str()),
+            (ToolKind::Thread, "t-1")
+        );
+        assert_eq!(sent.output.as_deref(), Some("Yes,\nall done"));
     }
 
     #[test]

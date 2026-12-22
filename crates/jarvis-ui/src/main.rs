@@ -22,8 +22,8 @@ use images::{DraftImage, Pictures, attachment_key, picture_key};
 use jarvis_proto::links::{THREAD_SCHEME, plain_thread_links};
 use jarvis_proto::{
     ChatMessage, ClientRequest, DEFAULT_DAEMON_ADDR, EffortLevel, HarnessKind, ImageSource,
-    MessageRole, ModelEntry, ServerEvent, ThreadSnapshot, ThreadStatus, UsageLimits, UsageWindow,
-    WorkspaceSummary, format_until, new_id, normalize_title, unix_now, workspace_name,
+    MessageRole, ModelEntry, ServerEvent, ThreadRef, ThreadSnapshot, ThreadStatus, UsageLimits,
+    UsageWindow, WorkspaceSummary, format_until, new_id, normalize_title, unix_now, workspace_name,
 };
 use palette::{ActiveOverlay, COMPOSER_INPUT_KEY, CommandMenuMode, build_overlays, effort_icon};
 use rune::{
@@ -925,7 +925,11 @@ impl AppState {
             return false;
         }
         let Some((thread_id, prompt)) = self.current_thread().and_then(|t| {
-            let last = t.queued.iter().rev().find(|p| !p.steering)?;
+            let last = t
+                .queued
+                .iter()
+                .rev()
+                .find(|p| !p.steering && p.from.is_none())?;
             Some((t.id.clone(), last.clone()))
         }) else {
             return false;
@@ -1010,10 +1014,12 @@ impl AppState {
         if !self.send(req) {
             return false;
         }
-        let queued: Vec<jarvis_proto::QueuedPrompt> = self
+        // Messages from other threads are dropped; jarvisd says so.
+        let mut queued: Vec<jarvis_proto::QueuedPrompt> = self
             .thread_mut(&thread_id)
             .map(|t| std::mem::take(&mut t.queued))
             .unwrap_or_default();
+        queued.retain(|p| p.from.is_none());
         let images = queued.iter().flat_map(|p| p.attachments.iter().cloned());
         self.draft_images.extend(images.map(DraftImage::kept));
         let queued: Vec<String> = queued.into_iter().map(|p| p.text).collect();
@@ -1202,6 +1208,10 @@ impl AppState {
         let Some(prompt) = prompt else {
             return;
         };
+        if messages[prompt].from.is_some() {
+            self.last_notice = Some("Another thread sent that, so it can't be edited".into());
+            return;
+        }
         // It goes back to just before the prompt: the answer before it, or the start.
         let before = messages[..prompt]
             .iter()
@@ -2398,6 +2408,57 @@ fn prompt_text(msg: &ChatMessage, reply: &transcript::Reply, k: &Kit) -> El {
         .on_link(|s: &mut AppState, path: &str, tx: &mut Tx| s.open_link(path, tx))
 }
 
+/// Who a message from another thread is from; pressing the title opens that thread.
+fn from_thread(from: &ThreadRef, key: String, k: &Kit) -> El {
+    let id = from.id.clone();
+    let title = text(from.title.clone())
+        .font(k.ty.small_medium)
+        .color(k.c.text_base)
+        .truncate();
+    row()
+        .gap(5.0)
+        .center_y()
+        .min_w(0.0)
+        .child(icon(glyph::INBOX, 13.0).color(k.c.icon_muted).a11y_hidden())
+        .child(text("From").font(k.ty.small).color(k.c.text_muted))
+        .child(
+            row()
+                .key(key)
+                .role("link")
+                .label(format!("Open thread {}", from.title))
+                .min_w(0.0)
+                .shrink()
+                .cursor(rune::Cursor::Pointer)
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    s.open_link(&format!("{THREAD_SCHEME}{id}"), tx);
+                })
+                .child(title),
+        )
+}
+
+/// A message another thread's agent sent: on the left and neutral, unlike the user's own.
+fn received_card(msg: &ChatMessage, from: &ThreadRef, reply: &transcript::Reply, k: &Kit) -> El {
+    let mut card = col()
+        .max_w(USER_BUBBLE_MAX_W)
+        .px(14.0)
+        .pt(10.0)
+        .pb(6.0)
+        .gap(2.0)
+        .radius(k.radius.xl)
+        .fill(k.c.layer_02)
+        .border(1.0, k.c.border_weak)
+        .child(from_thread(from, format!("from-{}", msg.id), k))
+        .child(transcript::answer(&msg.content, false, reply, k));
+    if let Some(at) = sent_at(msg) {
+        card = card.help(at);
+    }
+    col()
+        .w_full()
+        .pr(48.0)
+        .items_start()
+        .child(card.shrink().min_w(0.0))
+}
+
 /// One message. `header` puts the harness over an assistant turn: only when it changed from
 /// the turn before, since the footer already names the model.
 #[allow(clippy::too_many_arguments)]
@@ -2412,6 +2473,9 @@ fn message_card(
     k: &Kit,
 ) -> El {
     let c = &k.c;
+    if let Some(from) = &msg.from {
+        return received_card(msg, from, reply, k);
+    }
     match msg.role {
         // Right-aligned in the accent, as in OpenCode; the time shows on hover.
         MessageRole::User => {
@@ -2846,6 +2910,12 @@ fn queued_stack(thread: &ThreadSnapshot, running: bool, k: &Kit) -> Option<El> {
             .gap(8.0)
             .center_y()
             .child(badge.build(k))
+            .children(
+                prompt
+                    .from
+                    .as_ref()
+                    .map(|from| from_thread(from, format!("queued-from-{}", prompt.id), k)),
+            )
             .child(
                 text(first_line.trim().to_owned())
                     .font(k.ty.ui)
@@ -2858,10 +2928,14 @@ fn queued_stack(thread: &ThreadSnapshot, running: bool, k: &Kit) -> Option<El> {
             .child(remove)
     });
     let steering = thread.queued.iter().any(|p| p.steering);
-    let queued = thread.queued.iter().any(|p| !p.steering);
+    let queued = thread
+        .queued
+        .iter()
+        .any(|p| !p.steering && p.from.is_none());
     let hint = match (steering, queued) {
         (true, false) => "The agent reads these after its current step",
-        (false, _) => "↑ to edit the last one",
+        (false, true) => "↑ to edit the last one",
+        (false, false) => "Waiting for the current turn",
         (true, true) => "Steering: read after the agent's current step · ↑ edits the last queued",
     };
     let hint = text(hint)
@@ -3704,6 +3778,12 @@ fn build_app() -> App<AppState> {
                 s.overlay = ActiveOverlay::command_menu(CommandMenuMode::Compact, 0);
             }),
             ("mention", demo::with_mention),
+            ("threads", demo::with_threads),
+            ("thread-mention", demo::with_thread_mention),
+            ("threads-dark", |s: &mut AppState| {
+                demo::with_threads(s);
+                s.dark = true;
+            }),
             ("mention-dark", |s: &mut AppState| {
                 demo::with_mention(s);
                 s.dark = true;
@@ -5429,6 +5509,62 @@ mod tests {
     }
 
     #[test]
+    fn an_at_sign_completes_a_thread_and_its_messages_look_different() {
+        let mut rt = headless();
+        let rx = connect(&mut rt);
+        let (first, other) = (
+            rt.state.threads[0].id.clone(),
+            rt.state.threads[1].id.clone(),
+        );
+        assert_eq!(rt.state.threads[1].title, "Canvas & ACP Architecture");
+
+        // Titles match without their spaces; the threads are there before jarvisd answers.
+        click(&mut rt, "composer-input");
+        type_text(&mut rt, "Ask @canvas&");
+        redraw(&mut rt);
+        press(&mut rt, Key::Enter);
+        assert_eq!(rt.state.draft.text, "Ask @Canvas & ACP Architecture ");
+        assert!(rt.find("mention-list-content").is_none());
+        type_text(&mut rt, "why");
+        press(&mut rt, Key::Enter);
+        let link = format!("[@Canvas & ACP Architecture](thread:{other})");
+        let sent: Vec<_> = rx.try_iter().collect();
+        assert!(
+            matches!(sent.last(), Some(ClientRequest::SendPrompt { text, .. })
+                if *text == format!("Ask {link} why")),
+            "{sent:?}"
+        );
+
+        // A message it sends can't be edited, and Esc doesn't put a waiting one in the draft.
+        let from = ThreadRef {
+            id: other.clone(),
+            title: "Canvas & ACP Architecture".into(),
+        };
+        let thread = &mut rt.state.threads[0];
+        thread.messages.push(ChatMessage {
+            from: Some(from.clone()),
+            ..ChatMessage::new("got".into(), MessageRole::User, "Because".into())
+        });
+        thread.queued.push(jarvis_proto::QueuedPrompt {
+            id: "waiting".into(),
+            text: "One more".into(),
+            attachments: Vec::new(),
+            from: Some(from),
+            steering: false,
+        });
+        redraw(&mut rt);
+        assert!(rt.find("queued-from-waiting").is_some());
+        assert!(!rt.state.recall_queued());
+        rt.state.interrupt();
+        assert_eq!(rt.state.draft.text, "");
+
+        redraw(&mut rt);
+        click(&mut rt, "from-got");
+        assert_eq!(rt.state.selected_thread, other);
+        assert_ne!(first, other);
+    }
+
+    #[test]
     fn an_at_sign_completes_a_file_from_jarvisd() {
         let mut rt = headless();
         // No other threads to list.
@@ -5698,6 +5834,7 @@ mod tests {
         let queue = |thread_id: &str| ServerEvent::QueueUpdated {
             thread_id: thread_id.into(),
             queued: vec![QueuedPrompt {
+                from: None,
                 id: new_id(),
                 text: "later".into(),
                 attachments: Vec::new(),

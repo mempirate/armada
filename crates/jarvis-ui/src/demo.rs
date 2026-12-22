@@ -4,8 +4,8 @@
 
 use jarvis_proto::{
     ChatMessage, EffortLevel, HarnessKind, MessagePart, MessageRole, ModelEntry, QueuedPrompt,
-    SkillSummary, Subagent, SubagentState, ThreadSnapshot, ThreadStatus, TokenUse, ToolKind,
-    ToolPart, ToolState, UsageLimits, UsageWindow, WorkspaceSummary, unix_now,
+    SkillSummary, Subagent, SubagentState, ThreadRef, ThreadSnapshot, ThreadStatus, TokenUse,
+    ToolKind, ToolPart, ToolState, UsageLimits, UsageWindow, WorkspaceSummary, unix_now,
 };
 
 use crate::{AppState, ConnectionState};
@@ -219,6 +219,7 @@ pub(crate) fn usage(now: u64) -> Vec<UsageLimits> {
 /// Prompts waiting behind the `streaming` scene's turn.
 pub(crate) fn queued() -> Vec<QueuedPrompt> {
     let prompt = |id: &str, text: &str| QueuedPrompt {
+        from: None,
         id: id.into(),
         text: text.into(),
         attachments: Vec::new(),
@@ -233,6 +234,7 @@ pub(crate) fn queued() -> Vec<QueuedPrompt> {
 /// A prompt sent into the `streaming` scene's turn, which the agent hasn't read yet.
 pub(crate) fn steering() -> QueuedPrompt {
     QueuedPrompt {
+        from: None,
         id: "steer-1".into(),
         text: "Keep the old flag working too".into(),
         attachments: Vec::new(),
@@ -745,6 +747,81 @@ pub(crate) fn with_mention(s: &mut AppState) {
         "crates/jarvis-ui/src/demo_data/a_folder/with_a/very_long/path/to_it/markdown_samples.md",
     ];
     s.files_found(REPO, "ma", files.map(str::to_owned).to_vec());
+}
+
+/// The `threads` scenes: a thread that messaged another and got an answer, with one more
+/// waiting.
+pub(crate) fn with_threads(s: &mut AppState) {
+    with_mention(s);
+    let other = ThreadRef {
+        id: s.threads[1].id.clone(),
+        title: s.threads[1].title.clone(),
+    };
+    s.show_steps.insert("asked".into(), true);
+    s.open_parts.insert("asked".into(), [0].into());
+    s.threads[1].workspace = REPO.into();
+    s.threads[2].workspace = REPO.into();
+    let link = jarvis_proto::links::thread_link(&other.id, &other.title);
+    let now = Some(unix_now());
+    let mut asked = ChatMessage {
+        sent_at: now,
+        harness: Some(HarnessKind::Claude),
+        ..ChatMessage::new("asked".into(), MessageRole::Assistant, String::new())
+    };
+    asked.parts.push(MessagePart::Tool(ToolPart {
+        call_id: "ask".into(),
+        tool: "message_thread".into(),
+        kind: ToolKind::Thread,
+        title: "Messaged".into(),
+        subject: other.title.clone(),
+        state: ToolState::Completed,
+        duration_ms: Some(12),
+        output: Some("Which files are you changing? I'm about to edit `lib.rs`.".into()),
+    }));
+    asked.push_text("I asked; it will answer here.");
+    let messages = &mut s.threads[0].messages;
+    messages.clear();
+    messages.push(ChatMessage {
+        sent_at: now,
+        ..ChatMessage::new(
+            "ask-it".into(),
+            MessageRole::User,
+            format!("Ask {link} what it's changing, then update @AGENTS.md"),
+        )
+    });
+    messages.push(asked);
+    messages.push(ChatMessage {
+        sent_at: now,
+        from: Some(other.clone()),
+        ..ChatMessage::new(
+            "answered".into(),
+            MessageRole::User,
+            "Only two files:\n\n- `crates/jarvisd/src/lib.rs`\n- `crates/jarvisd/src/parts.rs`"
+                .into(),
+        )
+    });
+    s.threads[0].queued = vec![QueuedPrompt {
+        id: "from-thread".into(),
+        text: "I'm done with `lib.rs` now".into(),
+        attachments: Vec::new(),
+        from: Some(other),
+        steering: false,
+    }];
+    s.draft = rune::TextEdit::new("");
+    s.sync_mention();
+}
+
+/// The `thread-mention` scene: a draft referencing one thread and completing a second.
+pub(crate) fn with_thread_mention(s: &mut AppState) {
+    with_threads(s);
+    s.show_steps.clear();
+    let other = &s.threads[1];
+    let link = jarvis_proto::links::thread_link(&other.id, &other.title);
+    let query = s.threads[2].title.chars().take(2).collect::<String>();
+    s.draft = crate::mentions::draft_of(&format!("Compare it with {link} and @{query}"));
+    s.draft.focused = true;
+    s.sync_mention();
+    s.files_found(REPO, &query, vec!["Makefile".into(), "docs/images/".into()]);
 }
 
 /// This repository, whose files the `mention` scene references.

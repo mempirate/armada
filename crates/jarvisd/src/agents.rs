@@ -22,6 +22,7 @@ use crate::models::{effort_from_thinking, thinking_from_effort};
 use crate::parts::{TurnEvent, background_notices, decode_event};
 use crate::sessions::{SessionCatalog, harness_of};
 use crate::subagents;
+use crate::threads::{self, ThreadTools};
 use crate::web_search::WebSearch;
 
 /// A Nanocode agent bound to a thread, with the settings last applied to it.
@@ -156,23 +157,26 @@ pub(crate) struct Runtimes {
     /// What agents learn about the app their replies show in ([`surface_instructions`]).
     instructions: Arc<str>,
     report: SubagentReports,
+    threads: threads::Requests,
     cells: HashMap<PathBuf, Arc<OnceCell<Nanocode>>>,
 }
 
 impl Runtimes {
-    /// Runtimes whose agents keep images they show in `shown`, and whose subagents' news go
-    /// to `report`.
+    /// Runtimes whose agents keep images they show in `shown`, whose subagents' news go to
+    /// `report`, and whose agents reach other threads through `threads`.
     pub(crate) fn new(
         gates: gates::SharedGates,
         forks: ForkStore,
         shown: &Path,
         report: SubagentReports,
+        threads: threads::Requests,
     ) -> Self {
         Self {
             gates,
             forks,
             instructions: surface_instructions(shown).into(),
             report,
+            threads,
             cells: HashMap::new(),
         }
     }
@@ -183,6 +187,7 @@ impl Runtimes {
             forks: self.forks.clone(),
             instructions: Arc::clone(&self.instructions),
             report: Arc::clone(&self.report),
+            threads: Arc::clone(&self.threads),
             workspace: workspace.to_path_buf(),
             cell: Arc::clone(self.cells.entry(workspace.to_path_buf()).or_default()),
         }
@@ -196,6 +201,7 @@ pub(crate) struct RuntimeHandle {
     forks: ForkStore,
     instructions: Arc<str>,
     report: SubagentReports,
+    threads: threads::Requests,
     workspace: PathBuf,
     cell: Arc<OnceCell<Nanocode>>,
 }
@@ -204,8 +210,9 @@ impl RuntimeHandle {
     pub(crate) async fn get(&self) -> Result<Nanocode, String> {
         self.cell
             .get_or_try_init(|| async {
+                let tools = ThreadTools(Arc::clone(&self.threads));
                 let runtime =
-                    build_runtime(&self.workspace, &self.gates, &self.instructions).await?;
+                    build_runtime(&self.workspace, &self.gates, &self.instructions, tools).await?;
                 if let Some(mut updates) = runtime.take_subagent_updates() {
                     let report = Arc::clone(&self.report);
                     nanocode_executor::spawn(async move {
@@ -271,6 +278,9 @@ Your replies show in JARVIS, a desktop app, not a terminal. It renders GitHub-fl
 - `@path` in the user's message names a file, or a folder when it ends in `/`, relative to your \
 working directory (`@\"a path\"` if it has spaces). Its contents aren't included: read it when the \
 request depends on them.
+- `[@title](thread:<id>)` in the user's message names another thread in this workspace, a \
+conversation with another agent. Use read_thread to see what it says and message_thread to reach \
+its agent.
 - Link local files as [label](/absolute/path/file.rs:42); the user can click one to open the \
 file. Inline code naming a file that exists, like `src/main.rs:42`, is clickable too.
 - To show the user an image (a chart, screenshot, plot or diagram you made or found on disk), \
@@ -290,6 +300,7 @@ async fn build_runtime(
     workspace: &Path,
     gate_store: &gates::SharedGates,
     instructions: &Arc<str>,
+    thread_tools: ThreadTools,
 ) -> crate::Result<Nanocode> {
     let (store, logs) = gates::gate_sessions(Arc::clone(gate_store), AnyExtract::shared());
     let store = nanocode::session_store(store)?;
@@ -316,6 +327,8 @@ async fn build_runtime(
                 .direct_tools_for(|_| true)
                 .direct_subagents(true),
         )
+        // Added to each harness's own tools, which `.tools(…)` would replace on Claude.
+        .tool_provider(thread_tools)
         .without_cua()
         .runner_management(false)
         .durability(store)
