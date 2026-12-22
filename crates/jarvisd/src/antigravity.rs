@@ -12,7 +12,7 @@ use jarvis_proto::{EffortLevel, HarnessKind, ModelEntry, ToolKind, ToolState};
 use nanocode_sync::oneshot;
 use serde_json::Value;
 
-use crate::acp::{self, Acp, Incoming};
+use crate::acp::{self, Acp, AcpError, Incoming};
 use crate::agents::TaskUpdate;
 use crate::parts::{TurnEvent, one_line, tool_part, truncate_output};
 
@@ -143,8 +143,17 @@ impl AntigravityTurn {
 
     /// Opens the thread's session with the turn's settings.
     async fn open(&self, send: &impl Fn(TaskUpdate)) -> Result<String, String> {
-        let opened = self.acp.open(self.session.as_deref(), &self.workspace);
-        let session = opened.await.map_err(|err| err.to_string())?;
+        let mut opened = self
+            .acp
+            .open(self.session.as_deref(), &self.workspace)
+            .await;
+        // Its conversation may have been deleted in `agy`: the thread goes on in a new one.
+        if let (Err(AcpError::Refused { code: -32603, .. }), Some(id)) = (&opened, &self.session)
+            && self.acp.is_gone(id).await
+        {
+            opened = self.acp.open(None, &self.workspace).await;
+        }
+        let session = opened.map_err(|err| err.to_string())?;
         if self.session.as_ref() != Some(&session) {
             send(TaskUpdate::Antigravity(session.clone()));
         }
@@ -557,6 +566,25 @@ mod tests {
         let prompt = "Without tools: which fruit did I name? One word.";
         let ran = run(&acp, Some(session), prompt, false);
         assert_eq!((ran.session, ran.reply.content.as_str()), (None, "PLUM"));
+        acp.shut_down();
+    }
+
+    #[test]
+    fn a_deleted_conversation_starts_over_but_an_unreadable_one_fails() {
+        let acp = mock_agy::acp(&["gone"]);
+        let deleted = "f1c8a8e1-2f09-413b-8824-3619853e6d5d";
+        let ran = run(&acp, Some(deleted), "Say only HELLO.", false);
+        assert_eq!(ran.reply.content, "HELLO");
+        let session = ran.session.unwrap();
+        assert_ne!(session, deleted);
+        acp.shut_down();
+
+        // `agy` still lists it: starting over would lose it.
+        let acp = mock_agy::acp(&["gone-listed"]);
+        let ran = run(&acp, Some(deleted), "Say only HELLO.", false);
+        assert_eq!(ran.session, None);
+        let error = ran.outcome.unwrap_err();
+        assert!(error.contains("Failed to read session"), "{error}");
         acp.shut_down();
     }
 

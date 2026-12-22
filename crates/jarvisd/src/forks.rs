@@ -13,6 +13,9 @@
 //!
 //! A session's transcript also starts over when it's compacted, by the user or by itself:
 //! `<session>.json` then holds what the thread showed by then ([`Kept`]).
+//!
+//! Antigravity's sessions aren't in Nanocode's store at all: `<session>.json` holds all their
+//! thread shows, written as each turn starts and ends.
 
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -20,6 +23,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use jarvis_proto::{ChatMessage, new_id};
 use nanocode::{Agent, AgentEvents, Nanocode, SessionCheckpoint};
 use serde::{Deserialize, Serialize};
+
+use crate::parts::finish_message;
 
 #[derive(Clone, Debug)]
 pub(crate) struct ForkStore {
@@ -120,10 +125,12 @@ impl ForkStore {
     /// Whether fork `session` may not be in Nanocode's store yet, and since when, in Unix
     /// milliseconds.
     pub(crate) fn unstarted_since(&self, session: &str) -> Option<u64> {
-        let file = std::fs::metadata(self.checkpoint_path(session)).ok()?;
-        let modified = file.modified().unwrap_or_else(|_| SystemTime::now());
-        let since = modified.duration_since(UNIX_EPOCH).unwrap_or_default();
-        Some(u64::try_from(since.as_millis()).unwrap_or(u64::MAX))
+        written_at(self.checkpoint_path(session))
+    }
+
+    /// When what `session`'s thread showed was last kept, in Unix milliseconds.
+    pub(crate) fn kept_at(&self, session: &str) -> Option<u64> {
+        written_at(self.messages_path(session))
     }
 
     /// Fork `session` finished a turn: Nanocode's store has it now.
@@ -144,6 +151,10 @@ impl ForkStore {
                 // Only turns run since jarvisd started can be gone back to.
                 for message in &mut kept.messages {
                     message.rewind_point = false;
+                    if message.streaming {
+                        let stopped = "jarvisd stopped before this turn finished";
+                        finish_message(message, Err(stopped.to_owned()), None);
+                    }
                 }
                 Some(kept)
             }
@@ -161,6 +172,14 @@ impl ForkStore {
             let _ = std::fs::remove_file(self.messages_path(session));
         }
     }
+}
+
+/// When the file at `path` was written, in Unix milliseconds, if there is one.
+fn written_at(path: PathBuf) -> Option<u64> {
+    let file = std::fs::metadata(path).ok()?;
+    let modified = file.modified().unwrap_or_else(|_| SystemTime::now());
+    let since = modified.duration_since(UNIX_EPOCH).unwrap_or_default();
+    Some(u64::try_from(since.as_millis()).unwrap_or(u64::MAX))
 }
 
 async fn resume(runtime: &Nanocode, checkpoint: &str) -> Result<(Agent, AgentEvents), String> {

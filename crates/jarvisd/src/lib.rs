@@ -35,7 +35,7 @@ use forks::{ForkStore, Kept};
 use models::{default_model, model_entry, model_name, model_selection};
 use parts::{TurnEvent, apply_event, finish_message, replay_id, replay_steered};
 use registry::{Registry, RegistryWriter, ThreadEntry, ThreadSettings};
-use sessions::{SessionCatalog, StoredSession, group_threads, new_items};
+use sessions::{SessionCatalog, StoredSession, antigravity_threads, group_threads, new_items};
 
 mod acp;
 mod agents;
@@ -211,6 +211,9 @@ struct ThreadRecord {
     restored_attachments: Option<BTreeMap<usize, Vec<Attachment>>>,
     /// A restored thread's steers (see [`ThreadEntry::steers`]), until its history arrives.
     restored_steers: Option<BTreeMap<usize, String>>,
+    /// A restored Antigravity thread's history hasn't arrived yet: keeping what the thread
+    /// shows would replace it.
+    history_pending: bool,
     /// The running task's session was compacted: how much of its transcript the thread's
     /// messages cover once the task ends (see [`TaskUpdate::Covered`]).
     covered: Option<usize>,
@@ -232,6 +235,7 @@ impl ThreadRecord {
             dropped: Vec::new(),
             restored_attachments: None,
             restored_steers: None,
+            history_pending: false,
             covered: None,
         }
     }
@@ -308,6 +312,7 @@ impl ThreadRecord {
         ThreadEntry {
             workspace: self.workspace(),
             sessions: self.sessions.clone(),
+            antigravity: self.antigravity.clone(),
             title: (self.title != TitleKind::Placeholder).then(|| self.snapshot.title.clone()),
             title_chosen: self.title == TitleKind::Chosen,
             closed: false,
@@ -636,11 +641,12 @@ impl DaemonState {
         for workspace in state.registry.workspaces.clone() {
             state.add_workspace(workspace);
         }
-        state.add_sessions(sessions);
+        // First: a restored thread's effort is one its model takes.
         if let Some(antigravity) = &state.antigravity {
             let kept = antigravity::load_models(&antigravity.cache);
             state.models.extend(kept);
         }
+        state.add_sessions(sessions);
         state
     }
 
@@ -834,7 +840,12 @@ impl DaemonState {
     /// Records the thread's sessions and title in the registry, once it has a session.
     fn save_thread(&mut self, idx: usize) {
         let thread = &self.threads[idx];
-        if thread.sessions.is_empty() && thread.dropped.is_empty() {
+        // One that's saved may have lost its session, to an edit of its first prompt.
+        if thread.sessions.is_empty()
+            && thread.dropped.is_empty()
+            && thread.antigravity.is_none()
+            && !self.registry.threads.contains_key(&thread.snapshot.id)
+        {
             return;
         }
         let entry = thread.registry_entry();
@@ -1324,7 +1335,8 @@ impl DaemonState {
                     self.closed_tasks.insert(task.id, thread_id.clone());
                 }
                 self.forget_images(&thread);
-                self.forks.remove(&thread.sessions);
+                self.forks
+                    .remove(thread.sessions.iter().chain(&thread.antigravity));
                 if let Some(bound) = thread.agent {
                     nanocode_executor::spawn(close_agent(bound.agent));
                 }
@@ -1860,7 +1872,7 @@ impl DaemonState {
         thread.handle = None;
         let antigravity = thread.antigravity.take();
         let sessions = std::mem::take(&mut thread.sessions);
-        self.forks.remove(&sessions);
+        self.forks.remove(sessions.iter().chain(&antigravity));
         thread.dropped.extend(sessions);
         thread.snapshot.nanocode_session_id = None;
         thread.snapshot.context_tokens = None;
@@ -1880,12 +1892,17 @@ impl DaemonState {
     /// Keeps what thread `idx` shows, for after a restart: its session's transcript has none
     /// of it but its first `covers` items.
     fn keep_messages(&mut self, idx: usize, covers: usize) {
-        let snap = &self.threads[idx].snapshot;
+        let thread = &self.threads[idx];
+        if thread.history_pending {
+            return;
+        }
+        let snap = &thread.snapshot;
         let kept = Kept {
             messages: snap.messages.clone(),
             covers,
         };
-        if let Some(session) = &snap.nanocode_session_id
+        let session = thread.antigravity.as_ref();
+        if let Some(session) = session.or(snap.nanocode_session_id.as_ref())
             && let Err(err) = self.forks.save_messages(session, &kept)
         {
             self.notice(
@@ -2034,10 +2051,15 @@ impl DaemonState {
                     .is_some_and(|parent| busy.contains(parent))
         };
         let stored = group_threads(&listed, &self.registry, &self.models, skip);
-        let stored: Vec<_> = stored
+        let antigravity = antigravity_threads(&self.registry, &self.models, |session| {
+            self.forks.kept_at(session)
+        });
+        let mut stored: Vec<_> = stored
             .into_iter()
+            .chain(antigravity)
             .filter(|t| self.thread_index(&t.id).is_none())
             .collect();
+        stored.sort_by_key(|thread| std::cmp::Reverse(thread.updated_at_ms));
         if stored.is_empty() {
             return;
         }
@@ -2074,6 +2096,8 @@ impl DaemonState {
             record.sessions = thread.session_ids;
             if let Some(entry) = self.registry.threads.get(&record.snapshot.id) {
                 record.dropped.clone_from(&entry.dropped);
+                record.antigravity.clone_from(&entry.antigravity);
+                record.history_pending = entry.antigravity.is_some();
                 record.snapshot.archived = entry.archived;
                 record.snapshot.parent.clone_from(&entry.parent);
                 record.snapshot.context_tokens = entry.context_tokens;
@@ -2088,7 +2112,12 @@ impl DaemonState {
                 }
             }
             let steers = record.restored_steers.clone().unwrap_or_default();
-            histories.push((thread.id, thread.sessions, steers));
+            histories.push((
+                thread.id,
+                thread.sessions,
+                record.antigravity.clone(),
+                steers,
+            ));
             added.push(record);
         }
         // Clients put a new thread first, so the newest goes last.
@@ -2098,9 +2127,33 @@ impl DaemonState {
             });
         }
         self.threads.splice(0..0, added);
-        for (thread_id, sessions, steers) in histories {
-            self.load_history(thread_id, sessions, steers);
+        for (thread_id, sessions, antigravity, steers) in histories {
+            match antigravity {
+                Some(session) => self.load_antigravity_history(thread_id, session),
+                None => self.load_history(thread_id, sessions, steers),
+            }
         }
+    }
+
+    /// Reads what a restored Antigravity thread showed, off the main loop; it arrives as
+    /// `Inbox::History`.
+    fn load_antigravity_history(&self, thread_id: String, session: String) {
+        let (forks, inbox) = (self.forks.clone(), self.inbox.clone());
+        nanocode_executor::spawn_blocking(move || {
+            let messages = forks.messages(&session).map_or_else(
+                || {
+                    let text = "JARVIS's copy of this thread's messages is missing. \
+                                Antigravity still has the conversation.";
+                    let (id, role) = (replay_id(&session, 0), MessageRole::System);
+                    vec![ChatMessage::new(id, role, text.to_owned())]
+                },
+                |kept| kept.messages,
+            );
+            let _ = inbox.send(Inbox::History {
+                thread_id,
+                messages: Ok(messages),
+            });
+        });
     }
 
     /// Reads a restored thread's history from its sessions' transcripts, off the main loop;
@@ -2209,7 +2262,11 @@ impl DaemonState {
                     self.name_thread(part);
                 }
                 let thread = &mut self.threads[idx];
+                let gained = !thread.snapshot.messages.is_empty();
                 thread.snapshot.messages.splice(0..0, messages);
+                if std::mem::take(&mut thread.history_pending) && gained {
+                    self.keep_messages(idx, 0);
+                }
                 self.broadcast_thread(idx);
             }
             Err(err) => self.notice(
@@ -2282,6 +2339,10 @@ impl DaemonState {
             cancel,
         };
         thread.task = Some(task);
+        // With the prompt, should jarvisd not see the turn's end.
+        if thread.antigravity.is_some() {
+            self.keep_messages(idx, 0);
+        }
         let inbox = self.inbox.clone();
         nanocode_executor::spawn(turn.run(move |update| {
             let _ = inbox.send(Inbox::Task(id, update));
@@ -2444,7 +2505,7 @@ impl DaemonState {
                 self.threads[idx].split_reply(notices);
                 self.broadcast_thread(idx);
             }
-            TaskUpdate::Antigravity(session) => self.threads[idx].antigravity = Some(session),
+            TaskUpdate::Antigravity(session) => self.record_antigravity_session(idx, session),
             TaskUpdate::Yielded => self.yielded(idx),
             TaskUpdate::SteerRefused(id) => {
                 let thread = &mut self.threads[idx];
@@ -2652,16 +2713,42 @@ impl DaemonState {
             SessionChange::Spawned | SessionChange::Reopened => None,
         };
         if let Some(note) = note {
-            // Before the running turn's prompt and reply, which the new session answers.
-            let at = snap.messages.len().saturating_sub(2);
-            let message = ChatMessage {
-                sent_at: Some(unix_now()),
-                ..ChatMessage::new(new_id(), MessageRole::System, note)
-            };
-            snap.messages.insert(at, message);
-            self.broadcast_thread(idx);
+            // The new session answers the running turn.
+            self.note_before_turn(idx, note);
         }
         self.save_thread(idx);
+    }
+
+    /// Records that thread `idx` is in `session` of Antigravity's now, with a notice if it had
+    /// another, whose conversation is gone.
+    fn record_antigravity_session(&mut self, idx: usize, session: String) {
+        let thread = &mut self.threads[idx];
+        let gone = thread.antigravity.replace(session);
+        if gone.is_some() {
+            thread.snapshot.context_tokens = None;
+            self.note_before_turn(
+                idx,
+                "Antigravity doesn't have this conversation any more. This turn starts a new \
+                 one, without the earlier context."
+                    .to_owned(),
+            );
+        }
+        self.save_thread(idx);
+        self.keep_messages(idx, 0);
+        // Only now that its messages are kept with the new session.
+        self.forks.remove(&gone);
+    }
+
+    /// Shows `note` before the running turn's prompt and reply.
+    fn note_before_turn(&mut self, idx: usize, note: String) {
+        let snap = &mut self.threads[idx].snapshot;
+        let at = snap.messages.len().saturating_sub(2);
+        let message = ChatMessage {
+            sent_at: Some(unix_now()),
+            ..ChatMessage::new(new_id(), MessageRole::System, note)
+        };
+        snap.messages.insert(at, message);
+        self.broadcast_thread(idx);
     }
 
     /// Sends queued prompt `prompt_id` into the thread's running turn, which the agent
@@ -2760,6 +2847,9 @@ impl DaemonState {
             let duration_ms =
                 started.map(|at| u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX));
             finish_message(msg, outcome, duration_ms);
+        }
+        if self.threads[idx].antigravity.is_some() {
+            self.keep_messages(idx, 0);
         }
         self.broadcast_thread(idx);
     }
@@ -3152,6 +3242,95 @@ mod tests {
         assert!(state.threads[0].task.is_none());
         state.restart_thread(0);
         assert_eq!(state.threads[0].antigravity, None);
+        let entry = &state.registry.threads[&id];
+        assert_eq!(entry.antigravity, None, "not the dropped session's thread");
+        assert_eq!(state.forks.messages("agy-1"), None);
+        let _ = std::fs::remove_dir_all(state.forks.dir());
+    }
+
+    /// A thread in Antigravity whose first turn runs as task 7, in session "agy-1".
+    fn antigravity_turn(state: &mut DaemonState) -> String {
+        let id = create(state, None);
+        let thread = &mut state.threads[0];
+        let snap = &mut thread.snapshot;
+        snap.harness = HarnessKind::Antigravity;
+        snap.model = "gemini-4-neon".into();
+        snap.title = "Kettle".into();
+        thread.title = TitleKind::Generated;
+        let user = ChatMessage::new("p1".into(), MessageRole::User, "Fill the kettle".into());
+        thread.snapshot.messages.push(user);
+        thread.begin_reply();
+        let (task, _cancel, _) = RunningTask::turn(7);
+        thread.task = Some(task);
+        state.handle_task_update(7, TaskUpdate::Antigravity("agy-1".into()));
+        id
+    }
+
+    /// The daemon as it starts again after `state`, with the same files.
+    fn restarted(state: &DaemonState) -> DaemonState {
+        let mut again = daemon(Registry::default(), Vec::new());
+        again.registry = state.registry.clone();
+        again.forks = state.forks.clone();
+        again.add_sessions(Vec::new());
+        again
+    }
+
+    #[test]
+    fn antigravity_threads_come_back_after_a_restart() {
+        let mut state = daemon(Registry::default(), Vec::new());
+        let id = antigravity_turn(&mut state);
+
+        // jarvisd dies during the turn: the prompt is there, with a reply that says so.
+        let again = restarted(&state);
+        let thread = &again.threads[0];
+        assert_eq!(thread.snapshot.id, id);
+        assert_eq!(thread.snapshot.title, "Kettle");
+        assert_eq!(thread.snapshot.harness, HarnessKind::Antigravity);
+        assert_eq!(thread.antigravity.as_deref(), Some("agy-1"));
+        assert!(thread.snapshot.created_at.unwrap() + 60 > unix_now());
+        let shown = again.forks.messages("agy-1").unwrap().messages;
+        assert_eq!(shown[0].content, "Fill the kettle");
+        assert!(!shown[1].streaming);
+        assert!(matches!(&shown[1].parts[..], [MessagePart::Error { .. }]));
+
+        let text = TurnEvent::Text("It's full.".into());
+        state.handle_task_update(7, TaskUpdate::Event(text));
+        let finished = TaskUpdate::TurnFinished {
+            bound: None,
+            outcome: Ok(String::new()),
+            interrupted: false,
+            checkpoint: None,
+        };
+        state.handle_task_update(7, finished);
+        let mut again = restarted(&state);
+        let history = |state: &DaemonState| state.forks.messages("agy-1").unwrap().messages;
+        assert_eq!(history(&again)[1].content, "It's full.");
+
+        // A turn that starts before the history arrives doesn't replace it.
+        prompt(&mut again, &id, "Now boil it");
+        assert_eq!(history(&again).len(), 2);
+        let kept = history(&again);
+        again.show_history(&id, Ok(kept));
+        let said: Vec<_> = history(&again).into_iter().map(|m| m.content).collect();
+        assert_eq!(said, ["Fill the kettle", "It's full.", "Now boil it", ""]);
+
+        // Its conversation turned out to be deleted.
+        let (task, _cancel, _) = RunningTask::turn(8);
+        again.threads[0].task = Some(task);
+        again.handle_task_update(8, TaskUpdate::Antigravity("agy-2".into()));
+        let messages = &again.threads[0].snapshot.messages;
+        assert_eq!(messages[2].role, MessageRole::System);
+        assert!(messages[2].content.contains("without the earlier context"));
+        assert_eq!(again.forks.messages("agy-1"), None);
+        assert_eq!(again.forks.messages("agy-2").unwrap().messages.len(), 5);
+
+        again.handle_request(0, ClientRequest::CloseThread { thread_id: id });
+        assert_eq!(again.forks.messages("agy-2"), None);
+        assert!(
+            restarted(&again).threads.is_empty(),
+            "closed threads stay closed"
+        );
+        let _ = std::fs::remove_dir_all(again.forks.dir());
     }
 
     #[test]

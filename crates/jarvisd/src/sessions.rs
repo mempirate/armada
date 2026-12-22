@@ -11,7 +11,7 @@ use nanocode::durability::{SessionRecord, SessionStore, SessionSummary, Transcri
 use nanocode::{HarnessFamily, ModelTransport, Origin, gates};
 
 use crate::models::{effort_from_thinking, model_entry, model_name};
-use crate::registry::Registry;
+use crate::registry::{Registry, ThreadSettings};
 
 /// Sessions the CLI lists for a user to pick: subagent and side-conversation sessions
 /// belong to another session.
@@ -118,7 +118,8 @@ pub(crate) struct StoredThread {
 }
 
 /// Groups listed sessions into threads: those the registry assigns to a thread join it
-/// (closed threads stay out), and any other session is a thread of its own. Sessions
+/// (closed threads stay out, and [`antigravity_threads`] has the ones in Antigravity), and
+/// any other session is a thread of its own. Sessions
 /// in `skip` (already shown) and sessions without a workspace or a JARVIS harness are
 /// left out. Newest first.
 pub(crate) fn group_threads(
@@ -138,7 +139,7 @@ pub(crate) fn group_threads(
         claimed.insert(id.as_str());
         claimed.extend(entry.sessions.iter().map(String::as_str));
         claimed.extend(entry.dropped.iter().map(String::as_str));
-        if entry.closed {
+        if entry.closed || entry.antigravity.is_some() {
             continue;
         }
         let found: Vec<_> = entry
@@ -150,11 +151,7 @@ pub(crate) fn group_threads(
         if let Some(thread) = stored_thread(id, Some(entry.workspace.clone()), &found, models) {
             // The settings the user last chose, over the ones the last session started with.
             let (harness, model, effort) = match &entry.settings {
-                Some(saved) => {
-                    let effort = model_entry(models, saved.harness, &saved.model)
-                        .map_or(saved.effort, |m| m.normalize_effort(saved.effort));
-                    (saved.harness, saved.model.clone(), effort)
-                }
+                Some(saved) => restored_settings(saved, models),
                 None => (thread.harness, thread.model.clone(), thread.effort),
             };
             threads.push(StoredThread {
@@ -177,6 +174,53 @@ pub(crate) fn group_threads(
     threads.sort_by_key(|thread| std::cmp::Reverse(thread.updated_at_ms));
     threads
 }
+
+/// The open threads in a session of Antigravity's, which only the registry knows of.
+/// `kept_at` is when what a session's thread showed was last kept, in Unix milliseconds.
+pub(crate) fn antigravity_threads(
+    registry: &Registry,
+    models: &[ModelEntry],
+    kept_at: impl Fn(&str) -> Option<u64>,
+) -> Vec<StoredThread> {
+    let open = registry.threads.iter().filter(|(_, entry)| !entry.closed);
+    open.filter_map(|(id, entry)| {
+        let session = entry.antigravity.as_deref()?;
+        let (harness, model, effort) = restored_settings(entry.settings.as_ref()?, models);
+        let created_at = created_at(id).unwrap_or_default();
+        Some(StoredThread {
+            id: id.clone(),
+            workspace: entry.workspace.clone(),
+            title: entry.title.clone().unwrap_or_else(|| UNTITLED.into()),
+            session_ids: entry.sessions.clone(),
+            sessions: Vec::new(),
+            harness,
+            model,
+            effort,
+            created_at,
+            updated_at_ms: kept_at(session).unwrap_or(created_at * 1000),
+        })
+    })
+    .collect()
+}
+
+/// When thread `id`, a UUIDv7, was created, in Unix seconds.
+fn created_at(id: &str) -> Option<u64> {
+    let created = uuid::Uuid::try_parse(id).ok()?.get_timestamp()?;
+    Some(created.to_unix().0)
+}
+
+/// The harness, model and effort a thread was last set to, with an effort the model takes.
+fn restored_settings(
+    saved: &ThreadSettings,
+    models: &[ModelEntry],
+) -> (HarnessKind, String, EffortLevel) {
+    let effort = model_entry(models, saved.harness, &saved.model)
+        .map_or(saved.effort, |m| m.normalize_effort(saved.effort));
+    (saved.harness, saved.model.clone(), effort)
+}
+
+/// The title of a thread nothing names.
+const UNTITLED: &str = "(no prompt yet)";
 
 fn stored_thread(
     id: &str,
@@ -241,7 +285,7 @@ fn title(found: &[&SessionSummary]) -> String {
             let preview = found.first()?.preview.as_deref()?;
             jarvis_proto::prompt_title(preview)
         })
-        .unwrap_or_else(|| "(no prompt yet)".into())
+        .unwrap_or_else(|| UNTITLED.into())
 }
 
 /// A stored session's harness, model and effort as its thread shows them: the effort is
@@ -357,6 +401,7 @@ mod tests {
         let entry = |sessions: &[&str], title: Option<&str>, closed| ThreadEntry {
             workspace: "/src/jarvis".into(),
             sessions: sessions.iter().map(|s| (*s).to_owned()).collect(),
+            antigravity: None,
             title: title.map(str::to_owned),
             title_chosen: false,
             closed,

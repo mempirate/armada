@@ -23,6 +23,10 @@ pub(crate) struct ThreadEntry {
     pub(crate) workspace: PathBuf,
     /// Oldest first; the thread continues the last one.
     pub(crate) sessions: Vec<String>,
+    /// The session of Antigravity's the thread is in instead of one of Nanocode's. What the
+    /// thread shows is kept in the [`crate::forks::ForkStore`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) antigravity: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) title: Option<String>,
     /// Whether the user typed the title, rather than it coming from the first prompt.
@@ -168,6 +172,7 @@ mod tests {
             ThreadEntry {
                 workspace: "/src/jarvis".into(),
                 sessions: vec!["a".into(), "b".into()],
+                antigravity: Some("c".into()),
                 title: Some("Release prep".into()),
                 title_chosen: true,
                 closed: false,

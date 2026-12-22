@@ -183,6 +183,28 @@ impl Acp {
         Ok(id)
     }
 
+    /// Whether session `id` is gone from `agy`'s history, going by its own list: it fails to
+    /// resume one it can't find like one it just can't read. When it can't tell, it isn't.
+    pub(crate) async fn is_gone(&self, id: &str) -> bool {
+        let mut params = json!({});
+        loop {
+            let Ok(page) = self.request("session/list", params).await else {
+                return false;
+            };
+            let Some(sessions) = page.get("sessions").and_then(Value::as_array) else {
+                return false;
+            };
+            let of = |s: &Value| s.get("sessionId").and_then(Value::as_str) == Some(id);
+            if sessions.iter().any(of) {
+                return false;
+            }
+            match page.get("nextCursor").and_then(Value::as_str) {
+                Some(cursor) => params = json!({"cursor": cursor}),
+                None => return true,
+            }
+        }
+    }
+
     /// Gives open session `id` JARVIS's mode, and the model and effort a turn asks for. A
     /// resumed session forgot all three, and an effort carries over to the next model, so the
     /// effort comes last.
