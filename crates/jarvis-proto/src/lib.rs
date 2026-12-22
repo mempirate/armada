@@ -638,6 +638,14 @@ pub enum ClientRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         at_message: Option<String>,
     },
+    /// Replaces the conversation the idle thread's agent remembers with a summary of it,
+    /// written with `instructions` in mind. The thread still shows every message. A
+    /// streaming system message stands for it while it runs; `InterruptTurn` stops it.
+    CompactThread {
+        thread_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instructions: Option<String>,
+    },
     /// Rolls the thread back, in place, to right after message `message_id`'s turn: the
     /// messages after it go, and the thread continues from there. The turn must be a
     /// `rewind_point` and the thread idle. The dropped session stays in Nanocode's store.

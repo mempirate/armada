@@ -398,6 +398,23 @@ impl AppState {
         }
     }
 
+    /// Compacts the shown thread's conversation, with `instructions` for the summary, if any.
+    pub(crate) fn compact_thread(&mut self, instructions: &str) -> bool {
+        let Some(thread_id) = self.current_thread().map(|t| t.id.clone()) else {
+            return false;
+        };
+        if self.turn_running() {
+            self.last_notice = Some(BUSY_NOTICE.into());
+            return false;
+        }
+        let instructions = instructions.trim();
+        let instructions = (!instructions.is_empty()).then(|| instructions.to_owned());
+        self.send(ClientRequest::CompactThread {
+            thread_id,
+            instructions,
+        })
+    }
+
     /// Asks jarvisd to open the folder at `path` (on its machine) as a workspace; once it's
     /// open it becomes the active one, with a new thread in it if `start_thread`.
     pub(crate) fn open_workspace(&mut self, path: &str, start_thread: bool) {
@@ -804,6 +821,17 @@ impl AppState {
     fn send_draft(&mut self, steer: bool) {
         let text = mentions::prompt_of(&self.draft).trim().to_owned();
         if text.is_empty() && self.draft_images.is_empty() {
+            return;
+        }
+        // Typed out rather than picked from the menu, which opens on a lone "/".
+        if let Some(instructions) = text.strip_prefix("/compact")
+            && (instructions.is_empty() || instructions.starts_with(char::is_whitespace))
+        {
+            if self.compact_thread(instructions) {
+                self.draft = TextEdit::new("");
+                self.draft.focused = true;
+                self.last_notice = None;
+            }
             return;
         }
         let thread_id = match self.current_thread() {
@@ -1703,8 +1731,12 @@ fn shelf(thread: &ThreadSnapshot, now: u64) -> Shelf {
 fn thread_preview(thread: &ThreadSnapshot) -> String {
     let last = thread.messages.last();
     if thread.status == ThreadStatus::Busy {
-        let latest = last.filter(|m| m.streaming).and_then(|m| m.parts.last());
-        return transcript::activity(latest).to_owned();
+        let live = last.filter(|m| m.streaming);
+        // Only a compaction streams one.
+        if live.is_some_and(|m| m.role == MessageRole::System) {
+            return "Compacting…".to_owned();
+        }
+        return transcript::activity(live.and_then(|m| m.parts.last())).to_owned();
     }
     let reply = thread
         .messages
@@ -3628,6 +3660,10 @@ fn build_app() -> App<AppState> {
                 demo::with_forks(s);
                 s.dark = true;
             }),
+            ("compact", |s: &mut AppState| {
+                *s = demo::state();
+                s.overlay = ActiveOverlay::command_menu(CommandMenuMode::Compact, 0);
+            }),
             ("mention", demo::with_mention),
             ("mention-dark", |s: &mut AppState| {
                 demo::with_mention(s);
@@ -3923,6 +3959,64 @@ mod tests {
         let sent: Vec<_> = rx.try_iter().collect();
         assert!(
             matches!(sent.as_slice(), [ClientRequest::ForkThread { .. }]),
+            "{sent:?}"
+        );
+    }
+
+    #[test]
+    fn compacting_takes_optional_instructions() {
+        let mut rt = headless();
+        let rx = connect(&mut rt);
+        let sent = || match rx.try_iter().collect::<Vec<_>>().as_slice() {
+            [ClientRequest::CompactThread { instructions, .. }] => instructions.clone(),
+            other => panic!("{other:?}"),
+        };
+        click(&mut rt, "composer-input");
+        // "/" opens the menu, and "compact " goes on to the instructions.
+        type_text(&mut rt, "/");
+        for letter in "compact keep the ports".chars() {
+            type_text(&mut rt, &letter.to_string());
+        }
+        press(&mut rt, Key::Enter);
+        assert!(matches!(rt.state.overlay, ActiveOverlay::None));
+        assert_eq!(sent().as_deref(), Some("keep the ports"));
+        // Picked from the menu, without any.
+        type_text(&mut rt, "/");
+        type_text(&mut rt, "compact");
+        press(&mut rt, Key::Enter);
+        press(&mut rt, Key::Enter);
+        assert_eq!(sent(), None);
+        // Pasted whole; a prompt that only starts like it is a prompt.
+        rt.state.draft = TextEdit::new("/compact keep the names");
+        rt.state.send_draft(true);
+        assert_eq!(sent().as_deref(), Some("keep the names"));
+        assert!(rt.state.draft.text.is_empty());
+        rt.state.draft = TextEdit::new("/compaction is what?");
+        rt.state.send_draft(true);
+        let prompts: Vec<_> = rx.try_iter().collect();
+        assert!(matches!(
+            prompts.as_slice(),
+            [ClientRequest::SendPrompt { .. }]
+        ));
+    }
+
+    #[test]
+    fn a_running_thread_does_not_compact_and_a_compacting_one_stops() {
+        let mut rt = headless();
+        demo::with_forks(&mut rt.state);
+        let rx = connect(&mut rt);
+        redraw(&mut rt);
+        let row = texts_in(&rt, &thread_row_key("thread-1"));
+        assert!(row.iter().any(|t| t == "Compacting…"), "{row:?}");
+        rt.state.draft = TextEdit::new("/compact");
+        rt.state.send_draft(true);
+        assert_eq!(rt.state.last_notice.as_deref(), Some(BUSY_NOTICE));
+        assert_eq!(rt.state.draft.text, "/compact", "it's still there");
+        press(&mut rt, Key::Escape);
+        press(&mut rt, Key::Escape);
+        let sent: Vec<_> = rx.try_iter().collect();
+        assert!(
+            matches!(sent.as_slice(), [ClientRequest::InterruptTurn { .. }]),
             "{sent:?}"
         );
     }

@@ -7,9 +7,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use jarvis_proto::{EffortLevel, HarnessKind};
+use nanocode::agent::events::{AgentEvent, AgentEventKind};
 use nanocode::{
-    Agent, AgentEvents, ClaudeClient, ClaudeHarness, CodexHarness, ForkRequest, ModelSelection,
-    Nanocode, OpenAi, PromptRequest, SessionTitle, Thinking, TurnResult, gates,
+    Agent, AgentEvents, ClaudeClient, ClaudeHarness, CodexHarness, ForkRequest, HarnessFamily,
+    ModelSelection, Nanocode, OpenAi, PromptRequest, SessionTitle, Thinking, TurnResult, gates,
 };
 use nanocode_sync::mpsc::UnboundedReceiver;
 use nanocode_sync::{OnceCell, oneshot};
@@ -17,7 +18,7 @@ use nanocode_sync::{OnceCell, oneshot};
 use crate::forks::ForkStore;
 use crate::models::{effort_from_thinking, thinking_from_effort};
 use crate::parts::{TurnEvent, decode_event};
-use crate::sessions::harness_of;
+use crate::sessions::{SessionCatalog, harness_of};
 use crate::web_search::WebSearch;
 
 /// A Nanocode agent bound to a thread, with the settings last applied to it.
@@ -83,6 +84,18 @@ impl RuntimeHandle {
                     self.workspace.display()
                 )
             })
+    }
+
+    /// Tells how much the transcript of `agent`'s session holds, now that it starts over.
+    async fn covered(&self, session: &str, family: &HarnessFamily) -> TaskUpdate {
+        let catalog = SessionCatalog::new(Arc::clone(&self.gates));
+        match catalog.transcript(session, family).await {
+            Ok(items) => TaskUpdate::Covered(items.len()),
+            Err(err) => TaskUpdate::Notice(format!(
+                "Could not keep the messages before the compaction, which won't show after \
+                 jarvisd restarts: {err}"
+            )),
+        }
     }
 
     /// Reopens stored session `id`, or a fork that isn't stored yet.
@@ -199,6 +212,15 @@ pub(crate) enum TaskUpdate {
         source: Option<Box<BoundAgent>>,
         fork: Result<Box<BoundAgent>, String>,
     },
+    /// The task's session was compacted, or prompted out of sight: the first so many items of
+    /// its transcript are covered by what the thread shows once the task ends.
+    Covered(usize),
+    /// `outcome` is about how many tokens the conversation took before and takes now, or an
+    /// error ready to show; `Err(None)` when the user stopped it.
+    CompactFinished {
+        bound: Option<Box<BoundAgent>>,
+        outcome: Result<(u64, u64), Option<String>>,
+    },
     /// The turn couldn't take steer `id` (it was ending): it runs after the turn instead.
     SteerRefused(String),
     /// Whether steer `id` was taken back (`false`: the agent already has it).
@@ -214,7 +236,10 @@ impl TaskUpdate {
         let bound = |b: &BoundAgent| b.agent.session_id().to_owned();
         match self {
             Self::Session { agent, .. } => vec![agent.session_id().to_owned()],
-            Self::TurnFinished { bound: agent, .. } => agent.iter().map(|b| bound(b)).collect(),
+            Self::TurnFinished { bound: agent, .. }
+            | Self::CompactFinished { bound: agent, .. } => {
+                agent.iter().map(|b| bound(b)).collect()
+            }
             Self::ForkFinished { source, fork } => source
                 .iter()
                 .chain(fork.as_ref().ok())
@@ -223,6 +248,7 @@ impl TaskUpdate {
             Self::Starting(session) => vec![session.clone()],
             Self::Event(_)
             | Self::Notice(_)
+            | Self::Covered(_)
             | Self::SteerRefused(_)
             | Self::SteerWithdrawn { .. } => Vec::new(),
         }
@@ -230,16 +256,20 @@ impl TaskUpdate {
 
     /// Whether this is a task's last update.
     pub(crate) const fn is_final(&self) -> bool {
-        matches!(self, Self::TurnFinished { .. } | Self::ForkFinished { .. })
+        matches!(
+            self,
+            Self::TurnFinished { .. } | Self::ForkFinished { .. } | Self::CompactFinished { .. }
+        )
     }
 
     /// Shuts down the agents an update hands back, for a task whose thread is gone.
     pub(crate) fn release(self) {
         let agents = match self {
-            Self::TurnFinished { bound, .. } => vec![bound],
+            Self::TurnFinished { bound, .. } | Self::CompactFinished { bound, .. } => vec![bound],
             Self::ForkFinished { source, fork } => vec![source, fork.ok()],
             Self::Event(_)
             | Self::Notice(_)
+            | Self::Covered(_)
             | Self::Starting(_)
             | Self::Session { .. }
             | Self::SteerRefused(_)
@@ -369,8 +399,7 @@ impl TurnJob {
             )));
         }
 
-        let mut streamed_items = HashSet::new();
-        let session = bound.agent.session_id().to_owned();
+        let mut feed = Feed::new(&bound.agent);
         let control = turn.control();
         let mut result = std::pin::pin!(turn.result());
         // Set once the turn is told to stop: `Some(true)` for an interrupt, `Some(false)`
@@ -381,7 +410,7 @@ impl TurnJob {
         let outcome = loop {
             nanocode_sync::select! {
                 Some(event) = bound.events.recv() => {
-                    if let Some(update) = turn_update(&event, &session, &mut streamed_items) {
+                    if let Some(update) = feed.update(&event) {
                         send(update);
                     }
                 }
@@ -407,11 +436,15 @@ impl TurnJob {
 
         // What the turn said before it ended (or was stopped) still lands in its message.
         while let Some(event) = bound.events.try_recv() {
-            if let Some(update) = turn_update(&event, &session, &mut streamed_items) {
+            if let Some(update) = feed.update(&event) {
                 send(update);
             }
         }
         let _ = bound.agent.flush().await;
+        if feed.compacted {
+            let family = bound.agent.harness_family();
+            send(handle.covered(&feed.session, &family).await);
+        }
         let (outcome, checkpoint) = match outcome {
             Err(_) if interrupted => (Ok(String::new()), None),
             Ok(result) => {
@@ -469,17 +502,33 @@ async fn steer(
     }
 }
 
-/// The update an event of a turn in `session` makes. Only the session's own model calls
-/// size the thread's context: a subagent's run in its own session, with its own context.
-/// (An event's `request_id` is the id of the session it comes from.)
-fn turn_update(
-    event: &nanocode::agent::events::AgentEvent,
-    session: &str,
-    streamed_items: &mut HashSet<String>,
-) -> Option<TaskUpdate> {
-    match decode_event(event, streamed_items)? {
-        TurnEvent::Context(_) if &*event.request_id != session => None,
-        update => Some(TaskUpdate::Event(update)),
+/// Turns the events of a running turn into updates.
+struct Feed {
+    session: String,
+    streamed_items: HashSet<String>,
+    /// The session was compacted, as it is when its context fills up.
+    compacted: bool,
+}
+
+impl Feed {
+    fn new(agent: &Agent) -> Self {
+        Self {
+            session: agent.session_id().to_owned(),
+            streamed_items: HashSet::new(),
+            compacted: false,
+        }
+    }
+
+    /// The update an event makes. Only the session's own model calls size the thread's
+    /// context: a subagent's run in its own session, with its own context. (An event's
+    /// `request_id` is the id of the session it comes from.)
+    fn update(&mut self, event: &AgentEvent) -> Option<TaskUpdate> {
+        self.compacted |= event.kind == AgentEventKind::ModelCompactionCompleted
+            && *event.request_id == *self.session;
+        match decode_event(event, &mut self.streamed_items)? {
+            TurnEvent::Context(_) if *event.request_id != *self.session => None,
+            update => Some(TaskUpdate::Event(update)),
+        }
     }
 }
 
@@ -540,6 +589,132 @@ impl ForkJob {
             .map_err(|err| format!("Could not fork the Nanocode session: {err}"));
         finish(Some(source), fork);
     }
+}
+
+/// Compacts a thread's session, as its own task.
+pub(crate) struct CompactJob {
+    pub(crate) runtime: RuntimeHandle,
+    /// The thread's live agent, or `None` to reopen `session`.
+    pub(crate) bound: Option<BoundAgent>,
+    pub(crate) session: String,
+    /// What the user asked of the summary.
+    pub(crate) instructions: Option<String>,
+    pub(crate) cancel: oneshot::Receiver<()>,
+}
+
+impl CompactJob {
+    pub(crate) async fn run(self, send: impl Fn(TaskUpdate)) {
+        let finish = |bound: Option<BoundAgent>, outcome| {
+            send(TaskUpdate::CompactFinished {
+                bound: bound.map(Box::new),
+                outcome,
+            });
+        };
+        let bound = self.bound;
+        let runtime = match self.runtime.get().await {
+            Ok(runtime) => runtime,
+            Err(err) => return finish(bound, Err(Some(err))),
+        };
+        let bound = match bound {
+            Some(bound) => bound,
+            None => match open_agent(&self.runtime, &runtime, &self.session).await {
+                Ok(bound) => {
+                    send(TaskUpdate::Session {
+                        agent: bound.agent.clone(),
+                        change: SessionChange::Reopened,
+                    });
+                    bound
+                }
+                Err(err) => {
+                    let message = format!("the session couldn't be reopened: {err}");
+                    return finish(None, Err(Some(message)));
+                }
+            },
+        };
+        let (session, family) = (
+            bound.agent.session_id().to_owned(),
+            bound.agent.harness_family(),
+        );
+        let before = context_size(&bound.agent).await;
+        let unstarted = self.runtime.forks.unstarted_since(&session).is_some();
+        let mut cancel = self.cancel;
+        let done = nanocode_sync::select! {
+            done = compact(&bound, self.instructions.as_deref(), unstarted) => Some(done),
+            _ = &mut cancel => None,
+        };
+        // Only shutting the agent down stops it. The next prompt reopens the session.
+        let bound = match &done {
+            Some(_) => Some(bound),
+            None => {
+                close_agent(bound.agent).await;
+                None
+            }
+        };
+        let compacted = matches!(done, Some(Ok(())));
+        if compacted {
+            self.runtime.forks.started(&session);
+        }
+        // Its transcript starts over, or has the prompt the user isn't shown.
+        if compacted || self.instructions.is_some() || unstarted {
+            send(self.runtime.covered(&session, &family).await);
+        }
+        let outcome = match done {
+            Some(Ok(())) => {
+                let after = match &bound {
+                    Some(bound) => context_size(&bound.agent).await,
+                    None => 0,
+                };
+                Ok((before, after))
+            }
+            Some(Err(err)) => Err(Some(err)),
+            None => Err(None),
+        };
+        finish(bound, outcome);
+    }
+}
+
+/// Compacts the session, with the user's `instructions` for the summary. Nanocode takes none,
+/// so they go into the conversation for whoever writes the summary to find. Codex sees a
+/// developer message there. Claude only gets one with its next turn, so there it takes one:
+/// a prompt, out of the user's sight (https://github.com/nanocodexyz/nanocode/issues/1618). A
+/// fork takes it too when it has had no turn (`unstarted`): Nanocode can't compact Claude's
+/// yet, and doesn't store what's left of Codex's
+/// (https://github.com/nanocodexyz/nanocode/issues/1619).
+async fn compact(
+    bound: &BoundAgent,
+    instructions: Option<&str>,
+    unstarted: bool,
+) -> Result<(), String> {
+    let agent = &bound.agent;
+    let failed = |err: nanocode::NanocodeError| err.to_string();
+    let mut note = "I'm having this conversation compacted right after this message: a summary \
+                    will replace everything so far."
+        .to_owned();
+    if let Some(instructions) = instructions {
+        note = format!(
+            "## Compact Instructions\n{note} When writing that summary, follow these \
+             instructions of mine, also where they go against its usual form:\n\n{instructions}"
+        );
+    }
+    if unstarted || (instructions.is_some() && bound.harness == HarnessKind::Claude) {
+        let prompt = format!("{note}\n\nFor now, use no tools and answer only \"OK\".");
+        let request = PromptRequest::new(prompt).request_id(jarvis_proto::new_id());
+        let turn = agent.prompt(request).await.map_err(failed)?;
+        turn.result().await.map_err(failed)?;
+    } else if instructions.is_some() {
+        agent.append_developer_message(note).await.map_err(failed)?;
+    }
+    agent.compact().await.map_err(failed)?;
+    agent.flush().await.map_err(failed)
+}
+
+/// About how many tokens the conversation takes up, without the system prompt and tools.
+async fn context_size(agent: &Agent) -> u64 {
+    let Ok(context) = agent.context().await else {
+        return 0;
+    };
+    let bytes = serde_json::to_string(context.history()).map_or(0, |json| json.len());
+    u64::try_from(bytes / 4).unwrap_or(u64::MAX)
 }
 
 /// Saves `title` to the agent's session, where the CLI shows it too, unless it has it.

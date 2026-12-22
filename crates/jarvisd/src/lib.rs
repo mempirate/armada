@@ -24,8 +24,8 @@ use nanocode_sync::mpsc::{UnboundedSender, unbounded_channel};
 use nanocode_sync::oneshot;
 
 use agents::{
-    AgentPlan, BoundAgent, ForkJob, RuntimeHandle, Runtimes, SessionChange, SteerCommand, Target,
-    TaskUpdate, TurnJob, close_agent,
+    AgentPlan, BoundAgent, CompactJob, ForkJob, RuntimeHandle, Runtimes, SessionChange,
+    SteerCommand, Target, TaskUpdate, TurnJob, close_agent,
 };
 use clients::{Client, ClientId, Clients, spawn_client_io};
 use files::FileIndex;
@@ -186,6 +186,9 @@ struct ThreadRecord {
     restored_attachments: Option<BTreeMap<usize, Vec<Attachment>>>,
     /// A restored thread's steers (see [`ThreadEntry::steers`]), until its history arrives.
     restored_steers: Option<BTreeMap<usize, String>>,
+    /// The running task's session was compacted: how much of its transcript the thread's
+    /// messages cover once the task ends (see [`TaskUpdate::Covered`]).
+    covered: Option<usize>,
 }
 
 impl ThreadRecord {
@@ -202,6 +205,7 @@ impl ThreadRecord {
             dropped: Vec::new(),
             restored_attachments: None,
             restored_steers: None,
+            covered: None,
         }
     }
 
@@ -360,6 +364,10 @@ struct Steering {
     withdrawing: HashSet<String>,
 }
 
+/// What the message that stands for a compaction says while it runs, and after.
+const COMPACTING: &str = "Compacting the conversation…";
+const COMPACTED: &str = "Compacted the conversation";
+
 enum TaskKind {
     Turn,
     /// Forking the thread into a new one with this id, from right after the message with
@@ -375,6 +383,8 @@ enum TaskKind {
         upto: String,
         prompt: Option<UserPrompt>,
     },
+    /// Compacting the thread's session, shown by its last message.
+    Compact,
 }
 
 /// A prompt as the user sent it: its text and images.
@@ -783,7 +793,7 @@ impl DaemonState {
             let Some(task) = &mut thread.task else {
                 continue;
             };
-            if !matches!(task.kind, TaskKind::Turn) || task.cancel.is_none() {
+            if !matches!(task.kind, TaskKind::Turn | TaskKind::Compact) || task.cancel.is_none() {
                 continue;
             }
             let tool_running = thread
@@ -1007,7 +1017,7 @@ impl DaemonState {
                 }
                 // A fork can't be interrupted, and a turn that already ended has nothing to stop.
                 if let Some(task) = &mut self.threads[idx].task
-                    && matches!(task.kind, TaskKind::Turn)
+                    && matches!(task.kind, TaskKind::Turn | TaskKind::Compact)
                     && let Some(cancel) = task.cancel.take()
                 {
                     let _ = cancel.send(());
@@ -1019,6 +1029,17 @@ impl DaemonState {
                 title,
                 at_message,
             } => self.fork_thread(client, source_thread_id, new_thread_id, title, at_message),
+            ClientRequest::CompactThread {
+                thread_id,
+                instructions,
+            } => {
+                let Some(idx) = self.thread_index(&thread_id) else {
+                    return self.reply_error(client, Some(thread_id), "Thread not found");
+                };
+                if let Err(message) = self.compact_thread(idx, instructions) {
+                    self.reply_error(client, Some(thread_id), message);
+                }
+            }
             ClientRequest::RollbackThread {
                 thread_id,
                 message_id,
@@ -1288,6 +1309,92 @@ impl DaemonState {
         nanocode_executor::spawn(job.run(move |update| {
             let _ = inbox.send(Inbox::Task(id, update));
         }));
+    }
+
+    /// Compacts thread `idx`'s session, with the user's `instructions` for the summary.
+    fn compact_thread(
+        &mut self,
+        idx: usize,
+        instructions: Option<String>,
+    ) -> std::result::Result<(), String> {
+        let thread = &self.threads[idx];
+        if thread.task.is_some() {
+            return Err(
+                "Wait for the running turn to finish (or interrupt it) before compacting".into(),
+            );
+        }
+        let Some(session) = thread.sessions.last().cloned() else {
+            return Err("There's nothing to compact yet".into());
+        };
+        // What it shows is kept once it's done, so it must be there.
+        if thread.snapshot.messages.is_empty() {
+            return Err("Its history is still loading: try again in a moment".into());
+        }
+        let runtime = self.runtime_for(idx)?;
+        let id = self.next_task_id();
+        let (cancel_tx, cancel) = oneshot::channel();
+        let thread = &mut self.threads[idx];
+        let job = CompactJob {
+            runtime,
+            bound: thread.agent.take(),
+            session,
+            instructions: instructions
+                .map(|text| text.trim().to_owned())
+                .filter(|text| !text.is_empty()),
+            cancel,
+        };
+        thread.task = Some(RunningTask {
+            id,
+            started: Instant::now(),
+            kind: TaskKind::Compact,
+            cancel: Some(cancel_tx),
+            steering: Steering::default(),
+        });
+        thread.snapshot.status = ThreadStatus::Busy;
+        let text = match &job.instructions {
+            Some(asked) => format!("{COMPACTING}\nInstructions: {asked}"),
+            None => COMPACTING.to_owned(),
+        };
+        thread.snapshot.messages.push(ChatMessage {
+            sent_at: Some(unix_now()),
+            streaming: true,
+            ..ChatMessage::new(new_id(), MessageRole::System, text)
+        });
+        self.broadcast_thread(idx);
+        let inbox = self.inbox.clone();
+        nanocode_executor::spawn(job.run(move |update| {
+            let _ = inbox.send(Inbox::Task(id, update));
+        }));
+        Ok(())
+    }
+
+    /// After a task that compacted thread `idx`'s session, keeps what the thread shows: the
+    /// session's transcript starts over from there.
+    fn keep_covered(&mut self, idx: usize) {
+        if let Some(covers) = self.threads[idx].covered.take() {
+            self.keep_messages(idx, covers);
+        }
+    }
+
+    /// Shows how thread `idx`'s compaction went, in the message that stood for it.
+    fn compacted(&mut self, idx: usize, outcome: std::result::Result<(u64, u64), Option<String>>) {
+        let snap = &mut self.threads[idx].snapshot;
+        snap.status = ThreadStatus::Idle;
+        if let Some(message) = snap.messages.last_mut().filter(|m| m.streaming) {
+            message.streaming = false;
+            message.content = match &outcome {
+                Ok(_) => message.content.replacen(COMPACTING, COMPACTED, 1),
+                Err(Some(err)) => format!("Could not compact the conversation: {err}"),
+                Err(None) => "Stopped compacting: the conversation is as it was".to_owned(),
+            };
+        }
+        if let Ok((before, after)) = outcome {
+            // Until the next model call tells. What it told last also has the system prompt
+            // and the tools.
+            let rest = snap.context_tokens.unwrap_or(0).saturating_sub(before);
+            snap.context_tokens = Some(rest + after).filter(|&tokens| tokens > 0);
+        }
+        self.broadcast_thread(idx);
     }
 
     /// Rolls thread `idx` back to right after message `message_id`'s turn.
@@ -1946,6 +2053,7 @@ impl DaemonState {
                 let thread_id = self.threads[idx].snapshot.id.clone();
                 self.notice(thread_id, text);
             }
+            TaskUpdate::Covered(items) => self.threads[idx].covered = Some(items),
             TaskUpdate::Starting(session) => self.threads[idx].starting = Some(session),
             TaskUpdate::Session { agent, change } => {
                 let session = agent.session_id().to_owned();
@@ -1988,9 +2096,20 @@ impl DaemonState {
                 // A turn spends the subscription's allowance: show what's left.
                 let harness = thread.snapshot.harness;
                 self.settle(idx, outcome, started);
+                self.keep_covered(idx);
                 // With the size of its context now.
                 self.save_thread(idx);
                 self.refresh_usage(harness, USAGE_MIN_AGE);
+                self.run_queued(idx);
+            }
+            TaskUpdate::CompactFinished { bound, outcome } => {
+                let thread = &mut self.threads[idx];
+                thread.task = None;
+                thread.handle = bound.as_ref().map(|b| b.agent.clone());
+                thread.agent = bound.map(|b| *b);
+                self.compacted(idx, outcome);
+                self.keep_covered(idx);
+                self.save_thread(idx);
                 self.run_queued(idx);
             }
             TaskUpdate::ForkFinished { source, fork } => {
@@ -2007,7 +2126,7 @@ impl DaemonState {
                     TaskKind::Rewind { upto, prompt } => {
                         return self.finish_rewind(idx, source, fork, &upto, prompt);
                     }
-                    TaskKind::Turn => return,
+                    TaskKind::Turn | TaskKind::Compact => return,
                 };
                 thread.handle = source.as_ref().map(|b| b.agent.clone());
                 thread.agent = source.map(|b| *b);
@@ -2833,6 +2952,100 @@ mod tests {
         assert_eq!(parent(&state, &third), Some(first.clone()));
         state.handle_request(0, ClientRequest::CloseThread { thread_id: first });
         assert_eq!(parent(&state, &third), None);
+    }
+
+    /// A thread whose task 7 compacts it, in session "s", having shown a prompt and a reply.
+    fn compacting(state: &mut DaemonState) -> oneshot::Receiver<()> {
+        create(state, Some("claude-opus-5-6"));
+        let (cancel, stopped) = oneshot::channel();
+        let thread = &mut state.threads[0];
+        thread.sessions = vec!["s".into()];
+        thread.snapshot.nanocode_session_id = Some("s".into());
+        thread.snapshot.context_tokens = Some(90_000);
+        thread.snapshot.status = ThreadStatus::Busy;
+        let message = |role, text: &str| ChatMessage::new(new_id(), role, text.into());
+        thread.snapshot.messages = vec![
+            message(MessageRole::User, "Check it"),
+            message(MessageRole::Assistant, "Done"),
+            ChatMessage {
+                streaming: true,
+                ..message(MessageRole::System, COMPACTING)
+            },
+        ];
+        thread.task = Some(RunningTask {
+            id: 7,
+            started: Instant::now(),
+            kind: TaskKind::Compact,
+            cancel: Some(cancel),
+            steering: Steering::default(),
+        });
+        stopped
+    }
+
+    #[test]
+    fn a_compacted_thread_keeps_what_it_showed() {
+        let mut state = daemon(Registry::default(), Vec::new());
+        let _stopped = compacting(&mut state);
+        state.handle_task_update(7, TaskUpdate::Covered(2));
+        let outcome = Ok((70_000, 5_000));
+        let bound = None;
+        state.handle_task_update(7, TaskUpdate::CompactFinished { bound, outcome });
+        let thread = &state.threads[0];
+        assert!(thread.task.is_none() && thread.covered.is_none());
+        // Saved, so a restart shows it too.
+        let saved = &state.registry.threads[&thread.snapshot.id];
+        assert_eq!(saved.context_tokens, Some(25_000));
+        assert_eq!(thread.snapshot.status, ThreadStatus::Idle);
+        assert_eq!(thread.snapshot.context_tokens, Some(25_000));
+        let last = thread.snapshot.messages.last().unwrap();
+        assert_eq!((last.content.as_str(), last.streaming), (COMPACTED, false));
+        // Its session's transcript starts with two items they cover.
+        let kept = state.forks.messages("s").unwrap();
+        assert_eq!(kept.covers, 2);
+        assert_eq!(kept.messages, thread.snapshot.messages);
+        // What forks kept before there were compactions is a plain list.
+        let list = serde_json::to_vec(&kept.messages).unwrap();
+        std::fs::write(state.forks.dir().join("old.json"), list).unwrap();
+        let old = state.forks.messages("old").unwrap();
+        assert_eq!((old.covers, old.messages), (0, kept.messages));
+        let _ = std::fs::remove_dir_all(state.forks.dir());
+    }
+
+    #[test]
+    fn a_compaction_can_be_stopped_and_can_fail() {
+        for (outcome, says) in [
+            (None, "Stopped compacting: the conversation is as it was"),
+            (Some("no"), "Could not compact the conversation: no"),
+        ] {
+            let mut state = daemon(Registry::default(), Vec::new());
+            let mut stopped = compacting(&mut state);
+            let thread_id = state.threads[0].snapshot.id.clone();
+            state.handle_request(0, ClientRequest::InterruptTurn { thread_id });
+            assert!(stopped.try_recv().is_ok());
+            let outcome = Err(outcome.map(str::to_owned));
+            let bound = None;
+            state.handle_task_update(7, TaskUpdate::CompactFinished { bound, outcome });
+            let snap = &state.threads[0].snapshot;
+            assert_eq!(snap.messages.last().unwrap().content, says);
+            assert_eq!(snap.context_tokens, Some(90_000));
+            assert_eq!(snap.status, ThreadStatus::Idle);
+            assert_eq!(state.forks.messages("s"), None);
+        }
+    }
+
+    #[test]
+    fn only_an_idle_thread_with_a_session_compacts() {
+        let mut state = daemon(Registry::default(), Vec::new());
+        let _stopped = compacting(&mut state);
+        assert!(state.compact_thread(0, None).unwrap_err().contains("Wait"));
+        state.threads[0].task = None;
+        state.threads[0].sessions.clear();
+        let nothing = state.compact_thread(0, None).unwrap_err();
+        assert!(nothing.contains("nothing to compact"), "{nothing}");
+        state.threads[0].sessions.push("s".into());
+        state.threads[0].snapshot.messages.clear();
+        let loading = state.compact_thread(0, None).unwrap_err();
+        assert!(loading.contains("loading"), "{loading}");
     }
 
     #[test]

@@ -662,7 +662,7 @@ pub(crate) fn with_mention(s: &mut AppState) {
 /// This repository, whose files the `mention` scene references.
 const REPO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
-/// Forks of the shown thread, one of them forked again.
+/// Forks of the shown thread, one of them forked again, while it's being compacted.
 pub fn with_forks(s: &mut AppState) {
     *s = state();
     let fork = |id: &str, title: &str, of: &ThreadSnapshot| ThreadSnapshot {
@@ -675,4 +675,15 @@ pub fn with_forks(s: &mut AppState) {
     let deeper = fork("fork-2", "Port fix, with a test", &first);
     let second = fork("fork-3", "Rewrite the README", &s.threads[0]);
     s.threads.splice(0..0, [deeper, second, first]);
+    let thread = s.current_thread_mut().expect("demo thread");
+    thread.status = ThreadStatus::Busy;
+    thread.messages.push(ChatMessage {
+        streaming: true,
+        sent_at: Some(unix_now()),
+        ..ChatMessage::new(
+            "compacting".into(),
+            MessageRole::System,
+            "Compacting the conversation…\nInstructions: keep the port numbers".into(),
+        )
+    });
 }

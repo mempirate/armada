@@ -72,6 +72,8 @@ pub enum CommandMenuMode {
     EffortSelect,
     /// Open a folder as a workspace, or start a thread in one already open.
     Workspace,
+    /// Compact the thread, with what's typed as instructions for the summary.
+    Compact,
 }
 
 impl CommandMenuMode {
@@ -81,6 +83,7 @@ impl CommandMenuMode {
             CommandMenuMode::ModelSelect => "Select model",
             CommandMenuMode::EffortSelect => "Change effort",
             CommandMenuMode::Workspace => "Open workspace",
+            CommandMenuMode::Compact => "Compact conversation",
         }
     }
 }
@@ -128,7 +131,7 @@ pub struct CommandDef {
     pub shortcut: &'static [&'static str],
 }
 
-pub const COMMANDS: [CommandDef; 5] = [
+pub const COMMANDS: [CommandDef; 6] = [
     CommandDef {
         id: "model",
         slash: "/model",
@@ -149,6 +152,13 @@ pub const COMMANDS: [CommandDef; 5] = [
         title: "Fork thread",
         description: "Branch conversation into a new thread",
         shortcut: &["⇧", "⌘", "F"],
+    },
+    CommandDef {
+        id: "compact",
+        slash: "/compact",
+        title: "Compact conversation",
+        description: "Summarize what the agent remembers to free up its context",
+        shortcut: &[],
     },
     CommandDef {
         id: "rename",
@@ -562,6 +572,7 @@ impl AppState {
                     let count = workspace_choices(&self.workspaces, &query_text).len();
                     step.target(Some(current), count, true)
                 }
+                CommandMenuMode::Compact => Some(0),
             };
             if let ActiveOverlay::CommandMenu { active, .. } = &mut self.overlay {
                 *active = next_active.unwrap_or(0);
@@ -578,6 +589,7 @@ impl AppState {
                 .position(|cmd| match mode {
                     CommandMenuMode::EffortSelect => cmd.id == "effort",
                     CommandMenuMode::Workspace => cmd.id == "workspace",
+                    CommandMenuMode::Compact => cmd.id == "compact",
                     _ => cmd.id == "model",
                 })
                 .unwrap_or(0);
@@ -632,6 +644,10 @@ impl AppState {
                     }
                     return true;
                 }
+                CommandMenuMode::Compact => {
+                    self.compact_from_menu(tx);
+                    return true;
+                }
             }
         }
         false
@@ -645,6 +661,7 @@ impl AppState {
                 self.fork_current_thread();
                 self.close_overlay(tx);
             }
+            "compact" => self.open_compact_menu(tx),
             "rename" => {
                 self.close_overlay(tx);
                 let id = self.selected_thread.clone();
@@ -653,6 +670,20 @@ impl AppState {
             "workspace" => self.open_workspace_menu(tx),
             _ => self.close_overlay(tx),
         }
+    }
+
+    fn open_compact_menu(&mut self, tx: &mut Tx) {
+        self.overlay = ActiveOverlay::command_menu(CommandMenuMode::Compact, 0);
+        tx.focus(COMMAND_MENU_INPUT_KEY, false);
+    }
+
+    /// Compacts the shown thread, as the menu's typed instructions say.
+    fn compact_from_menu(&mut self, tx: &mut Tx) {
+        if let ActiveOverlay::CommandMenu { query, .. } = &self.overlay {
+            let instructions = query.text.clone();
+            self.compact_thread(&instructions);
+        }
+        self.close_overlay(tx);
     }
 
     pub fn select_model_from_menu(&mut self, harness: HarnessKind, model: String, tx: &mut Tx) {
@@ -864,6 +895,7 @@ fn build_command_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                                 muted(effort_icon(current_effort.unwrap_or(EffortLevel::Medium)))
                             }
                             "fork" => muted(glyph::FORK),
+                            "compact" => muted(glyph::COMPACT),
                             "rename" => muted(glyph::RENAME),
                             "workspace" => muted(glyph::FOLDER),
                             _ => muted(glyph::MODEL),
@@ -973,6 +1005,15 @@ fn build_command_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 let list_h = list_height(s.workspaces.len(), 0, k);
                 (rows, clamped, "Type a folder path to open it", list_h)
             }
+            CommandMenuMode::Compact => {
+                let label = if query_str.trim().is_empty() {
+                    "Compact now"
+                } else {
+                    "Compact with these instructions"
+                };
+                let item = PopupItem::new("compact", label).leading(muted(glyph::COMPACT));
+                (vec![item], Some(0), "", list_height(1, 0, k))
+            }
         };
 
     let placeholder = match mode {
@@ -980,6 +1021,7 @@ fn build_command_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         CommandMenuMode::ModelSelect => "Search models",
         CommandMenuMode::EffortSelect => "Reasoning effort",
         CommandMenuMode::Workspace => "Open a folder or search workspaces",
+        CommandMenuMode::Compact => "What should the summary keep? (optional)",
     };
 
     let field = search_field(
@@ -990,7 +1032,17 @@ fn build_command_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 ActiveOverlay::CommandMenu { query, .. } => query,
                 _ => &mut s.draft,
             })
-            .on_change(|s: &mut AppState, _| {
+            .on_change(|s: &mut AppState, tx: &mut Tx| {
+                // "/compact " goes on to its instructions, as if it were chosen.
+                if let ActiveOverlay::CommandMenu {
+                    mode: CommandMenuMode::Root,
+                    query,
+                    ..
+                } = &s.overlay
+                    && query.text.trim_start_matches('/') == "compact "
+                {
+                    return s.open_compact_menu(tx);
+                }
                 let next_active = match &s.overlay {
                     ActiveOverlay::CommandMenu {
                         mode: CommandMenuMode::ModelSelect,
@@ -1038,6 +1090,7 @@ fn build_command_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 }
             }
             CommandMenuMode::Workspace => s.choose_workspace(id, tx),
+            CommandMenuMode::Compact => s.compact_from_menu(tx),
         })
         .build_list(k);
 
