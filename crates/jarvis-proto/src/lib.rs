@@ -626,6 +626,14 @@ impl UsageLimits {
     pub fn tightest(&self) -> Option<&UsageWindow> {
         self.windows.iter().max_by_key(|w| w.used_percent)
     }
+
+    /// The windows that limit the model called `model`.
+    pub fn windows_for(&self, model: &str) -> impl Iterator<Item = &UsageWindow> {
+        self.windows.iter().filter(move |window| {
+            let group = window.group.as_ref();
+            group.is_none_or(|group| group.models.iter().any(|m| m == model))
+        })
+    }
 }
 
 /// One rolling limit window of a subscription.
@@ -640,6 +648,17 @@ pub struct UsageWindow {
     /// When the window resets, in Unix seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resets_at: Option<u64>,
+    /// The models the window is for, when the subscription limits some apart from others.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<UsageGroup>,
+}
+
+/// Models that share an allowance, e.g. Antigravity's Gemini models.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageGroup {
+    pub name: String,
+    /// The models' names, as [`ModelEntry::name`] has them.
+    pub models: Vec<String>,
 }
 
 impl UsageWindow {

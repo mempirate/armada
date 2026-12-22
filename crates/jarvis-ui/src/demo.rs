@@ -5,7 +5,8 @@
 use jarvis_proto::{
     ChatMessage, EffortLevel, HarnessKind, MessagePart, MessageRole, ModelEntry, QueuedPrompt,
     SkillSummary, Subagent, SubagentState, ThreadRef, ThreadSnapshot, ThreadStatus, TokenUse,
-    ToolKind, ToolPart, ToolState, UsageLimits, UsageWindow, WorkspaceSummary, unix_now,
+    ToolKind, ToolPart, ToolState, UsageGroup, UsageLimits, UsageWindow, WorkspaceSummary,
+    unix_now,
 };
 
 use crate::{AppState, ConnectionState};
@@ -185,15 +186,26 @@ pub(crate) fn state() -> AppState {
     }
 }
 
-/// Subscription usage limits as jarvisd reports them for Claude and Codex.
+/// Subscription usage limits as jarvisd reports them.
 pub(crate) fn usage(now: u64) -> Vec<UsageLimits> {
     const HOUR: u64 = 3_600;
+    let group = |name: &str, model: &str| {
+        Some(UsageGroup {
+            name: name.into(),
+            models: vec![model.into()],
+        })
+    };
     let window = |label: &str, name: &str, used_percent, resets_in| UsageWindow {
         label: label.into(),
         name: name.into(),
         used_percent,
         resets_at: Some(now + resets_in),
+        group: None,
     };
+    let (gemini, claude) = (
+        group("Gemini Models", "Gemini Neon"),
+        group("Claude and GPT models", "Claude Opus 5.5"),
+    );
     vec![
         UsageLimits {
             harness: HarnessKind::Claude,
@@ -210,6 +222,25 @@ pub(crate) fn usage(now: u64) -> Vec<UsageLimits> {
             windows: vec![
                 window("5h", "5-hour limit", 6, 4 * HOUR),
                 window("Week", "Weekly limit", 23, 4 * 24 * HOUR),
+            ],
+            fetched_at: now,
+        },
+        UsageLimits {
+            harness: HarnessKind::Antigravity,
+            plan: None,
+            windows: vec![
+                UsageWindow {
+                    group: gemini.clone(),
+                    ..window("5h", "5-hour limit", 3, 3 * HOUR)
+                },
+                UsageWindow {
+                    group: gemini,
+                    ..window("Week", "Weekly limit", 13, 44 * HOUR)
+                },
+                UsageWindow {
+                    group: claude,
+                    ..window("5h", "5-hour limit", 91, HOUR)
+                },
             ],
             fetched_at: now,
         },
@@ -294,6 +325,12 @@ pub(crate) fn models() -> Vec<ModelEntry> {
             Medium,
         ),
     ];
+    for (id, name) in [
+        ("gemini-4-neon", "Gemini Neon"),
+        ("claude-opus-5-5", "Claude Opus 5.5"),
+    ] {
+        models.push(entry(HarnessKind::Antigravity, id, name, codex, High));
+    }
     if HarnessKind::LocalEcho.is_enabled() {
         models.push(entry(
             HarnessKind::LocalEcho,

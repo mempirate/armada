@@ -1,19 +1,25 @@
 //! Subscription usage limits: how much of each harness's rolling allowance (Claude's 5-hour
 //! and weekly limits, ChatGPT's Codex windows) is used, read with the same logins Nanocode
-//! runs turns with. Only subscriptions report limits; API keys have none, so a harness
+//! runs turns with, or asked of the user's own `agy` for Antigravity. Only subscriptions report limits; API keys have none, so a harness
 //! without a subscription login simply has no usage to show.
 
 use std::time::Duration;
 
-use jarvis_proto::{HarnessKind, UsageLimits, UsageWindow, unix_now};
+use jarvis_proto::{HarnessKind, UsageGroup, UsageLimits, UsageWindow, unix_now};
 use nanocode::ClaudeClient;
 use nanocode::claude::ClaudeAuthProvider as _;
 use nanocode::claude::subscription::ClaudeSubscription;
 use nanocode::codex::OpenAiAuth;
 use serde_json::Value;
 
+use crate::antigravity;
+
 /// The harnesses whose subscriptions report usage limits.
-pub(crate) const HARNESSES: [HarnessKind; 2] = [HarnessKind::Claude, HarnessKind::Codex];
+pub(crate) const HARNESSES: [HarnessKind; 3] = [
+    HarnessKind::Claude,
+    HarnessKind::Codex,
+    HarnessKind::Antigravity,
+];
 
 const CLAUDE_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
 const CODEX_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
@@ -29,6 +35,15 @@ pub(crate) async fn fetch(harness: HarnessKind) -> Result<UsageLimits, String> {
     match harness {
         HarnessKind::Claude => fetch_claude().await,
         HarnessKind::Codex => fetch_codex().await,
+        HarnessKind::Antigravity => {
+            let read = nanocode_executor::spawn_blocking(antigravity::fetch_usage);
+            let body = read.await.map_err(|err| err.to_string())??;
+            let limits = parse_antigravity(&body, unix_now());
+            if limits.windows.is_empty() {
+                return Err("`agy usage` lists none".to_owned());
+            }
+            Ok(limits)
+        }
         other => Err(format!("{} has no usage limits", other.label())),
     }
 }
@@ -95,16 +110,12 @@ fn parse_claude(body: &Value, now: u64) -> UsageLimits {
             let window = body.get(field).filter(|w| w.is_object())?;
             let used = window.get("utilization").and_then(Value::as_f64)?;
             let locked = window.get("locked_reason").is_some_and(|r| !r.is_null());
-            let resets_at = window
-                .get("resets_at")
-                .and_then(Value::as_str)
-                .and_then(|at| at.parse::<jiff::Timestamp>().ok())
-                .and_then(|at| u64::try_from(at.as_second()).ok());
             Some(UsageWindow {
                 label: label.into(),
                 name: name.into(),
                 used_percent: if locked { 100 } else { percent(used) },
-                resets_at,
+                resets_at: window.get("resets_at").and_then(timestamp),
+                group: None,
             })
         })
         .collect();
@@ -142,6 +153,7 @@ fn parse_codex(body: &Value, now: u64) -> UsageLimits {
                     name,
                     used_percent: percent(used),
                     resets_at,
+                    group: None,
                 },
             ))
         })
@@ -165,6 +177,66 @@ fn parse_codex(body: &Value, now: u64) -> UsageLimits {
         windows,
         fetched_at: now,
     }
+}
+
+/// `agy usage --json`'s reply: a 5-hour and a weekly window for each group of models, with
+/// what's left of them.
+fn parse_antigravity(body: &Value, now: u64) -> UsageLimits {
+    let list = |of: &Value, field: &str| -> Vec<Value> {
+        let list = of.get(field).and_then(Value::as_array);
+        list.cloned().unwrap_or_default()
+    };
+    let text = |of: &Value, field: &str| -> String {
+        let text = of.get(field).and_then(Value::as_str);
+        text.unwrap_or_default().to_owned()
+    };
+    let mut windows = Vec::new();
+    for group in list(
+        body.pointer("/command/data").unwrap_or(&Value::Null),
+        "groups",
+    ) {
+        // "Models within this group: Gemini Neon, Gemini Carbon, …".
+        let described = text(&group, "description");
+        let models = described.split_once(": ").map_or("", |(_, models)| models);
+        let models = models.split(", ").map(|m| m.trim().to_owned());
+        let shared = UsageGroup {
+            name: text(&group, "name"),
+            models: models.filter(|m| !m.is_empty()).collect(),
+        };
+        let mut buckets: Vec<(u64, UsageWindow)> = list(&group, "buckets")
+            .iter()
+            .filter_map(|bucket| {
+                let left = bucket.get("remaining_fraction").and_then(Value::as_f64)?;
+                let (length, label, name) = match text(bucket, "window").as_str() {
+                    "5h" => (1, "5h".to_owned(), "5-hour limit".to_owned()),
+                    "weekly" => (2, "Week".to_owned(), "Weekly limit".to_owned()),
+                    other => (3, other.to_owned(), text(bucket, "name")),
+                };
+                let window = UsageWindow {
+                    label,
+                    name,
+                    used_percent: percent((1.0 - left) * 100.0),
+                    resets_at: bucket.get("reset_time").and_then(timestamp),
+                    group: Some(shared.clone()),
+                };
+                Some((length, window))
+            })
+            .collect();
+        buckets.sort_by_key(|(length, _)| *length);
+        windows.extend(buckets.into_iter().map(|(_, window)| window));
+    }
+    UsageLimits {
+        harness: HarnessKind::Antigravity,
+        plan: None,
+        windows,
+        fetched_at: now,
+    }
+}
+
+/// An RFC 3339 time in Unix seconds.
+fn timestamp(at: &Value) -> Option<u64> {
+    let at: jiff::Timestamp = at.as_str()?.parse().ok()?;
+    u64::try_from(at.as_second()).ok()
 }
 
 /// A window's short label and name from its length in seconds.
@@ -255,5 +327,40 @@ mod tests {
 
         let blocked = json!({"rate_limit": {"allowed": false, "primary_window": {"used_percent": 40, "limit_window_seconds": 18000}}});
         assert_eq!(parse_codex(&blocked, 0).windows[0].used_percent, 100);
+    }
+
+    #[test]
+    fn antigravity_windows_come_apart_by_the_models_that_share_them() {
+        let body = json!({"command": {"name": "usage", "data": {"groups": [
+            {
+                "name": "Gemini Models",
+                "description": "Models within this group: Gemini Neon, Orchestrator (Neon)",
+                "buckets": [
+                    {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.8736,
+                     "reset_time": "2026-12-26T20:00:00Z"},
+                    {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0},
+                ],
+            },
+            {
+                "name": "Claude and GPT models",
+                "description": "Models within this group: Claude Opus 5.5",
+                "buckets": [{"id": "3p-5h", "window": "5h", "remaining_fraction": 1}],
+            },
+        ]}}});
+        let usage = parse_antigravity(&body, 1);
+        let shown = |model: &str| -> Vec<(String, u8, Option<u64>)> {
+            let windows = usage.windows_for(model);
+            windows
+                .map(|w| (w.label.clone(), w.used_percent, w.resets_at))
+                .collect()
+        };
+        let gemini = [
+            ("5h".to_owned(), 100, None),
+            ("Week".to_owned(), 13, Some(1_798_315_200)),
+        ];
+        assert_eq!(shown("Orchestrator (Neon)"), gemini);
+        assert_eq!(shown("Claude Opus 5.5"), [("5h".to_owned(), 0, None)]);
+        assert!(shown("Another").is_empty());
+        assert!(parse_antigravity(&json!({}), 1).windows.is_empty());
     }
 }

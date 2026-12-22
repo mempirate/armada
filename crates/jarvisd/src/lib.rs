@@ -673,6 +673,11 @@ impl DaemonState {
         if !self.fetch_usage || !usage::tracked(harness) {
             return;
         }
+        // Without `agy` there's nothing to ask.
+        let offered = |m: &ModelEntry| m.harness == HarnessKind::Antigravity;
+        if harness == HarnessKind::Antigravity && !self.models.iter().any(offered) {
+            return;
+        }
         let fetch = self.usage_fetches.entry(harness).or_default();
         if fetch.in_flight || fetch.last.is_some_and(|at| at.elapsed() < min_age) {
             return;
@@ -737,6 +742,8 @@ impl DaemonState {
             .retain(|m| m.harness != HarnessKind::Antigravity);
         self.models.extend(offered);
         self.antigravity_models_changed();
+        // On the very first start, nothing was known to ask about before.
+        self.refresh_usage(HarnessKind::Antigravity, USAGE_INTERVAL / 5);
     }
 
     /// Keeps Antigravity's models for the next start, and tells the clients.

@@ -2749,21 +2749,23 @@ fn composer_footer_width(s: &AppState, window_width: f32) -> f32 {
     (pane - 48.0).min(780.0) - 28.0
 }
 
-/// The current harness's subscription usage, in the composer footer: a slim bar per limit
-/// window (5-hour, weekly, …), with the details on hover.
-fn usage_meters(usage: &UsageLimits, room: UsageRoom, k: &Kit) -> Option<El> {
+/// The current harness's subscription usage, in the composer footer: a slim bar per window
+/// that limits the model called `model` (5-hour, weekly, …), with the details on hover.
+fn usage_meters(usage: &UsageLimits, model: &str, room: UsageRoom, k: &Kit) -> Option<El> {
     let c = &k.c;
     let now = unix_now();
+    let windows = usage.windows_for(model);
     let windows: Vec<&UsageWindow> = match room {
-        UsageRoom::All => usage.windows.iter().collect(),
-        UsageRoom::Tightest => usage
-            .windows
-            .iter()
+        UsageRoom::All => windows.collect(),
+        UsageRoom::Tightest => windows
             .max_by_key(|w| window_used(w, now))
             .into_iter()
             .collect(),
         UsageRoom::None => return None,
     };
+    if windows.is_empty() {
+        return None;
+    }
     let meters = windows.into_iter().map(|window| {
         let used = window_used(window, now);
         let color = usage_color(used, k);
@@ -2824,13 +2826,23 @@ fn usage_section(s: &AppState, k: &Kit) -> Option<El> {
                     .build(k),
             );
         }
-        let bars = usage.windows.iter().map(|window| {
+        let mut group = None;
+        let bars = usage.windows.iter().flat_map(|window| {
             let used = window_used(window, now);
             let value = match window_reset(window, now) {
                 Some(reset) => format!("{used}% · {reset}"),
                 None => format!("{used}%"),
             };
-            Progress::new(Some(f32::from(used) / 100.0))
+            let name = window.group.as_ref().map(|group| group.name.as_str());
+            // Models with an allowance of their own go under their name.
+            let heading = name.filter(|_| name != group).map(|name| {
+                text(name.to_owned())
+                    .font(k.ty.small)
+                    .color(c.text_faint)
+                    .key(format!("usage-{}-{name}", usage.harness.id()))
+            });
+            group = name;
+            let bar = Progress::new(Some(f32::from(used) / 100.0))
                 .label(window.name.clone())
                 .show_value()
                 .value_text(value)
@@ -2838,7 +2850,13 @@ fn usage_section(s: &AppState, k: &Kit) -> Option<El> {
                 .color(usage_color(used, k))
                 .track_color(c.border_base)
                 .build(k)
-                .key(format!("usage-{}-{}", usage.harness.id(), window.label))
+                .key(format!(
+                    "usage-{}-{}-{}",
+                    usage.harness.id(),
+                    name.unwrap_or_default(),
+                    window.label
+                ));
+            heading.into_iter().chain([bar])
         });
         col()
             .key(format!("usage-{}", usage.harness.id()))
@@ -3306,7 +3324,10 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let room = UsageRoom::for_footer(composer_footer_width(s, cx.window_size().0));
     let usage_meters = current_harness
         .and_then(|harness| s.usage_for(harness))
-        .and_then(|usage| usage_meters(usage, room, k));
+        .and_then(|usage| {
+            let model = current_model_name.as_deref().unwrap_or_default();
+            usage_meters(usage, model, room, k)
+        });
 
     let model_glyph = current_harness
         .and_then(provider_icon)
@@ -5783,6 +5804,18 @@ mod tests {
         redraw(&mut rt);
         assert_eq!(texts_in(&rt, "usage-limits"), ["5h", "6%", "Week", "23%"]);
 
+        // An Antigravity thread shows the ones its model shares, not the other models'.
+        let on = |model: &str| -> Vec<u8> {
+            let usage = rt.state.usage_for(HarnessKind::Antigravity).unwrap();
+            usage.windows_for(model).map(|w| w.used_percent).collect()
+        };
+        assert_eq!(on("Gemini Neon"), [3, 13]);
+        assert_eq!(on("Claude Opus 5.5"), [91]);
+        let antigravity = rt.state.usage_for(HarnessKind::Antigravity).unwrap();
+        let shown = |model| usage_meters(antigravity, model, UsageRoom::All, kit(false));
+        assert_eq!(shown("Gemini Neon").unwrap().children.len(), 2);
+        assert!(shown("Another").is_none());
+
         // Fresh numbers from jarvisd replace the old ones; a repeat changes nothing.
         let mut usage = rt.state.usage_for(HarnessKind::Codex).unwrap().clone();
         usage.windows[0].used_percent = 97;
@@ -5796,9 +5829,9 @@ mod tests {
 
         // A narrower composer keeps only the tightest window, then none.
         assert_eq!(UsageRoom::for_footer(520.0), UsageRoom::Tightest);
-        let tightest = usage_meters(&usage, UsageRoom::Tightest, kit(false)).unwrap();
+        let tightest = usage_meters(&usage, "", UsageRoom::Tightest, kit(false)).unwrap();
         assert_eq!(tightest.children.len(), 1);
-        assert!(usage_meters(&usage, UsageRoom::None, kit(false)).is_none());
+        assert!(usage_meters(&usage, "", UsageRoom::None, kit(false)).is_none());
 
         // A window past its reset time has started over.
         usage.windows[0].resets_at = Some(unix_now() - 1);

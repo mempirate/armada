@@ -25,8 +25,8 @@ use crate::parts::{TurnEvent, one_line, tool_part, truncate_output};
 const OPEN_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long an interrupted turn gets to end.
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long `agy models` may take: about two seconds, unless the network hangs.
-const MODELS_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long `agy models` and `agy usage` may take: about two seconds, unless the network hangs.
+const ASK_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// What a declined tool call shows: `agy` says the user denied it, who was never asked.
 const DECLINED: &str = "Declined: Antigravity asked for approval, which JARVIS can't show yet.";
@@ -482,21 +482,21 @@ fn tool_output(update: &Value, state: ToolState) -> String {
     }
 }
 
-/// The models `agy` offers, as `agy models` lists them; none when it isn't installed. Waits
-/// for the network: about two seconds.
-pub(crate) fn fetch_models() -> Result<Vec<ModelEntry>, String> {
+/// What `agy` prints when it's asked with `args`, and whether that went well; `None` when it
+/// isn't installed. Waits for the network: about two seconds.
+fn ask(args: &[&str]) -> Result<Option<(bool, String, String)>, String> {
     let mut command = Command::new(program());
     command
-        .arg("models")
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = match command.spawn() {
         Ok(child) => child,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(acp::not_started(&err)),
     };
-    let deadline = Instant::now() + MODELS_TIMEOUT;
+    let deadline = Instant::now() + ASK_TIMEOUT;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -506,7 +506,7 @@ pub(crate) fn fetch_models() -> Result<Vec<ModelEntry>, String> {
             Ok(None) | Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err("`agy models` doesn't answer".to_owned());
+                return Err(format!("`agy {}` doesn't answer", args[0]));
             }
         }
     };
@@ -518,15 +518,37 @@ pub(crate) fn fetch_models() -> Result<Vec<ModelEntry>, String> {
         }
         text
     };
-    let listed = read(child.stdout.as_mut().map(|pipe| pipe as &mut dyn Read));
+    let said = read(child.stdout.as_mut().map(|pipe| pipe as &mut dyn Read));
+    let errors = read(child.stderr.as_mut().map(|pipe| pipe as &mut dyn Read));
+    Ok(Some((status.success(), said, errors)))
+}
+
+/// The last thing `agy` printed, or `otherwise`: why it failed.
+fn last_line(said: &str, errors: &str, otherwise: &str) -> String {
+    let mut lines = said.lines().chain(errors.lines()).rev();
+    let last = lines.find(|line| !line.trim().is_empty());
+    last.unwrap_or(otherwise).trim().to_owned()
+}
+
+/// The models `agy` offers, as `agy models` lists them; none when it isn't installed.
+pub(crate) fn fetch_models() -> Result<Vec<ModelEntry>, String> {
+    let Some((ok, listed, errors)) = ask(&["models"])? else {
+        return Ok(Vec::new());
+    };
     let models = parse_models(&listed);
-    if status.success() && !models.is_empty() {
+    if ok && !models.is_empty() {
         return Ok(models);
     }
-    let errors = read(child.stderr.as_mut().map(|pipe| pipe as &mut dyn Read));
-    let said = listed.lines().chain(errors.lines());
-    let last = said.rev().find(|line| !line.trim().is_empty());
-    Err(last.unwrap_or("`agy models` lists none").trim().to_owned())
+    Err(last_line(&listed, &errors, "`agy models` lists none"))
+}
+
+/// What `agy usage --json` says about the subscription's limits.
+pub(crate) fn fetch_usage() -> Result<Value, String> {
+    let Some((ok, said, errors)) = ask(&["usage", "--json"])? else {
+        return Err("`agy` isn't installed".to_owned());
+    };
+    let usage = serde_json::from_str(&said).ok().filter(|_| ok);
+    usage.ok_or_else(|| last_line(&said, &errors, "`agy usage` says nothing"))
 }
 
 /// Reads `agy models`: a line per model and effort, `gemini-4-neon-high<TAB>Gemini Neon (High)`.
