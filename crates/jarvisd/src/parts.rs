@@ -528,8 +528,7 @@ pub(crate) fn replay_steered(
                     arguments,
                     ..
                 } => {
-                    // Freeform tools (e.g. `apply_patch`) take their input as a bare string.
-                    let args = serde_json::from_str(&arguments).unwrap_or(Value::String(arguments));
+                    let args = stored_arguments(arguments);
                     let (kind, title, subject) = classify_tool(&name, &args);
                     TurnEvent::ToolCall(ToolPart {
                         call_id,
@@ -547,10 +546,7 @@ pub(crate) fn replay_steered(
                     output,
                     outcome,
                 } => {
-                    let output = serde_json::from_str::<Value>(&output)
-                        .ok()
-                        .filter(|value| value.is_object() || value.is_array())
-                        .map_or(output, output_text);
+                    let output = stored_output(output);
                     TurnEvent::ToolResult {
                         call_id,
                         state: match outcome {
@@ -573,6 +569,38 @@ pub(crate) fn replay_steered(
     }
     finish(&mut turn, &mut messages);
     messages
+}
+
+/// The arguments of a tool call as a transcript stores them: as they are, or in the whole call
+/// as the provider's API has it (Claude's `tool_use`, Codex's `function_call`).
+fn stored_arguments(stored: String) -> Value {
+    // Freeform tools (e.g. `apply_patch`) take their input as a bare string.
+    let parse = |text: String| serde_json::from_str(&text).unwrap_or(Value::String(text));
+    let mut args = parse(stored);
+    let field = match args.get("type").and_then(Value::as_str) {
+        Some("tool_use" | "server_tool_use" | "mcp_tool_use" | "custom_tool_call") => "input",
+        Some("function_call") => "arguments",
+        _ => return args,
+    };
+    match args.get_mut(field).map(Value::take) {
+        Some(Value::String(inner)) => parse(inner),
+        Some(inner) => inner,
+        None => args,
+    }
+}
+
+/// The text of a tool's output as a transcript stores it: as it is, as rich content, or either
+/// in Nanocode's `ToolOutput`.
+fn stored_output(stored: String) -> String {
+    match serde_json::from_str::<Value>(&stored) {
+        Ok(Value::Object(mut fields))
+            if fields.contains_key("success") && fields.contains_key("output") =>
+        {
+            output_text(fields.remove("output").unwrap_or_default())
+        }
+        Ok(value @ (Value::Object(_) | Value::Array(_))) => output_text(value),
+        _ => stored,
+    }
 }
 
 /// The summaries of the background-task notifications Nanocode injects as a prompt, as the
@@ -1062,6 +1090,31 @@ mod tests {
         );
         assert_eq!(failed.content, "");
     }
+    #[test]
+    fn stored_calls_and_outputs_are_unwrapped() {
+        let subject = |tool: &str, stored: &str| {
+            let (_, _, subject) = classify_tool(tool, &stored_arguments(stored.to_owned()));
+            subject
+        };
+        let claude = r#"{"type":"tool_use","id":"t","name":"Read","input":{"file_path":"a.rs"},"caller":{"type":"direct"}}"#;
+        assert_eq!(subject("Read", claude), "a.rs");
+        assert_eq!(subject("Read", r#"{"file_path":"a.rs"}"#), "a.rs");
+        let codex = r#"{"type":"function_call","call_id":"c","name":"exec_command","arguments":"{\"cmd\":\"ls\"}"}"#;
+        assert_eq!(subject("exec_command", codex), "ls");
+        let patch =
+            r#"{"type":"custom_tool_call","name":"apply_patch","input":"*** Update File: b.rs\n"}"#;
+        assert_eq!(subject("apply_patch", patch), "b.rs");
+        assert_eq!(subject("apply_patch", "*** Update File: b.rs\n"), "b.rs");
+
+        let output = |stored: &str| stored_output(stored.to_owned());
+        let wrapped = r#"{"output":"hi\n","success":true,"metadata":null,"process_trace":null}"#;
+        assert_eq!(output(wrapped), "hi\n");
+        let rich = r#"{"output":[{"type":"input_text","text":"hi"}],"success":true}"#;
+        assert_eq!(output(rich), "hi");
+        assert_eq!(output("plain"), "plain");
+        assert_eq!(output(r#"{"a":1,"b":2}"#), r#"{"a":1,"b":2}"#);
+    }
+
     #[test]
     fn a_replay_marks_the_threads_steers_by_their_place() {
         let user = |text: &str| TranscriptItem::User(text.into());
