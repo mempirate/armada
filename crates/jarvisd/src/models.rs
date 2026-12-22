@@ -62,13 +62,14 @@ pub(crate) fn model_selection(harness: HarnessKind, model: &str) -> Result<Model
             .unwrap_or_else(|| Model::Custom(CustomModel::new(model)))
             .into()),
         HarnessKind::Antigravity | HarnessKind::Pi | HarnessKind::LocalEcho => Err(format!(
-            "The {} harness isn't available in JARVIS yet; pick a Claude or Codex model with ⌘K.",
+            "The {} harness isn't available in JARVIS yet; pick another model with ⌘K.",
             harness.label()
         )),
     }
 }
 
 /// Nanocode's Claude and Codex models, plus the offline Local Echo stub in debug builds.
+/// Antigravity's come from `agy` (see [`crate::antigravity::fetch_models`]).
 pub fn build_model_catalog() -> Vec<ModelEntry> {
     let mut entries: Vec<ModelEntry> = model_catalog(ModelTransport::Native)
         .filter_map(|info| {
@@ -147,7 +148,7 @@ mod tests {
             !models
                 .iter()
                 .any(|m| matches!(m.harness, HarnessKind::Antigravity | HarnessKind::Pi)),
-            "harnesses without a backend list no models"
+            "harnesses Nanocode doesn't run here list no models"
         );
         assert_eq!(
             models.iter().any(|m| m.harness == HarnessKind::LocalEcho),

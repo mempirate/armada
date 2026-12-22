@@ -350,6 +350,8 @@ pub(crate) enum TaskUpdate {
         agent: Agent,
         change: SessionChange,
     },
+    /// The task's thread is in this session of Antigravity's now.
+    Antigravity(String),
     /// Nanocode had started a turn before the prompt could: the task runs that one, and the
     /// prompt is the daemon's again.
     Yielded,
@@ -404,6 +406,7 @@ impl TaskUpdate {
             Self::Event(_)
             | Self::Notice(_)
             | Self::Covered(_)
+            | Self::Antigravity(_)
             | Self::Yielded
             | Self::SteerRefused(_)
             | Self::SteerWithdrawn { .. } => Vec::new(),
@@ -427,6 +430,7 @@ impl TaskUpdate {
             | Self::Notice(_)
             | Self::Covered(_)
             | Self::Starting(_)
+            | Self::Antigravity(_)
             | Self::Yielded
             | Self::Session { .. }
             | Self::SteerRefused(_)

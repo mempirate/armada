@@ -10,6 +10,7 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use antigravity::AntigravityTurn;
 use attachments::AttachmentStore;
 use jarvis_proto::{
     Attachment, ChatMessage, ClientRequest, EffortLevel, HarnessKind, ImageSource,
@@ -23,6 +24,7 @@ use nanocode_home::{AgentHome, Scope};
 use nanocode_sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use nanocode_sync::oneshot;
 
+use acp::Acp;
 use agents::{
     AgentPlan, BoundAgent, CompactJob, ForkJob, IdleAgent, RuntimeHandle, Runtimes, SessionChange,
     SteerCommand, Target, TaskUpdate, TurnJob, close_agent,
@@ -35,12 +37,16 @@ use parts::{TurnEvent, apply_event, finish_message, replay_id, replay_steered};
 use registry::{Registry, RegistryWriter, ThreadEntry, ThreadSettings};
 use sessions::{SessionCatalog, StoredSession, group_threads, new_items};
 
+mod acp;
 mod agents;
+mod antigravity;
 mod attachments;
 mod clients;
 mod extract;
 mod files;
 mod forks;
+#[cfg(test)]
+mod mock_agy;
 mod models;
 mod parts;
 mod registry;
@@ -133,6 +139,8 @@ pub(crate) enum Inbox {
         thread_id: String,
         text: String,
     },
+    /// The models Antigravity offers, fetched (or not) off the main loop.
+    AntigravityModels(std::result::Result<Vec<ModelEntry>, String>),
     /// A harness's usage limits, fetched (or not) off the main loop.
     Usage(HarnessKind, std::result::Result<UsageLimits, String>),
     /// Time to refresh usage limits that have gone stale.
@@ -151,9 +159,12 @@ const USAGE_INTERVAL: Duration = Duration::from_secs(5 * 60);
 /// The least time between two fetches of one harness's usage limits.
 const USAGE_MIN_AGE: Duration = Duration::from_secs(20);
 
-/// One harness's usage-limit fetching.
+/// The least time between two fetches of Antigravity's models, checked as clients connect.
+const MODELS_MIN_AGE: Duration = Duration::from_secs(60 * 60);
+
+/// Something fetched off the main loop now and then, like one harness's usage limits.
 #[derive(Default)]
-struct UsageFetch {
+struct Fetch {
     last: Option<Instant>,
     in_flight: bool,
     /// The last error, logged only when it changes.
@@ -177,6 +188,8 @@ struct ThreadRecord {
     /// The thread's Nanocode sessions, oldest first; it continues the last one. A thread
     /// moves to a new session when it switches harness.
     sessions: Vec<String>,
+    /// The thread's session in Antigravity, which has it instead of a Nanocode one.
+    antigravity: Option<String>,
     /// The idle agent; a running task owns it until it finishes.
     agent: Option<IdleAgent>,
     /// The thread's live agent, kept while a task owns it (e.g. to save a title mid-turn).
@@ -208,6 +221,7 @@ impl ThreadRecord {
         Self {
             snapshot,
             sessions: Vec::new(),
+            antigravity: None,
             agent: None,
             handle: None,
             task: None,
@@ -333,6 +347,9 @@ impl ThreadRecord {
 
     /// Where to fork from right after the turn ending at message `end`.
     fn rewind_point(&self, end: usize) -> std::result::Result<ForkRequest, &'static str> {
+        if self.antigravity.is_some() {
+            return Err("JARVIS can't go back to earlier turns of Antigravity threads yet");
+        }
         self.turns
             .get(&self.snapshot.messages[end].id)
             .cloned()
@@ -418,6 +435,18 @@ impl RunningTask {
         (task, cancel, steers)
     }
 }
+
+/// Antigravity, as the user's own `agy` runs it.
+struct Antigravity {
+    acp: Acp,
+    /// Where its models are kept between runs.
+    cache: PathBuf,
+    fetch: Fetch,
+}
+
+/// Why Antigravity threads refuse to move to another harness, and the other way around.
+const NO_SWITCH: &str = "JARVIS can't carry a conversation between Antigravity and another \
+     harness yet: start a new thread for it";
 
 /// The prompts a running turn is steered with.
 #[derive(Default)]
@@ -529,6 +558,8 @@ struct Backend {
     attachments: AttachmentStore,
     forks: ForkStore,
     catalog: Option<SessionCatalog>,
+    /// `None` in tests.
+    antigravity: Option<Antigravity>,
     /// Whether to fetch subscription usage limits from the providers.
     fetch_usage: bool,
 }
@@ -542,10 +573,11 @@ struct DaemonState {
     runtimes: std::result::Result<Runtimes, String>,
     /// Reads threads back from Nanocode's session store.
     catalog: Option<SessionCatalog>,
+    antigravity: Option<Antigravity>,
     fetch_usage: bool,
     /// The usage limits last fetched, by harness.
     usage: BTreeMap<&'static str, UsageLimits>,
-    usage_fetches: HashMap<HarnessKind, UsageFetch>,
+    usage_fetches: HashMap<HarnessKind, Fetch>,
     registry: Registry,
     writer: RegistryWriter,
     attachments: AttachmentStore,
@@ -586,6 +618,7 @@ impl DaemonState {
             files: None,
             runtimes: backend.runtimes,
             catalog: backend.catalog,
+            antigravity: backend.antigravity,
             fetch_usage: backend.fetch_usage,
             usage: BTreeMap::new(),
             usage_fetches: HashMap::new(),
@@ -604,6 +637,10 @@ impl DaemonState {
             state.add_workspace(workspace);
         }
         state.add_sessions(sessions);
+        if let Some(antigravity) = &state.antigravity {
+            let kept = antigravity::load_models(&antigravity.cache);
+            state.models.extend(kept);
+        }
         state
     }
 
@@ -642,6 +679,54 @@ impl DaemonState {
         for harness in usage::HARNESSES {
             self.refresh_usage(harness, min_age);
         }
+    }
+
+    /// Fetches the models Antigravity offers off the main loop, unless they're fresh or
+    /// already on their way.
+    fn refresh_antigravity_models(&mut self) {
+        let Some(Antigravity { fetch, .. }) = &mut self.antigravity else {
+            return;
+        };
+        if fetch.in_flight || fetch.last.is_some_and(|at| at.elapsed() < MODELS_MIN_AGE) {
+            return;
+        }
+        fetch.in_flight = true;
+        let inbox = self.inbox.clone();
+        nanocode_executor::spawn_blocking(move || {
+            let _ = inbox.send(Inbox::AntigravityModels(antigravity::fetch_models()));
+        });
+    }
+
+    fn record_antigravity_models(&mut self, fetched: std::result::Result<Vec<ModelEntry>, String>) {
+        let Some(Antigravity { cache, fetch, .. }) = &mut self.antigravity else {
+            return;
+        };
+        fetch.in_flight = false;
+        fetch.last = Some(Instant::now());
+        let offered = match fetched {
+            Ok(offered) => offered,
+            Err(err) => {
+                if fetch.error.as_ref() != Some(&err) {
+                    eprintln!("jarvisd: Antigravity's models unavailable: {err}");
+                    fetch.error = Some(err);
+                }
+                return;
+            }
+        };
+        fetch.error = None;
+        let known = |m: &&ModelEntry| m.harness == HarnessKind::Antigravity;
+        if self.models.iter().filter(known).eq(&offered) {
+            return;
+        }
+        if let Err(err) = antigravity::save_models(cache, &offered) {
+            eprintln!("jarvisd: saving {}: {err}", cache.display());
+        }
+        self.models
+            .retain(|m| m.harness != HarnessKind::Antigravity);
+        self.models.extend(offered);
+        self.clients.broadcast(&ServerEvent::ModelsUpdated {
+            models: self.models.clone(),
+        });
     }
 
     fn record_usage(
@@ -797,6 +882,7 @@ impl DaemonState {
                 let snapshot = self.snapshot_event();
                 self.clients.send(id, &snapshot);
                 self.refresh_all_usage(USAGE_INTERVAL / 5);
+                self.refresh_antigravity_models();
             }
             Inbox::Disconnected(client) => self.clients.remove(client),
             Inbox::Request(client, req) => self.handle_request(client, req),
@@ -845,6 +931,7 @@ impl DaemonState {
                 messages,
             } => self.show_history(&thread_id, messages),
             Inbox::Notice { thread_id, text } => self.notice(thread_id, text),
+            Inbox::AntigravityModels(fetched) => self.record_antigravity_models(fetched),
             Inbox::Usage(harness, fetched) => self.record_usage(harness, fetched),
             Inbox::UsageTick => {
                 if !self.clients.is_empty() {
@@ -867,8 +954,8 @@ impl DaemonState {
         }
     }
 
-    /// Interrupts the running turns that have no tool call running. A turn cancelled while a
-    /// tool runs records neither the call's outcome nor its own end
+    /// Interrupts the running turns that have no tool call running. A Nanocode turn cancelled
+    /// while a tool runs records neither the call's outcome nor its own end
     /// (https://github.com/nanocodexyz/nanocode/issues/1597), so a turn mid-tool is stopped
     /// once its tools finish, in the model call that follows.
     fn stop_turns_between_tools(&mut self) {
@@ -879,10 +966,10 @@ impl DaemonState {
             if !matches!(task.kind, TaskKind::Turn | TaskKind::Compact) || task.cancel.is_none() {
                 continue;
             }
-            let tool_running = thread
-                .snapshot
-                .messages
-                .last()
+            let nanocode = thread.snapshot.harness != HarnessKind::Antigravity;
+            let last = thread.snapshot.messages.last();
+            let tool_running = last
+                .filter(|_| nanocode)
                 .filter(|m| m.streaming)
                 .is_some_and(|m| {
                     m.parts.iter().any(|part| {
@@ -980,6 +1067,17 @@ impl DaemonState {
                 let Some(idx) = self.thread_index(&thread_id) else {
                     return self.reply_error(client, Some(thread_id), "Thread not found");
                 };
+                let thread = &self.threads[idx];
+                let crosses = (harness == HarnessKind::Antigravity)
+                    != (thread.snapshot.harness == HarnessKind::Antigravity);
+                let started = !thread.sessions.is_empty()
+                    || thread.antigravity.is_some()
+                    || thread.task.is_some();
+                if crosses && started {
+                    self.reply_error(client, Some(thread_id), NO_SWITCH);
+                    // The client shows the model it asked for already.
+                    return self.broadcast_thread(idx);
+                }
                 // The thread's agent picks up the new model at its next turn.
                 let snap = &mut self.threads[idx].snapshot;
                 snap.effort = entry.normalize_effort(snap.effort);
@@ -1230,6 +1328,7 @@ impl DaemonState {
                 if let Some(bound) = thread.agent {
                     nanocode_executor::spawn(close_agent(bound.agent));
                 }
+                self.close_antigravity(thread.antigravity.as_deref());
                 // Its forks hang under what it was forked from itself.
                 for idx in 0..self.threads.len() {
                     let snap = &mut self.threads[idx].snapshot;
@@ -1242,6 +1341,13 @@ impl DaemonState {
                 self.clients
                     .broadcast(&ServerEvent::ThreadClosed { thread_id });
             }
+        }
+    }
+
+    /// Closes a session of Antigravity's that no thread is in any more.
+    fn close_antigravity(&self, session: Option<&str>) {
+        if let (Some(antigravity), Some(session)) = (&self.antigravity, session) {
+            antigravity.acp.close(session);
         }
     }
 
@@ -1457,6 +1563,10 @@ impl DaemonState {
             let message = "Wait for the running turn to finish before forking";
             return self.reply_error(client, Some(source_thread_id), message);
         }
+        if self.threads[idx].antigravity.is_some() {
+            let message = "JARVIS can't fork Antigravity threads yet";
+            return self.reply_error(client, Some(source_thread_id), message);
+        }
         // From right after an earlier turn, or the latest one.
         let (point, upto) = match &at_message {
             Some(message_id) => {
@@ -1521,6 +1631,9 @@ impl DaemonState {
             return Err(
                 "Wait for the running turn to finish (or interrupt it) before compacting".into(),
             );
+        }
+        if thread.antigravity.is_some() {
+            return Err("JARVIS can't compact Antigravity threads yet".into());
         }
         let Some(session) = thread.sessions.last().cloned() else {
             return Err("There's nothing to compact yet".into());
@@ -1745,6 +1858,7 @@ impl DaemonState {
             nanocode_executor::spawn(close_agent(bound.agent));
         }
         thread.handle = None;
+        let antigravity = thread.antigravity.take();
         let sessions = std::mem::take(&mut thread.sessions);
         self.forks.remove(&sessions);
         thread.dropped.extend(sessions);
@@ -1753,6 +1867,7 @@ impl DaemonState {
         thread.snapshot.messages.clear();
         thread.snapshot.subagents.clear();
         thread.turns.clear();
+        self.close_antigravity(antigravity.as_deref());
         self.save_thread(idx);
         self.broadcast_thread(idx);
     }
@@ -2109,6 +2224,7 @@ impl DaemonState {
         let snap = &mut thread.snapshot;
         if thread.title == TitleKind::Placeholder
             && thread.sessions.is_empty()
+            && thread.antigravity.is_none()
             && let Some(title) = prompt_title(&prompt.text)
         {
             snap.title = title;
@@ -2139,7 +2255,37 @@ impl DaemonState {
             );
             return self.settle(idx, Ok(echo), None);
         }
+        if harness == HarnessKind::Antigravity {
+            return self.spawn_antigravity_turn(idx, prompt);
+        }
         self.spawn_turn(idx, prompt);
+    }
+
+    /// Runs an Antigravity turn as its own task, which reports back like a Nanocode one.
+    fn spawn_antigravity_turn(&mut self, idx: usize, prompt: UserPrompt) {
+        let Some(acp) = self.antigravity.as_ref().map(|a| a.acp.clone()) else {
+            return self.settle(idx, Err("Antigravity isn't available".to_owned()), None);
+        };
+        let id = self.next_task_id();
+        let (mut task, cancel, _) = RunningTask::turn(id);
+        // It takes no steers yet: they stay queued, for after the turn.
+        task.steering.tx = None;
+        let thread = &mut self.threads[idx];
+        let turn = AntigravityTurn {
+            acp,
+            session: thread.antigravity.clone(),
+            workspace: thread.workspace(),
+            model: thread.snapshot.model.clone(),
+            effort: thread.snapshot.effort,
+            prompt: prompt.agent_text().into_owned(),
+            images: !prompt.attachments.is_empty(),
+            cancel,
+        };
+        thread.task = Some(task);
+        let inbox = self.inbox.clone();
+        nanocode_executor::spawn(turn.run(move |update| {
+            let _ = inbox.send(Inbox::Task(id, update));
+        }));
     }
 
     /// Keeps thread `idx`'s agent between tasks, watched for turns Nanocode starts itself.
@@ -2298,6 +2444,7 @@ impl DaemonState {
                 self.threads[idx].split_reply(notices);
                 self.broadcast_thread(idx);
             }
+            TaskUpdate::Antigravity(session) => self.threads[idx].antigravity = Some(session),
             TaskUpdate::Yielded => self.yielded(idx),
             TaskUpdate::SteerRefused(id) => {
                 let thread = &mut self.threads[idx];
@@ -2661,6 +2808,12 @@ pub fn run_daemon(addr: &str, home: PathBuf) -> Result<()> {
     exec.block_on(async move {
         let forks = ForkStore::new(home.join("forks"));
         let (subagent_inbox, thread_inbox) = (inbox_tx.clone(), inbox_tx.clone());
+        let acp = antigravity::client();
+        let antigravity = Some(Antigravity {
+            acp: acp.clone(),
+            cache: home.join("antigravity.json"),
+            fetch: Fetch::default(),
+        });
         let (backend, sessions) = match gates::home_gates(&home).await {
             Ok(gate_store) => {
                 let catalog = SessionCatalog::new(std::sync::Arc::clone(&gate_store));
@@ -2683,6 +2836,7 @@ pub fn run_daemon(addr: &str, home: PathBuf) -> Result<()> {
                     )),
                     forks,
                     catalog: Some(catalog),
+                    antigravity,
                     fetch_usage: true,
                 };
                 (backend, sessions)
@@ -2694,6 +2848,7 @@ pub fn run_daemon(addr: &str, home: PathBuf) -> Result<()> {
                     forks,
                     runtimes: Err(format!("Nanocode's session store failed to open: {err}")),
                     catalog: None,
+                    antigravity,
                     fetch_usage: true,
                 };
                 (backend, Vec::new())
@@ -2721,6 +2876,7 @@ pub fn run_daemon(addr: &str, home: PathBuf) -> Result<()> {
             }
         }
         state.writer.finish();
+        acp.shut_down();
     });
 
     Ok(())
@@ -2789,6 +2945,7 @@ mod tests {
             forks: ForkStore::new(std::env::temp_dir().join(format!("jarvisd-forks-{}", new_id()))),
             runtimes: Err("no runtime in tests".into()),
             catalog: None,
+            antigravity: None,
             fetch_usage: false,
         };
         let mut state = DaemonState::new(
@@ -2939,15 +3096,96 @@ mod tests {
     fn harnesses_without_a_backend_fail_the_turn() {
         let mut state = daemon(Registry::default(), Vec::new());
         let id = create(&mut state, None);
-        state.threads[0].snapshot.harness = HarnessKind::Antigravity;
-        state.threads[0].snapshot.model = "gemini-4-neon".into();
+        state.threads[0].snapshot.harness = HarnessKind::Pi;
+        state.threads[0].snapshot.model = "pi".into();
         prompt(&mut state, &id, "hello");
         let thread = &state.threads[0].snapshot;
         assert_eq!(thread.status, ThreadStatus::Error);
         assert!(matches!(
             thread.messages[1].parts.last(),
-            Some(jarvis_proto::MessagePart::Error { message }) if message.contains("Antigravity")
+            Some(jarvis_proto::MessagePart::Error { message }) if message.contains("Pi")
         ));
+    }
+
+    #[test]
+    fn antigravity_threads_stay_in_antigravity() {
+        let mut state = daemon(Registry::default(), Vec::new());
+        let id = create(&mut state, Some("claude-opus-5-5"));
+        let offered = ModelEntry {
+            harness: HarnessKind::Antigravity,
+            id: "gemini-4-neon".into(),
+            ..state.models[0].clone()
+        };
+        state.models.push(offered);
+        let pick = |state: &mut DaemonState, harness, model: &str| {
+            state.handle_request(
+                0,
+                ClientRequest::SetModel {
+                    thread_id: id.clone(),
+                    harness,
+                    model: model.into(),
+                },
+            );
+            state.threads[0].snapshot.harness
+        };
+        let (claude, agy) = (HarnessKind::Claude, HarnessKind::Antigravity);
+        // Free until the thread has a conversation somewhere.
+        assert_eq!(pick(&mut state, agy, "gemini-4-neon"), agy);
+        assert_eq!(pick(&mut state, claude, "claude-opus-5-5"), claude);
+        state.threads[0].sessions.push(id.clone());
+        assert_eq!(pick(&mut state, agy, "gemini-4-neon"), claude);
+        state.threads[0].sessions.clear();
+        assert_eq!(pick(&mut state, agy, "gemini-4-neon"), agy);
+
+        // Its session comes with its first turn.
+        let (task, _cancel, _) = RunningTask::turn(7);
+        state.threads[0].task = Some(task);
+        state.handle_task_update(7, TaskUpdate::Antigravity("agy-1".into()));
+        state.threads[0].task = None;
+        assert_eq!(state.threads[0].antigravity.as_deref(), Some("agy-1"));
+        assert_eq!(pick(&mut state, claude, "claude-opus-5-5"), agy);
+        assert!(state.compact_thread(0, None).is_err());
+        let back = state.threads[0].rewind_point(0).unwrap_err();
+        assert!(back.contains("Antigravity"), "{back}");
+        state.fork_thread(0, id.clone(), new_id(), None, None);
+        assert_eq!(state.threads.len(), 1, "no fork without its conversation");
+        assert!(state.threads[0].task.is_none());
+        state.restart_thread(0);
+        assert_eq!(state.threads[0].antigravity, None);
+    }
+
+    #[test]
+    fn antigravity_models_are_kept_and_replaced_as_a_whole() {
+        let home = std::env::temp_dir().join(format!("jarvisd-agy-{}", new_id()));
+        std::fs::create_dir_all(&home).unwrap();
+        let mut state = daemon(Registry::default(), Vec::new());
+        let others = state.models.clone();
+        state.antigravity = Some(Antigravity {
+            acp: mock_agy::acp(&["config"]),
+            cache: home.join("antigravity.json"),
+            fetch: Fetch::default(),
+        });
+        let model = |id: &str| ModelEntry {
+            harness: HarnessKind::Antigravity,
+            id: id.into(),
+            ..others[0].clone()
+        };
+        let ids = |state: &DaemonState| -> Vec<String> {
+            let extra = state.models[others.len()..].iter();
+            extra.map(|m| m.id.clone()).collect()
+        };
+        state.record_antigravity_models(Ok(vec![model("a"), model("b")]));
+        assert_eq!(ids(&state), ["a", "b"]);
+        state.record_antigravity_models(Err("offline".into()));
+        assert_eq!(ids(&state), ["a", "b"]);
+        state.record_antigravity_models(Ok(vec![model("b")]));
+        assert_eq!(ids(&state), ["b"]);
+        assert_eq!(state.models[..others.len()], others[..]);
+        assert_eq!(
+            antigravity::load_models(&home.join("antigravity.json")),
+            [model("b")]
+        );
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

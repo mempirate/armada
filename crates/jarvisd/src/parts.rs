@@ -260,7 +260,7 @@ pub(crate) fn finish_message(
 }
 
 /// Tool call `call_id` as it starts.
-fn tool_part(call_id: String, tool: String, args: &Value) -> ToolPart {
+pub(crate) fn tool_part(call_id: String, tool: String, args: &Value) -> ToolPart {
     let (kind, title, subject) = classify_tool(&tool, args);
     let message = (tool == threads::MESSAGE)
         .then(|| args.get("message")?.as_str().map(str::to_owned))
@@ -339,6 +339,11 @@ pub(crate) fn classify_tool(tool: &str, args: &Value) -> (ToolKind, String, Stri
             non_empty(arg(&["role"])).unwrap_or("Subagent"),
             arg(&["task"]).into(),
         ),
+        "invoke_subagent" => (
+            ToolKind::Subagent,
+            non_empty(arg(&["Role"])).unwrap_or("Subagent"),
+            arg(&["Prompt"]).into(),
+        ),
         "Agent" | "Task" => (
             ToolKind::Subagent,
             non_empty(arg(&["subagent_type"])).unwrap_or("Subagent"),
@@ -397,7 +402,7 @@ fn short_args(args: &Value) -> String {
 }
 
 /// The first non-blank line, trimmed and capped at [`SUBJECT_LIMIT`] chars.
-fn one_line(text: &str) -> String {
+pub(crate) fn one_line(text: &str) -> String {
     let line = text
         .lines()
         .map(str::trim)
@@ -434,7 +439,7 @@ fn output_text(result: Value) -> String {
 }
 
 /// The last [`OUTPUT_LIMIT`] bytes of `text` (from a char boundary), marked when cut.
-fn truncate_output(text: &str) -> String {
+pub(crate) fn truncate_output(text: &str) -> String {
     let Some(mut start) = text.len().checked_sub(OUTPUT_LIMIT).filter(|&s| s > 0) else {
         return text.to_owned();
     };

@@ -1391,6 +1391,11 @@ impl AppState {
                 }
                 true
             }
+            ServerEvent::ModelsUpdated { models } => {
+                let changed = self.models != models;
+                self.models = models;
+                changed
+            }
             ServerEvent::UsageUpdated { usage } => {
                 match self.usage.iter_mut().find(|u| u.harness == usage.harness) {
                     Some(known) if *known == usage => return false,
@@ -5655,7 +5660,12 @@ mod tests {
         assert!(rt.find("effort-shower").is_none());
 
         rt.state.threads = threads;
-        rt.state.models = demo::models();
+        let models = demo::models();
+        let update = || ServerEvent::ModelsUpdated {
+            models: models.clone(),
+        };
+        assert!(rt.state.apply_server_event(update()));
+        assert!(!rt.state.apply_server_event(update()));
         let thread = rt.state.current_thread_mut().unwrap();
         thread.model = "claude-sonnet-5-5".into();
         redraw(&mut rt);

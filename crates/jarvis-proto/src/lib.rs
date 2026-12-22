@@ -792,6 +792,10 @@ pub enum ServerEvent {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         usage: Vec<UsageLimits>,
     },
+    /// The models clients pick from changed.
+    ModelsUpdated {
+        models: Vec<ModelEntry>,
+    },
     /// A harness's subscription usage limits, freshly fetched.
     UsageUpdated {
         usage: UsageLimits,
