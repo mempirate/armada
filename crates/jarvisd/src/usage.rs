@@ -1,7 +1,8 @@
 //! Subscription usage limits: how much of each harness's rolling allowance (Claude's 5-hour
 //! and weekly limits, ChatGPT's Codex windows) is used, read with the same logins Nanocode
-//! runs turns with, or asked of the user's own `agy` for Antigravity. Only subscriptions report limits; API keys have none, so a harness
-//! without a subscription login simply has no usage to show.
+//! runs turns with, or asked of the user's own `agy` for Antigravity. Only subscriptions report
+//! limits; API keys have none, so a harness without a subscription login simply has no usage to
+//! show.
 
 use std::time::Duration;
 
@@ -12,7 +13,7 @@ use nanocode::claude::subscription::ClaudeSubscription;
 use nanocode::codex::OpenAiAuth;
 use serde_json::Value;
 
-use crate::antigravity;
+use crate::agy;
 
 /// The harnesses whose subscriptions report usage limits.
 pub(crate) const HARNESSES: [HarnessKind; 3] = [
@@ -36,7 +37,7 @@ pub(crate) async fn fetch(harness: HarnessKind) -> Result<UsageLimits, String> {
         HarnessKind::Claude => fetch_claude().await,
         HarnessKind::Codex => fetch_codex().await,
         HarnessKind::Antigravity => {
-            let read = nanocode_executor::spawn_blocking(antigravity::fetch_usage);
+            let read = nanocode_executor::spawn_blocking(agy::fetch_usage);
             let body = read.await.map_err(|err| err.to_string())??;
             let limits = parse_antigravity(&body, unix_now());
             if limits.windows.is_empty() {
@@ -182,29 +183,25 @@ fn parse_codex(body: &Value, now: u64) -> UsageLimits {
 /// `agy usage --json`'s reply: a 5-hour and a weekly window for each group of models, with
 /// what's left of them.
 fn parse_antigravity(body: &Value, now: u64) -> UsageLimits {
-    let list = |of: &Value, field: &str| -> Vec<Value> {
-        let list = of.get(field).and_then(Value::as_array);
-        list.cloned().unwrap_or_default()
-    };
+    fn list<'a>(of: &'a Value, pointer: &str) -> impl Iterator<Item = &'a Value> {
+        let list = of.pointer(pointer).and_then(Value::as_array);
+        list.into_iter().flatten()
+    }
     let text = |of: &Value, field: &str| -> String {
         let text = of.get(field).and_then(Value::as_str);
         text.unwrap_or_default().to_owned()
     };
     let mut windows = Vec::new();
-    for group in list(
-        body.pointer("/command/data").unwrap_or(&Value::Null),
-        "groups",
-    ) {
+    for group in list(body, "/command/data/groups") {
         // "Models within this group: Gemini Neon, Gemini Carbon, …".
-        let described = text(&group, "description");
+        let described = text(group, "description");
         let models = described.split_once(": ").map_or("", |(_, models)| models);
         let models = models.split(", ").map(|m| m.trim().to_owned());
         let shared = UsageGroup {
-            name: text(&group, "name"),
+            name: text(group, "name"),
             models: models.filter(|m| !m.is_empty()).collect(),
         };
-        let mut buckets: Vec<(u64, UsageWindow)> = list(&group, "buckets")
-            .iter()
+        let mut buckets: Vec<(u64, UsageWindow)> = list(group, "/buckets")
             .filter_map(|bucket| {
                 let left = bucket.get("remaining_fraction").and_then(Value::as_f64)?;
                 let (length, label, name) = match text(bucket, "window").as_str() {

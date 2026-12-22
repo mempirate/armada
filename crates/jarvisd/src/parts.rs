@@ -294,7 +294,6 @@ pub(crate) fn tool_part(call_id: String, tool: String, args: &Value) -> ToolPart
         state: ToolState::Running,
         duration_ms: None,
         output: message,
-
         approval: None,
     }
 }
@@ -1057,7 +1056,6 @@ mod tests {
             state: ToolState::Running,
             duration_ms: None,
             output: None,
-
             approval: None,
         }
     }

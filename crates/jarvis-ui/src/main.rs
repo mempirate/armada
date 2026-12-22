@@ -712,16 +712,14 @@ impl AppState {
 
     /// Allows or declines tool call `call_id`, which waits for that.
     pub(crate) fn respond_permission(&mut self, call_id: &str, allow: bool) {
-        let mut asking = self
-            .threads
-            .iter()
-            .filter_map(|t| t.messages.last().zip(Some(t)));
-        let Some(thread_id) = asking
-            .find(|(reply, _)| reply.waiting().any(|call| call.call_id == call_id))
-            .map(|(_, thread)| thread.id.clone())
-        else {
+        let asks = |thread: &&ThreadSnapshot| {
+            let mut waiting = thread.messages.last().into_iter().flat_map(|m| m.waiting());
+            waiting.any(|call| call.call_id == call_id)
+        };
+        let Some(thread) = self.threads.iter().find(asks) else {
             return;
         };
+        let thread_id = thread.id.clone();
         self.send(ClientRequest::RespondPermission {
             thread_id,
             call_id: call_id.to_owned(),
@@ -3841,12 +3839,7 @@ fn build_app() -> App<AppState> {
             }),
             ("compact-antigravity", |s: &mut AppState| {
                 *s = demo::state();
-                let current = s.current_thread().map(|t| t.id.clone());
-                for thread in &mut s.threads {
-                    if Some(&thread.id) == current.as_ref() {
-                        thread.harness = HarnessKind::Antigravity;
-                    }
-                }
+                s.threads[0].harness = HarnessKind::Antigravity;
                 s.overlay = ActiveOverlay::command_menu(CommandMenuMode::Compact, 0);
             }),
             ("mention", demo::with_mention),

@@ -118,7 +118,8 @@ impl RegistryWriter {
         let thread = std::thread::spawn(move || {
             while let Ok(mut latest) = rx.recv() {
                 latest = rx.try_iter().last().unwrap_or(latest);
-                if let Err(err) = write_atomic(&path, &latest) {
+                let bytes = serde_json::to_vec_pretty(&latest).map_err(Into::into);
+                if let Err(err) = bytes.and_then(|bytes| crate::write_atomic(&path, &bytes)) {
                     eprintln!("jarvisd: saving {}: {err}", path.display());
                 }
             }
@@ -145,13 +146,6 @@ impl RegistryWriter {
             let _ = tx.send(registry.clone());
         }
     }
-}
-
-fn write_atomic(path: &Path, registry: &Registry) -> std::io::Result<()> {
-    let bytes = serde_json::to_vec_pretty(registry)?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(tmp, path)
 }
 
 #[cfg(test)]
@@ -193,7 +187,7 @@ mod tests {
                 context_tokens: Some(84_000),
             },
         );
-        write_atomic(&path, &registry).unwrap();
+        crate::write_atomic(&path, &serde_json::to_vec(&registry).unwrap()).unwrap();
         assert_eq!(Registry::load(&path).unwrap(), registry);
 
         std::fs::write(&path, "{not json").unwrap();

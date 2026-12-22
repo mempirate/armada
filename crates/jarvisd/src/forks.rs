@@ -33,7 +33,7 @@ pub(crate) struct ForkStore {
 }
 
 /// What a thread showed that its session's transcript doesn't have.
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Deserialize)]
 #[serde(from = "Stored")]
 pub(crate) struct Kept {
     pub(crate) messages: Vec<ChatMessage>,
@@ -42,8 +42,16 @@ pub(crate) struct Kept {
     pub(crate) covers: usize,
     /// Where a session of Antigravity's can be forked from right after a turn, by the id of
     /// the turn's last message. They outlast jarvisd, unlike Nanocode's.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) points: BTreeMap<String, String>,
+}
+
+/// [`Kept`] on its way to be stored: a thread's messages can be many, so not a copy.
+#[derive(Serialize)]
+pub(crate) struct Keep<'a> {
+    pub(crate) messages: &'a [ChatMessage],
+    pub(crate) covers: usize,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) points: BTreeMap<&'a str, &'a str>,
 }
 
 /// [`Kept`] as stored: at first, only forks were, as a list of messages.
@@ -97,9 +105,7 @@ impl ForkStore {
 
     fn write(&self, path: PathBuf, bytes: &[u8]) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.dir)?;
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, bytes)?;
-        std::fs::rename(tmp, path)
+        crate::write_atomic(&path, bytes)
     }
 
     /// Replaces the just forked `fork` with the same conversation in a session that lasts.
@@ -154,7 +160,7 @@ impl ForkStore {
     }
 
     /// Keeps what the thread in `session` showed as the session was forked or compacted.
-    pub(crate) fn save_messages(&self, session: &str, kept: &Kept) -> std::io::Result<()> {
+    pub(crate) fn save_messages(&self, session: &str, kept: &Keep<'_>) -> std::io::Result<()> {
         self.write(self.messages_path(session), &serde_json::to_vec(kept)?)
     }
 

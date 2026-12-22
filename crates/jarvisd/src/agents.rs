@@ -37,6 +37,22 @@ pub(crate) struct BoundAgent {
 }
 
 impl BoundAgent {
+    fn new(
+        harness: HarnessKind,
+        model: String,
+        effort: EffortLevel,
+        (agent, events): (Agent, AgentEvents),
+    ) -> Self {
+        Self {
+            harness,
+            model,
+            effort,
+            agent,
+            events,
+            woken: None,
+        }
+    }
+
     /// Reads the events that came while nothing did, up to a turn Nanocode started. Returns
     /// whether there is one.
     fn catch_up(&mut self) -> bool {
@@ -143,6 +159,11 @@ impl IdleAgent {
     pub(crate) async fn take(self) -> Option<BoundAgent> {
         let _ = self.release.send(());
         self.released.await.ok()
+    }
+
+    /// Takes back `idle`, if there is one.
+    async fn take_any(idle: Option<Self>) -> Option<BoundAgent> {
+        idle?.take().await
     }
 }
 
@@ -504,6 +525,13 @@ pub(crate) struct Target {
     pub(crate) selection: ModelSelection,
 }
 
+impl Target {
+    /// `agent`, started with these settings.
+    fn bind(&self, agent: (Agent, AgentEvents)) -> BoundAgent {
+        BoundAgent::new(self.harness, self.model.clone(), self.effort, agent)
+    }
+}
+
 /// What the daemon tells a running turn: the prompts the user steers it with, and what they
 /// allow.
 pub(crate) enum SteerCommand {
@@ -549,10 +577,7 @@ impl TurnJob {
             mut cancel,
             mut steers,
         } = self;
-        let mut bound = match bound {
-            Some(idle) => idle.take().await,
-            None => None,
-        };
+        let mut bound = IdleAgent::take_any(bound).await;
         let end = |bound: Option<BoundAgent>, outcome, interrupted, checkpoint| {
             send(TaskUpdate::TurnFinished {
                 bound: bound.map(Box::new),
@@ -903,24 +928,15 @@ impl ForkJob {
                 fork,
             });
         };
-        let bound = match self.bound {
-            Some(idle) => idle.take().await,
-            None => None,
-        };
+        let bound = IdleAgent::take_any(self.bound).await;
         let runtime = match self.runtime.get().await {
             Ok(runtime) => runtime,
             Err(err) => return finish(bound, Err(err)),
         };
         let source = match bound {
             Some(bound) => bound,
-            None => match open_agent(&self.runtime, &runtime, &self.session).await {
-                Ok(bound) => {
-                    send(TaskUpdate::Session {
-                        agent: bound.agent.clone(),
-                        change: SessionChange::Reopened,
-                    });
-                    bound
-                }
+            None => match open_agent(&self.runtime, &runtime, &self.session, &send).await {
+                Ok(bound) => bound,
                 Err(err) => {
                     return finish(
                         None,
@@ -933,17 +949,10 @@ impl ForkJob {
             Ok((fork, _)) => self.runtime.forks.keep(&runtime, fork).await,
             Err(err) => Err(err.to_string()),
         };
+        let (harness, model, effort) = (source.harness, source.model.clone(), source.effort);
         let fork = fork
-            .map(|(agent, events)| {
-                Forked::Nanocode(Box::new(BoundAgent {
-                    harness: source.harness,
-                    model: source.model.clone(),
-                    effort: source.effort,
-                    agent,
-                    events,
-                    woken: None,
-                }))
-            })
+            .map(|fork| BoundAgent::new(harness, model, effort, fork))
+            .map(|fork| Forked::Nanocode(Box::new(fork)))
             .map_err(|err| format!("Could not fork the Nanocode session: {err}"));
         finish(Some(source), fork);
     }
@@ -968,24 +977,15 @@ impl CompactJob {
                 outcome,
             });
         };
-        let bound = match self.bound {
-            Some(idle) => idle.take().await,
-            None => None,
-        };
+        let bound = IdleAgent::take_any(self.bound).await;
         let runtime = match self.runtime.get().await {
             Ok(runtime) => runtime,
             Err(err) => return finish(bound, Err(Some(err))),
         };
         let mut bound = match bound {
             Some(bound) => bound,
-            None => match open_agent(&self.runtime, &runtime, &self.session).await {
-                Ok(bound) => {
-                    send(TaskUpdate::Session {
-                        agent: bound.agent.clone(),
-                        change: SessionChange::Reopened,
-                    });
-                    bound
-                }
+            None => match open_agent(&self.runtime, &runtime, &self.session, &send).await {
+                Ok(bound) => bound,
                 Err(err) => {
                     let message = format!("the session couldn't be reopened: {err}");
                     return finish(None, Err(Some(message)));
@@ -1043,6 +1043,23 @@ impl CompactJob {
     }
 }
 
+/// Tells an agent that its conversation is about to be compacted, and what the user's
+/// `instructions` for the summary are.
+pub(crate) fn compact_note(instructions: Option<&str>) -> String {
+    let note = "I'm having this conversation compacted right after this message: a summary will \
+                replace everything so far.";
+    match instructions {
+        Some(instructions) => format!(
+            "{note} When writing that summary, follow these instructions of mine, also where \
+             they go against its usual form:\n\n{instructions}"
+        ),
+        None => note.to_owned(),
+    }
+}
+
+/// Ends a prompt that is only there for the agent to have read.
+pub(crate) const ONLY_READ: &str = "\n\nFor now, use no tools and answer only \"OK\".";
+
 /// Compacts the session, with the user's `instructions` for the summary. Nanocode takes none,
 /// so they go into the conversation for whoever writes the summary to find. Codex sees a
 /// developer message there. Claude only gets one with its next turn, so there it takes one:
@@ -1057,18 +1074,12 @@ async fn compact(
 ) -> Result<(), String> {
     let agent = &bound.agent;
     let failed = |err: nanocode::NanocodeError| err.to_string();
-    let mut note = "I'm having this conversation compacted right after this message: a summary \
-                    will replace everything so far."
-        .to_owned();
-    if let Some(instructions) = instructions {
-        note = format!(
-            "## Compact Instructions\n{note} When writing that summary, follow these \
-             instructions of mine, also where they go against its usual form:\n\n{instructions}"
-        );
+    let mut note = compact_note(instructions);
+    if instructions.is_some() {
+        note.insert_str(0, "## Compact Instructions\n");
     }
     if unstarted || (instructions.is_some() && bound.harness == HarnessKind::Claude) {
-        let prompt = format!("{note}\n\nFor now, use no tools and answer only \"OK\".");
-        let request = PromptRequest::new(prompt).request_id(jarvis_proto::new_id());
+        let request = PromptRequest::new(note + ONLY_READ).request_id(jarvis_proto::new_id());
         let turn = agent.prompt(request).await.map_err(failed)?;
         turn.result().await.map_err(failed)?;
     } else if instructions.is_some() {
@@ -1117,12 +1128,9 @@ async fn prepare_agent(
     let (mut restart, mut session_id, mut fresh) = (None, None, false);
     let bound = match (bound, plan) {
         (Some(bound), _) => Some(bound),
-        (None, AgentPlan::Reopen(stored)) => match open_agent(handle, runtime, &stored).await {
+        (None, AgentPlan::Reopen(stored)) => match open_agent(handle, runtime, &stored, send).await
+        {
             Ok(bound) => {
-                send(TaskUpdate::Session {
-                    agent: bound.agent.clone(),
-                    change: SessionChange::Reopened,
-                });
                 fresh = true;
                 Some(bound)
             }
@@ -1160,15 +1168,7 @@ async fn prepare_agent(
                     agent: agent.clone(),
                     change: SessionChange::Switched,
                 });
-                let bound = BoundAgent {
-                    harness: target.harness,
-                    model: target.model.clone(),
-                    effort: target.effort,
-                    agent,
-                    events,
-                    woken: None,
-                };
-                return Ok((bound, true));
+                return Ok((target.bind((agent, events)), true));
             }
             Err(err) => restart = Some(format!("Could not move the thread to {label} ({err})")),
         }
@@ -1189,15 +1189,7 @@ async fn prepare_agent(
         agent: agent.clone(),
         change: restart.map_or(SessionChange::Spawned, SessionChange::Restarted),
     });
-    let bound = BoundAgent {
-        harness: target.harness,
-        model: target.model.clone(),
-        effort: target.effort,
-        agent,
-        events,
-        woken: None,
-    };
-    Ok((bound, true))
+    Ok((target.bind((agent, events)), true))
 }
 
 async fn apply_effort(bound: &mut BoundAgent, effort: EffortLevel, send: &impl Fn(TaskUpdate)) {
@@ -1214,11 +1206,13 @@ async fn apply_effort(bound: &mut BoundAgent, effort: EffortLevel, send: &impl F
     }
 }
 
-/// Reopens a stored session, as the CLI resumes one, with the settings it was left with.
+/// Reopens a stored session, as the CLI resumes one, with the settings it was left with, and
+/// reports that the task's thread is in it.
 async fn open_agent(
     handle: &RuntimeHandle,
     runtime: &Nanocode,
     session_id: &str,
+    send: &impl Fn(TaskUpdate),
 ) -> Result<BoundAgent, String> {
     let (agent, events) = handle.open_session(runtime, session_id).await?;
     let settings = match harness_of(&agent.harness_family()) {
@@ -1230,14 +1224,14 @@ async fn open_agent(
         None => Err(format!("JARVIS has no {} harness", agent.harness_family())),
     };
     match settings {
-        Ok((harness, model, thinking)) => Ok(BoundAgent {
-            harness,
-            model: model.as_str().to_owned(),
-            effort: effort_from_thinking(thinking),
-            agent,
-            events,
-            woken: None,
-        }),
+        Ok((harness, model, thinking)) => {
+            send(TaskUpdate::Session {
+                agent: agent.clone(),
+                change: SessionChange::Reopened,
+            });
+            let (model, effort) = (model.as_str().to_owned(), effort_from_thinking(thinking));
+            Ok(BoundAgent::new(harness, model, effort, (agent, events)))
+        }
         Err(err) => {
             close_agent(agent).await;
             Err(err)

@@ -96,9 +96,7 @@ impl AttachmentStore {
             let path = self.path(&attachment);
             // An id names one image: a client resending it can't swap the picture.
             if !path.exists() {
-                let partial = path.with_extension("partial");
-                std::fs::write(&partial, &bytes)
-                    .and_then(|()| std::fs::rename(&partial, &path))
+                crate::write_atomic(&path, &bytes)
                     .map_err(|err| format!("Could not keep {}: {err}", attachment.name))?;
             }
             all.push((at, attachment));

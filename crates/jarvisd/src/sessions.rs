@@ -119,9 +119,8 @@ pub(crate) struct StoredThread {
 
 /// Groups listed sessions into threads: those the registry assigns to a thread join it
 /// (closed threads stay out, and [`antigravity_threads`] has the ones in Antigravity), and
-/// any other session is a thread of its own. Sessions
-/// in `skip` (already shown) and sessions without a workspace or a JARVIS harness are
-/// left out. Newest first.
+/// any other session is a thread of its own. Sessions in `skip` (already shown) and sessions
+/// without a workspace or a JARVIS harness are left out. Newest first.
 pub(crate) fn group_threads(
     listed: &[SessionSummary],
     registry: &Registry,

@@ -1,16 +1,13 @@
 //! Antigravity threads: their turns, run by `agy` over ACP ([`crate::acp`]) and reported like
-//! Nanocode's, and the models `agy` offers. See plans/ANTIGRAVITY.md.
+//! Nanocode's. See plans/ANTIGRAVITY.md.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::ffi::OsString;
 use std::fmt::Write;
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use jarvis_proto::{EffortLevel, HarnessKind, ModelEntry, ToolKind, ToolState, b64, image_mime};
+use jarvis_proto::{EffortLevel, ToolKind, ToolState, b64, image_mime};
 use nanocode::backend::Prompt;
 use nanocode::codex::UserInput;
 use nanocode_sync::mpsc::UnboundedReceiver;
@@ -18,7 +15,7 @@ use nanocode_sync::oneshot;
 use serde_json::{Value, json};
 
 use crate::acp::{self, Acp, AcpError, Incoming};
-use crate::agents::{Forked, Point, SteerCommand, TaskUpdate};
+use crate::agents::{Forked, ONLY_READ, Point, SteerCommand, TaskUpdate, compact_note};
 use crate::mcp::{self, ThreadServer, thread_tool};
 use crate::parts::{TurnEvent, one_line, tool_part, truncate_output};
 
@@ -26,24 +23,8 @@ use crate::parts::{TurnEvent, one_line, tool_part, truncate_output};
 const OPEN_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long an interrupted turn gets to end.
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long `agy models` and `agy usage` may take: about two seconds, unless the network hangs.
-const ASK_TIMEOUT: Duration = Duration::from_secs(20);
 /// How much of what a call wants to do its approval shows. Its start: what's cut is said.
 const APPROVAL_LIMIT: usize = 64 * 1024;
-
-/// The `agy` to run: `$JARVIS_AGY_BIN`, or the one on the `PATH`.
-fn program() -> OsString {
-    std::env::var_os("JARVIS_AGY_BIN").unwrap_or_else(|| "agy".into())
-}
-
-/// A client for the user's own `agy`.
-pub(crate) fn client() -> Acp {
-    Acp::new(|| {
-        let mut command = Command::new(program());
-        command.args(["acp", "--stdio"]);
-        command
-    })
-}
 
 /// What jarvisd gives every session it opens.
 #[derive(Clone)]
@@ -118,16 +99,37 @@ impl Conversation {
         Ok((session, new))
     }
 
+    /// Opens `session`, which must still be there, with the thread's settings.
+    async fn reopen(&self, session: &str) -> Result<(), String> {
+        let opened = self.acp.open(Some(session), self.params(true)).await;
+        opened.map_err(|err| err.to_string())?;
+        self.configure(session).await
+    }
+
     async fn configure(&self, session: &str) -> Result<(), String> {
         let configured = self.acp.configure(session, &self.model, self.effort.id());
         configured.await.map_err(|err| err.to_string())
     }
 }
 
+/// Waits for `opened` session, but not forever.
+async fn in_time<T>(opened: impl Future<Output = Result<T, String>>) -> Result<T, String> {
+    let opened = nanocode_executor::timeout(OPEN_TIMEOUT, opened).await;
+    opened.map_err(|_| "Antigravity (`agy`) doesn't answer".to_owned())?
+}
+
+/// Resolves once it's `by`; never without one.
+async fn passed(by: Option<Instant>) {
+    match by {
+        Some(by) => nanocode_executor::sleep_until(by).await,
+        None => std::future::pending().await,
+    }
+}
+
 impl AntigravityTurn {
     pub(crate) async fn run(mut self, send: impl Fn(TaskUpdate)) {
-        let mut last = None;
-        let (outcome, interrupted) = match self.turn(&send, &mut last).await {
+        let mut feed = Feed::default();
+        let (outcome, interrupted) = match self.turn(&send, &mut feed).await {
             Ok(interrupted) => (Ok(String::new()), interrupted),
             Err(message) => (Err(message), false),
         };
@@ -135,21 +137,14 @@ impl AntigravityTurn {
             bound: None,
             outcome,
             interrupted,
-            checkpoint: last.map(Point::Antigravity),
+            checkpoint: feed.last.map(Point::Antigravity),
         });
     }
 
-    /// Runs the turn, and returns whether it was interrupted. `last` becomes the id of its last
-    /// message.
-    async fn turn(
-        &mut self,
-        send: &impl Fn(TaskUpdate),
-        last: &mut Option<String>,
-    ) -> Result<bool, String> {
+    /// Runs the turn, and returns whether it was interrupted.
+    async fn turn(&mut self, send: &impl Fn(TaskUpdate), feed: &mut Feed) -> Result<bool, String> {
         let acp = self.conversation.acp.clone();
-        let opening = nanocode_executor::timeout(OPEN_TIMEOUT, self.conversation.open(send)).await;
-        let (session, new) =
-            opening.map_err(|_| "Antigravity (`agy`) doesn't answer".to_owned())??;
+        let (session, new) = in_time(self.conversation.open(send)).await?;
         match self.cancel.try_recv() {
             Err(oneshot::error::TryRecvError::Empty) => {}
             // Interrupted while the session opened: there's nothing to stop yet.
@@ -161,9 +156,9 @@ impl AntigravityTurn {
         }
 
         let mut incoming = acp.listen(&session);
-        let mut feed = Feed::default();
-        let recap = self.recap.take().filter(|_| new);
-        let prompted = acp.prompt(&session, blocks(recap.as_deref(), &self.prompt));
+        let recap = self.recap.as_deref().filter(|_| new).map(text_block);
+        let prompt = recap.into_iter().chain(blocks(&self.prompt)).collect();
+        let prompted = acp.prompt(&session, prompt);
         // The turn's prompt and the steers after it, less the ones `agy` answered.
         let mut prompts = VecDeque::from([Prompted {
             number: prompted.map_err(|err| err.to_string())?,
@@ -175,7 +170,7 @@ impl AntigravityTurn {
         let reply = loop {
             if feed.takes_steers() {
                 for (id, prompt) in held.drain(..) {
-                    match acp.prompt(&session, blocks(None, &prompt)) {
+                    match acp.prompt(&session, blocks(&prompt).into()) {
                         Ok(number) => {
                             accepted.insert(id.clone());
                             prompts.push_back(Prompted {
@@ -193,12 +188,7 @@ impl AntigravityTurn {
                     let (number, reply) = match message {
                         Some(Incoming::Answer { prompt, reply }) => (prompt, reply),
                         Some(message) => {
-                            if let Incoming::Update(update) = &message
-                                && let Some(id) = update.get("messageId").and_then(Value::as_str)
-                            {
-                                *last = Some(id.to_owned());
-                            }
-                            self.receive(message, &mut feed, send);
+                            self.receive(message, feed, send);
                             continue;
                         }
                         // jarvisd ended the process.
@@ -220,12 +210,12 @@ impl AntigravityTurn {
                             "Could not steer the turn ({err}): the message runs after it"
                         )));
                         send(TaskUpdate::SteerRefused(id.clone()));
-                    } else if !feed.stopping {
+                    } else if !feed.stopping() {
                         let next = prompts.get_mut(at).and_then(|prompt| prompt.steer.take());
                         answered.into_iter().chain(next).for_each(|id| feed.taken(id));
                     }
                 }
-                Some(command) = self.steers.recv(), if !feed.stopping => match command {
+                Some(command) = self.steers.recv(), if !feed.stopping() => match command {
                     SteerCommand::Send { id, prompt } => held.push_back((id, prompt)),
                     SteerCommand::Withdraw(id) => {
                         held.retain(|(steer, _)| *steer != id);
@@ -240,8 +230,7 @@ impl AntigravityTurn {
                     }
                 },
                 // `Ok` is an interrupt; an error means the thread was closed.
-                stop = &mut self.cancel, if !feed.stopping => {
-                    feed.stopping = true;
+                stop = &mut self.cancel, if !feed.stopping() => {
                     if stop.is_err() {
                         acp.close(&session);
                         return Ok(true);
@@ -250,21 +239,16 @@ impl AntigravityTurn {
                     for (_, (id, _)) in feed.asked.drain() {
                         acp.respond(&id, acp::withdrawn());
                     }
-                    feed.stop_by = Some(Box::pin(nanocode_executor::sleep(STOP_TIMEOUT)));
+                    feed.stop_by = Some(Instant::now() + STOP_TIMEOUT);
                 }
-                () = async {
-                    match &mut feed.stop_by {
-                        Some(by) => by.await,
-                        None => std::future::pending().await,
-                    }
-                } => break None,
+                () = passed(feed.stop_by) => break None,
             }
         };
         // `agy` has the ones the turn ended without getting to.
         for (id, _) in feed.steers.drain(..) {
             send(TaskUpdate::Event(TurnEvent::Steered(id)));
         }
-        if feed.stopping {
+        if feed.stopping() {
             return Ok(true);
         }
         // Only a turn that was told to stop isn't waited for.
@@ -311,7 +295,7 @@ impl AntigravityTurn {
                 feed.resuming.insert(call.to_owned());
                 self.conversation.acp.respond(&id, acp::allowed(&request));
             }
-            Incoming::Permission { id, .. } if feed.stopping => {
+            Incoming::Permission { id, .. } if feed.stopping() => {
                 self.conversation.acp.respond(&id, acp::withdrawn());
             }
             Incoming::Permission { id, request } => {
@@ -329,29 +313,32 @@ struct Prompted {
     steer: Option<String>,
 }
 
-/// `prompt` as ACP's content blocks, after a `recap` of what the thread said before.
-fn blocks(recap: Option<&str>, prompt: &Prompt) -> Value {
+/// `text` as one of ACP's content blocks.
+fn text_block(text: &str) -> Value {
+    json!({"type": "text", "text": text})
+}
+
+/// `prompt` as ACP's content blocks.
+fn blocks(prompt: &Prompt) -> Vec<Value> {
     use nanocode::backend::PromptInput;
-    let text = |text: &str| json!({"type": "text", "text": text});
-    let recap = recap.map(text);
     let items = match &prompt.instruction {
-        PromptInput::Text(said) => return recap.into_iter().chain([text(said)]).collect(),
+        PromptInput::Text(said) => return vec![text_block(said)],
         PromptInput::Content(items) => items,
     };
     let blocks = items.iter().filter_map(|item| match item {
-        UserInput::Text { text: said } => Some(text(said)),
+        UserInput::Text { text } => Some(text_block(text)),
         UserInput::LocalImage { path, .. } => Some(match std::fs::read(path) {
             Ok(bytes) => json!({
                 "type": "image",
                 "mimeType": image_mime(&bytes).unwrap_or("image/png"),
                 "data": b64::encode(&bytes),
             }),
-            Err(err) => text(&format!("[an image could not be read: {err}]")),
+            Err(err) => text_block(&format!("[an image could not be read: {err}]")),
         }),
         // JARVIS sends nothing else.
         _ => None,
     });
-    recap.into_iter().chain(blocks).collect()
+    blocks.collect()
 }
 
 /// Forks a thread's conversation into a new session, as its own task.
@@ -369,11 +356,9 @@ impl AntigravityFork {
             let session = of.session.as_deref().ok_or("it has none yet")?;
             // A fork has the instructions already.
             let fork = of.acp.fork(session, self.after.as_deref(), of.params(true));
-            let fork = nanocode_executor::timeout(OPEN_TIMEOUT, fork).await;
-            let fork = fork.map_err(|_| "`agy` doesn't answer")?;
-            fork.map_err(|err| err.to_string())
+            fork.await.map_err(|err| err.to_string())
         };
-        let fork = forked.await.map(Forked::Antigravity);
+        let fork = in_time(forked).await.map(Forked::Antigravity);
         send(TaskUpdate::ForkFinished {
             source: None,
             fork: fork.map_err(|err| format!("Could not fork Antigravity's conversation: {err}")),
@@ -405,24 +390,12 @@ impl AntigravityCompact {
 
     /// Returns whether it got to the end, rather than being stopped.
     async fn compact(&mut self) -> Result<bool, String> {
-        let of = &self.conversation;
-        let session = of.session.clone().ok_or("it has none yet")?;
-        let opening = async {
-            let opened = of.acp.open(Some(&session), of.params(true)).await;
-            opened.map_err(|err| err.to_string())?;
-            of.configure(&session).await
-        };
-        let opened = nanocode_executor::timeout(OPEN_TIMEOUT, opening).await;
-        opened.map_err(|_| "Antigravity (`agy`) doesn't answer".to_owned())??;
+        let session = self.conversation.session.clone().ok_or("it has none yet")?;
+        in_time(self.conversation.reopen(&session)).await?;
         // What follows `/compact` is a prompt for after it, so what the user asks of the
         // summary goes ahead of it, out of their sight.
         if let Some(instructions) = &self.instructions {
-            let note = format!(
-                "I'm having this conversation compacted right after this message: a summary will \
-                 replace everything so far. When writing that summary, follow these instructions \
-                 of mine, also where they go against its usual form:\n\n{instructions}\n\nFor \
-                 now, use no tools and answer only \"OK\"."
-            );
+            let note = compact_note(Some(instructions)) + ONLY_READ;
             if !self.prompt(&session, &note).await? {
                 return Ok(false);
             }
@@ -434,7 +407,7 @@ impl AntigravityCompact {
     async fn prompt(&mut self, session: &str, text: &str) -> Result<bool, String> {
         let acp = &self.conversation.acp;
         let mut incoming = acp.listen(session);
-        let sent = acp.prompt(session, json!([{"type": "text", "text": text}]));
+        let sent = acp.prompt(session, json!([text_block(text)]));
         sent.map_err(|err| err.to_string())?;
         let mut stop_by = None;
         loop {
@@ -458,14 +431,9 @@ impl AntigravityCompact {
                         return Ok(false);
                     }
                     acp.cancel(session);
-                    stop_by = Some(Box::pin(nanocode_executor::sleep(STOP_TIMEOUT)));
+                    stop_by = Some(Instant::now() + STOP_TIMEOUT);
                 }
-                () = async {
-                    match &mut stop_by {
-                        Some(by) => by.await,
-                        None => std::future::pending().await,
-                    }
-                } => return Ok(false),
+                () = passed(stop_by) => return Ok(false),
             }
         }
     }
@@ -492,10 +460,10 @@ struct Feed {
     steers: Vec<(String, usize)>,
     /// The size of the context window, as last reported.
     window: usize,
-    /// The turn was told to stop.
-    stopping: bool,
-    /// When to stop waiting for it to.
-    stop_by: Option<std::pin::Pin<Box<nanocode_executor::Sleep>>>,
+    /// The id of the last message, which the session can be forked after.
+    last: Option<String>,
+    /// Set once the turn was told to stop: when to stop waiting for it to.
+    stop_by: Option<Instant>,
 }
 
 fn str_at<'a>(value: &'a Value, pointer: &str) -> &'a str {
@@ -504,11 +472,16 @@ fn str_at<'a>(value: &'a Value, pointer: &str) -> &'a str {
 }
 
 impl Feed {
+    /// Whether the turn was told to stop.
+    fn stopping(&self) -> bool {
+        self.stop_by.is_some()
+    }
+
     /// Whether the turn can be steered now. `agy` refuses that while a call waits for
     /// approval, until it runs. A declined call ends the turn: the daemon runs the steers left
     /// after it.
     fn takes_steers(&self) -> bool {
-        !self.stopping
+        !self.stopping()
             && self.asked.is_empty()
             && self.resuming.is_empty()
             && self.declined.is_empty()
@@ -543,6 +516,9 @@ impl Feed {
 
     fn event(&mut self, update: &Value) -> Option<TurnEvent> {
         let text = || Some(str_at(update, "/content/text").to_owned()).filter(|t| !t.is_empty());
+        if let Some(id) = update.get("messageId").and_then(Value::as_str) {
+            self.last = Some(id.to_owned());
+        }
         let kind = str_at(update, "/sessionUpdate");
         self.speaking |= matches!(kind, "agent_message_chunk" | "agent_thought_chunk");
         Some(match kind {
@@ -579,7 +555,7 @@ impl Feed {
             "completed" if exit.unwrap_or(0) == 0 => ToolState::Completed,
             "failed" if self.declined.contains(&call_id) => ToolState::Declined,
             // Declining one of several calls ends the turn, and the others with it.
-            "failed" if self.stopping || self.asked.contains_key(&call_id) => ToolState::Stopped,
+            "failed" if self.stopping() || self.asked.contains_key(&call_id) => ToolState::Stopped,
             "completed" | "failed" => ToolState::Failed,
             _ => return None,
         };
@@ -759,140 +735,6 @@ fn tool_output(update: &Value, state: ToolState) -> String {
         None if text.contains("No output from the command.") => String::new(),
         None => text,
     }
-}
-
-/// What `agy` prints when it's asked with `args`, and whether that went well; `None` when it
-/// isn't installed. Waits for the network: about two seconds.
-fn ask(args: &[&str]) -> Result<Option<(bool, String, String)>, String> {
-    let mut command = Command::new(program());
-    command
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(acp::not_started(&err)),
-    };
-    let deadline = Instant::now() + ASK_TIMEOUT;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Ok(None) | Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("`agy {}` doesn't answer", args[0]));
-            }
-        }
-    };
-    // Far less than a pipe holds, so `agy` never waited for it to be read.
-    let read = |pipe: Option<&mut dyn Read>| {
-        let mut text = String::new();
-        if let Some(pipe) = pipe {
-            let _ = pipe.read_to_string(&mut text);
-        }
-        text
-    };
-    let said = read(child.stdout.as_mut().map(|pipe| pipe as &mut dyn Read));
-    let errors = read(child.stderr.as_mut().map(|pipe| pipe as &mut dyn Read));
-    Ok(Some((status.success(), said, errors)))
-}
-
-/// The last thing `agy` printed, or `otherwise`: why it failed.
-fn last_line(said: &str, errors: &str, otherwise: &str) -> String {
-    let mut lines = said.lines().chain(errors.lines()).rev();
-    let last = lines.find(|line| !line.trim().is_empty());
-    last.unwrap_or(otherwise).trim().to_owned()
-}
-
-/// The models `agy` offers, as `agy models` lists them; none when it isn't installed.
-pub(crate) fn fetch_models() -> Result<Vec<ModelEntry>, String> {
-    let Some((ok, listed, errors)) = ask(&["models"])? else {
-        return Ok(Vec::new());
-    };
-    let models = parse_models(&listed);
-    if ok && !models.is_empty() {
-        return Ok(models);
-    }
-    Err(last_line(&listed, &errors, "`agy models` lists none"))
-}
-
-/// What `agy usage --json` says about the subscription's limits.
-pub(crate) fn fetch_usage() -> Result<Value, String> {
-    let Some((ok, said, errors)) = ask(&["usage", "--json"])? else {
-        return Err("`agy` isn't installed".to_owned());
-    };
-    let usage = serde_json::from_str(&said).ok().filter(|_| ok);
-    usage.ok_or_else(|| last_line(&said, &errors, "`agy usage` says nothing"))
-}
-
-/// Reads `agy models`: a line per model and effort, `gemini-4-neon-high<TAB>Gemini Neon (High)`.
-fn parse_models(listed: &str) -> Vec<ModelEntry> {
-    let mut models: Vec<ModelEntry> = Vec::new();
-    for (id, name) in listed.lines().filter_map(|line| line.split_once('\t')) {
-        let (id, name) = (id.trim(), name.trim());
-        let split = id.rsplit_once('-').and_then(|(model, effort)| {
-            let effort = EffortLevel::from_id(effort)?;
-            let name = name.rsplit_once(" (").map_or(name, |(name, _)| name);
-            Some((model, name, Some(effort)))
-        });
-        let (id, name, effort) = split.unwrap_or((id, name, None));
-        let at = models.iter().position(|m| m.id == id).unwrap_or_else(|| {
-            models.push(ModelEntry {
-                harness: HarnessKind::Antigravity,
-                id: id.to_owned(),
-                name: name.to_owned(),
-                detail: String::new(),
-                // `agy` only tells once a session runs.
-                context_window: 0,
-                efforts: Vec::new(),
-                default_effort: EffortLevel::Medium,
-            });
-            models.len() - 1
-        });
-        models[at].efforts.extend(effort);
-    }
-    for model in &mut models {
-        model
-            .efforts
-            .sort_by_key(|e| EffortLevel::ALL.iter().position(|all| all == e));
-        if model.efforts.is_empty() {
-            "fixed thinking".clone_into(&mut model.detail);
-            model.efforts.push(model.default_effort);
-            continue;
-        }
-        let ids: Vec<_> = model.efforts.iter().map(|e| e.id()).collect();
-        model.detail = format!("thinking {}", ids.join("/"));
-        // `agy`'s own defaults.
-        let default = if model.id.starts_with("claude") {
-            EffortLevel::Medium
-        } else {
-            EffortLevel::High
-        };
-        model.default_effort = if model.efforts.contains(&default) {
-            default
-        } else {
-            model.efforts[0]
-        };
-    }
-    models
-}
-
-/// The models kept at `path` by [`save_models`]; none if there are none to read.
-pub(crate) fn load_models(path: &Path) -> Vec<ModelEntry> {
-    let bytes = std::fs::read(path).unwrap_or_default();
-    serde_json::from_slice(&bytes).unwrap_or_default()
-}
-
-/// Keeps `models` at `path`, to show at once the next time jarvisd starts.
-pub(crate) fn save_models(path: &Path, models: &[ModelEntry]) -> std::io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, serde_json::to_vec(models)?)?;
-    std::fs::rename(tmp, path)
 }
 
 #[cfg(test)]
@@ -1369,7 +1211,7 @@ mod tests {
                 detail,
             },
         ]);
-        let sent = blocks(None, &prompt);
+        let sent = blocks(&prompt);
         assert_eq!(sent[0], json!({"type": "text", "text": said}));
         let image = json!({"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo="});
         assert_eq!(sent[1], image);
@@ -1379,7 +1221,7 @@ mod tests {
         acp.shut_down();
 
         std::fs::remove_file(path).unwrap();
-        let sent = blocks(None, &prompt);
+        let sent = blocks(&prompt);
         assert!(sent[1]["text"].as_str().unwrap().contains("not be read"));
     }
 
@@ -1574,7 +1416,7 @@ mod tests {
         let error = run(&acp, None, "Hi").outcome.unwrap_err();
         assert!(error.contains("agy login"), "{error}");
         acp.shut_down();
-        let missing = Acp::new(|| Command::new("/nonexistent/agy"));
+        let missing = Acp::new(|| std::process::Command::new("/nonexistent/agy"));
         let error = run(&missing, None, "Hi").outcome.unwrap_err();
         assert!(error.contains("JARVIS_AGY_BIN"), "{error}");
     }
@@ -1616,57 +1458,5 @@ mod tests {
             Some(TurnEvent::ToolResult { state: ToolState::Failed, output: Some(out), .. })
                 if out == "fatal: no"
         ));
-    }
-
-    #[test]
-    fn models_come_with_their_efforts() {
-        let listed = "Fetching available models...\n\
-            gemini-4-neon-high\tGemini Neon (High)\n\
-            gemini-4-neon-xhigh\tGemini Neon (XHigh)\n\
-            gemini-4-neon-low\tGemini Neon (Low)\n\
-            gemini-pro-orchestrator-neon\tOrchestrator (Neon)\n\
-            claude-opus-5-5-low\tClaude Opus 5.5 (Low)\n\
-            claude-opus-5-5-medium\tClaude Opus 5.5 (Medium)\n";
-        use EffortLevel::{High, Low, Medium, Xhigh};
-        let models = parse_models(listed);
-        let shown: Vec<_> = models
-            .iter()
-            .map(|m| {
-                (
-                    m.id.as_str(),
-                    m.name.as_str(),
-                    m.efforts.as_slice(),
-                    m.default_effort,
-                )
-            })
-            .collect();
-        assert_eq!(
-            shown,
-            [
-                (
-                    "gemini-4-neon",
-                    "Gemini Neon",
-                    &[Low, High, Xhigh][..],
-                    High
-                ),
-                (
-                    "gemini-pro-orchestrator-neon",
-                    "Orchestrator (Neon)",
-                    &[Medium][..],
-                    Medium
-                ),
-                (
-                    "claude-opus-5-5",
-                    "Claude Opus 5.5",
-                    &[Low, Medium][..],
-                    Medium
-                ),
-            ]
-        );
-        let path = std::env::temp_dir().join(format!("jarvisd-models-{}.json", new_id()));
-        assert!(load_models(&path).is_empty());
-        save_models(&path, &models).unwrap();
-        assert_eq!(load_models(&path), models);
-        std::fs::remove_file(path).unwrap();
     }
 }
