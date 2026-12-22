@@ -16,15 +16,18 @@ use nanocode::codex_tools::{Tool, ToolContext, ToolInput, ToolOutput, ToolResult
 use nanocode::tool_contract::ToolDefinition;
 use nanocode_sync::oneshot;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 
 pub(crate) const LIST: &str = "list_threads";
 pub(crate) const READ: &str = "read_thread";
 pub(crate) const MESSAGE: &str = "message_thread";
+pub(crate) const TOOLS: [&str; 3] = [LIST, READ, MESSAGE];
 
 /// How many messages threads may pass on in a row, each prompted by the last, before the user
 /// has to step in: it stops two agents from answering each other forever.
 pub(crate) const MAX_HOPS: u32 = 10;
+/// The answer to a call the daemon stops before answering.
+pub(crate) const STOPPING: &str = "JARVIS is shutting down";
 /// The most text `read_thread` returns, in bytes.
 const READ_LIMIT: usize = 20_000;
 /// The longest message `message_thread` takes, in bytes.
@@ -36,10 +39,39 @@ pub(crate) enum Call {
     Message { id: String, text: String },
 }
 
+impl Call {
+    /// The call of `tool` with `arguments`.
+    pub(crate) fn parse(tool: &str, arguments: Value) -> Result<Self, String> {
+        #[derive(Deserialize)]
+        struct Read {
+            thread_id: String,
+            before: Option<usize>,
+        }
+        #[derive(Deserialize)]
+        struct Message {
+            thread_id: String,
+            message: String,
+        }
+        let call = match tool {
+            LIST => Ok(Self::List),
+            READ => serde_json::from_value(arguments).map(|Read { thread_id, before }| {
+                let id = thread_id;
+                Self::Read { id, before }
+            }),
+            MESSAGE => serde_json::from_value(arguments).map(|Message { thread_id, message }| {
+                let (id, text) = (thread_id, message);
+                Self::Message { id, text }
+            }),
+            _ => return Err(format!("There is no tool `{tool}`")),
+        };
+        call.map_err(|err| err.to_string())
+    }
+}
+
 /// A tool call for the daemon to answer.
 pub(crate) struct Request {
-    /// The session of the thread whose agent (or subagent) called.
-    pub(crate) root: String,
+    /// The thread whose agent (or subagent) called: its id, or the id of its session.
+    pub(crate) caller: String,
     pub(crate) call: Call,
     pub(crate) reply: oneshot::Sender<Result<String, String>>,
 }
@@ -52,7 +84,7 @@ pub(crate) struct ThreadTools(pub(crate) Requests);
 
 impl DynamicToolProvider for ThreadTools {
     fn direct_tools(&self) -> Vec<Arc<dyn Tool>> {
-        [LIST, READ, MESSAGE]
+        TOOLS
             .map(|name| {
                 Arc::new(ThreadTool {
                     name,
@@ -68,85 +100,63 @@ struct ThreadTool {
     requests: Requests,
 }
 
-impl ThreadTool {
-    fn call(&self, input: &ToolInput) -> Result<Call, String> {
-        #[derive(Deserialize)]
-        struct Read {
-            thread_id: String,
-            before: Option<usize>,
-        }
-        #[derive(Deserialize)]
-        struct Message {
-            thread_id: String,
-            message: String,
-        }
-        let call = match self.name {
-            READ => input.decode_json().map(|Read { thread_id, before }| {
-                let id = thread_id;
-                Call::Read { id, before }
+/// What agents are told about tool `name`: what it does, and the arguments it takes.
+pub(crate) fn describe_tool(name: &str) -> (&'static str, Value) {
+    let thread_id = json!({
+        "type": "string",
+        "description": "The thread's id, from list_threads or a `(thread:<id>)` reference."
+    });
+    match name {
+        LIST => (
+            "Lists the other threads in this workspace: conversations the user has with \
+             other agents, each with its id, title, model, whether it is busy, and when it \
+             was last active.",
+            json!({"type": "object", "properties": {}, "additionalProperties": false}),
+        ),
+        READ => (
+            "Reads another thread of this workspace: its latest messages, with tool calls as \
+             one line each. Long threads come in parts, latest first: pass `before` to read \
+             further back.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "thread_id": thread_id,
+                    "before": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Only messages numbered lower than this."
+                    }
+                },
+                "required": ["thread_id"],
+                "additionalProperties": false
             }),
-            MESSAGE => input.decode_json().map(|Message { thread_id, message }| {
-                let (id, text) = (thread_id, message);
-                Call::Message { id, text }
+        ),
+        _ => (
+            "Sends a message to another thread's agent, which sees it comes from this \
+             thread. An idle agent starts working on it at once and a busy one reads it at \
+             its next step, so use it when the user asks for it or the work needs it, and \
+             read the thread instead when that answers your question. It returns once the \
+             message is delivered, without an answer. If you ask for one, it comes later as \
+             a message to this thread, which starts a new turn when you're idle: finish your \
+             turn rather than waiting or polling. The other agent is told which thread \
+             this is and how to answer, so leave that out, but it doesn't see this \
+             conversation, so include what it needs to know.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "thread_id": thread_id,
+                    "message": {"type": "string", "minLength": 1}
+                },
+                "required": ["thread_id", "message"],
+                "additionalProperties": false
             }),
-            _ => Ok(Call::List),
-        };
-        call.map_err(|err| err.to_string())
+        ),
     }
 }
 
 impl Tool for ThreadTool {
     fn definition(&self) -> ToolDefinition {
-        let thread_id = json!({
-            "type": "string",
-            "description": "The thread's id, from list_threads or a `(thread:<id>)` reference."
-        });
-        let (description, parameters) = match self.name {
-            LIST => (
-                "Lists the other threads in this workspace: conversations the user has with \
-                 other agents, each with its id, title, model, whether it is busy, and when it \
-                 was last active.",
-                json!({"type": "object", "properties": {}, "additionalProperties": false}),
-            ),
-            READ => (
-                "Reads another thread of this workspace: its latest messages, with tool calls as \
-                 one line each. Long threads come in parts, latest first: pass `before` to read \
-                 further back.",
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "thread_id": thread_id,
-                        "before": {
-                            "type": "integer",
-                            "minimum": 1,
-                            "description": "Only messages numbered lower than this."
-                        }
-                    },
-                    "required": ["thread_id"],
-                    "additionalProperties": false
-                }),
-            ),
-            _ => (
-                "Sends a message to another thread's agent, which sees it comes from this \
-                 thread. An idle agent starts working on it at once and a busy one reads it at \
-                 its next step, so use it when the user asks for it or the work needs it, and \
-                 read the thread instead when that answers your question. It returns once the \
-                 message is delivered, without an answer. If you ask for one, it comes later as \
-                 a message to this thread, which starts a new turn when you're idle: finish your \
-                 turn rather than waiting or polling. The other agent is told which thread \
-                 this is and how to answer, so leave that out, but it doesn't see this \
-                 conversation, so include what it needs to know.",
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "thread_id": thread_id,
-                        "message": {"type": "string", "minLength": 1}
-                    },
-                    "required": ["thread_id", "message"],
-                    "additionalProperties": false
-                }),
-            ),
-        };
+        let (description, parameters) = describe_tool(self.name);
         ToolDefinition::function(self.name, description, parameters)
     }
 
@@ -164,15 +174,23 @@ impl Tool for ThreadTool {
         'life1: 'async_trait,
         Self: 'async_trait,
     {
-        let root = context.root_session_id().to_owned();
+        let caller = context.root_session_id().to_owned();
         Box::pin(async move {
-            let answer = match self.call(&input) {
+            // Without arguments, some models send none at all.
+            let arguments = match self.name {
+                LIST => Ok(Value::Null),
+                _ => input.decode_json().map_err(|err| err.to_string()),
+            };
+            let call = arguments.and_then(|arguments| Call::parse(self.name, arguments));
+            let answer = match call {
                 Ok(call) => {
                     let (reply, answer) = oneshot::channel();
-                    (self.requests)(Request { root, call, reply });
-                    answer
-                        .await
-                        .unwrap_or_else(|_| Err("JARVIS is shutting down".to_owned()))
+                    (self.requests)(Request {
+                        caller,
+                        call,
+                        reply,
+                    });
+                    answer.await.unwrap_or_else(|_| Err(STOPPING.to_owned()))
                 }
                 Err(err) => Err(err),
             };

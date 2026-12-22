@@ -158,14 +158,24 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// A rejection of permission request `request`.
 pub(crate) fn declined(request: &Value) -> Value {
-    let reject = request
+    answered(request, "reject_once")
+}
+
+/// Permission for what `request` asks, this once.
+pub(crate) fn allowed(request: &Value) -> Value {
+    answered(request, "allow_once")
+}
+
+/// The answer that picks `request`'s option of `kind`.
+fn answered(request: &Value, kind: &str) -> Value {
+    let option = request
         .get("options")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .find(|o| o.get("kind").and_then(Value::as_str) == Some("reject_once"))
+        .find(|o| o.get("kind").and_then(Value::as_str) == Some(kind))
         .and_then(|o| o.get("optionId"));
-    match reject {
+    match option {
         Some(option) => json!({"outcome": {"outcome": "selected", "optionId": option}}),
         None => json!({"outcome": {"outcome": "cancelled"}}),
     }

@@ -32,6 +32,7 @@ use agents::{
 use clients::{Client, ClientId, Clients, spawn_client_io};
 use files::FileIndex;
 use forks::{ForkStore, Kept};
+use mcp::ThreadServer;
 use models::{default_model, model_entry, model_name, model_selection};
 use parts::{TurnEvent, apply_event, finish_message, replay_id, replay_steered};
 use registry::{Registry, RegistryWriter, ThreadEntry, ThreadSettings};
@@ -45,6 +46,7 @@ mod clients;
 mod extract;
 mod files;
 mod forks;
+mod mcp;
 #[cfg(test)]
 mod mock_agy;
 mod models;
@@ -56,6 +58,7 @@ mod threads;
 mod usage;
 mod web_search;
 
+pub use mcp::serve_thread_tools;
 pub use models::build_model_catalog;
 
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -959,8 +962,9 @@ impl DaemonState {
             }
             Inbox::Woke(session) => self.follow_turn(&session),
             Inbox::Subagent(report) => self.subagent_news(report),
-            Inbox::Threads(threads::Request { root, call, reply }) => {
-                let _ = reply.send(self.thread_call(&root, call));
+            Inbox::Threads(request) => {
+                let answer = self.thread_call(&request.caller, request.call);
+                let _ = request.reply.send(answer);
             }
             Inbox::Sessions(sessions) => self.add_sessions(sessions),
             Inbox::History {
@@ -1417,17 +1421,17 @@ impl DaemonState {
         self.broadcast_queue(idx);
     }
 
-    /// Answers a call the agent of the thread in session `root` made to list, read or message
-    /// the other threads of its workspace.
+    /// Answers a call the agent of the thread `caller` names (see [`threads::Request`]) made to
+    /// list, read or message the other threads of its workspace.
     fn thread_call(
         &mut self,
-        root: &str,
+        caller: &str,
         call: threads::Call,
     ) -> std::result::Result<String, String> {
         let caller = self
             .threads
             .iter()
-            .position(|t| t.sessions.iter().any(|s| s == root))
+            .position(|t| t.snapshot.id == caller || t.sessions.iter().any(|s| s == caller))
             .ok_or("This thread was closed")?;
         let from = &self.threads[caller].snapshot;
         let (id, call) = match call {
@@ -1456,7 +1460,8 @@ impl DaemonState {
         let text = match call {
             Ok(before) => {
                 let thread = &self.threads[idx];
-                if thread.snapshot.messages.is_empty() && !thread.sessions.is_empty() {
+                let loading = thread.history_pending || !thread.sessions.is_empty();
+                if thread.snapshot.messages.is_empty() && loading {
                     return Err("Its history is still loading: try again in a moment".to_owned());
                 }
                 return Ok(threads::read(&thread.snapshot, before));
@@ -1467,7 +1472,7 @@ impl DaemonState {
             return Err(error);
         }
         if self.shutdown != Shutdown::Running {
-            return Err("JARVIS is shutting down".to_owned());
+            return Err(threads::STOPPING.to_owned());
         }
         let hops = self.threads[caller].hops + 1;
         if hops > threads::MAX_HOPS {
@@ -2359,6 +2364,7 @@ impl DaemonState {
         let turn = AntigravityTurn {
             acp,
             setup,
+            thread: thread.snapshot.id.clone(),
             session: thread.antigravity.clone(),
             workspace: thread.workspace(),
             model: thread.snapshot.model.clone(),
@@ -2931,11 +2937,17 @@ pub fn run_daemon(addr: &str, home: PathBuf) -> Result<()> {
         let forks = ForkStore::new(home.join("forks"));
         let (subagent_inbox, thread_inbox) = (inbox_tx.clone(), inbox_tx.clone());
         let shown = home.join("shown");
+        let thread_calls: threads::Requests = std::sync::Arc::new(move |call| {
+            drop(thread_inbox.send(Inbox::Threads(call)));
+        });
+        let thread_server = ThreadServer::start(std::sync::Arc::clone(&thread_calls))
+            .inspect_err(|err| eprintln!("jarvisd: Antigravity gets no thread tools: {err}"));
         let acp = antigravity::client();
         let antigravity = Some(Antigravity {
             acp: acp.clone(),
             setup: Setup {
                 instructions: surface_instructions(&shown).into(),
+                threads: thread_server.ok(),
             },
             cache: home.join("antigravity.json"),
             fetch: Fetch::default(),
@@ -2956,9 +2968,7 @@ pub fn run_daemon(addr: &str, home: PathBuf) -> Result<()> {
                         std::sync::Arc::new(move |news| {
                             drop(subagent_inbox.send(Inbox::Subagent(news)));
                         }),
-                        std::sync::Arc::new(move |call| {
-                            drop(thread_inbox.send(Inbox::Threads(call)));
-                        }),
+                        thread_calls,
                     )),
                     forks,
                     catalog: Some(catalog),
@@ -3379,6 +3389,7 @@ mod tests {
             acp: mock_agy::acp(&["config"]),
             setup: Setup {
                 instructions: "".into(),
+                threads: None,
             },
             cache: home.join("antigravity.json"),
             fetch: Fetch::default(),
@@ -4057,6 +4068,8 @@ mod tests {
             text: "Done?".to_owned(),
         };
         assert!(state.thread_call("asker", message(&asker)).is_err());
+        // Antigravity's agents call by their thread's id.
+        assert_eq!(state.thread_call(&asker, threads::Call::List), Ok(list));
         assert!(state.thread_call("nobody", threads::Call::List).is_err());
 
         // A busy thread gets it as a steer from the asker, whose agent sees who sent it.

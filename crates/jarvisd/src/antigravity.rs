@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 
 use crate::acp::{self, Acp, AcpError, Incoming};
 use crate::agents::{SteerCommand, TaskUpdate};
+use crate::mcp::{self, ThreadServer, thread_tool};
 use crate::parts::{TurnEvent, one_line, tool_part, truncate_output};
 
 /// How long opening a session may take: about a second, unless `agy` hangs.
@@ -49,18 +50,21 @@ pub(crate) fn client() -> Acp {
 pub(crate) struct Setup {
     /// What agents learn about the app their replies show in.
     pub(crate) instructions: Arc<str>,
+    /// The thread tools; `None` when they couldn't be offered.
+    pub(crate) threads: Option<ThreadServer>,
 }
 
 impl Setup {
-    /// What opens a session for work in `workspace`: a new one, or a `resumed` one, which still
-    /// has its instructions and would add them again.
-    fn params(&self, workspace: &Path, resumed: bool) -> Value {
-        let mut params = json!({"cwd": workspace, "mcpServers": []});
+    /// What opens a session for `thread`'s work in `workspace`: a new one, or a `resumed` one,
+    /// which still has its instructions and would add them again.
+    fn params(&self, thread: &str, workspace: &Path, resumed: bool) -> Value {
+        let servers: Vec<Value> = self.threads.iter().map(|s| s.for_thread(thread)).collect();
+        // Its tools are there from the start, rather than for the agent to look up.
+        let mut meta = json!({"eagerMcpServers": [mcp::server_name(thread)]});
         if !resumed {
-            let prompt = json!({"systemPrompt": {"append": &*self.instructions}});
-            params["_meta"] = json!({"antigravity": prompt});
+            meta["systemPrompt"] = json!({"append": &*self.instructions});
         }
-        params
+        json!({"cwd": workspace, "mcpServers": servers, "_meta": {"antigravity": meta}})
     }
 }
 
@@ -68,6 +72,8 @@ impl Setup {
 pub(crate) struct AntigravityTurn {
     pub(crate) acp: Acp,
     pub(crate) setup: Setup,
+    /// The thread's id.
+    pub(crate) thread: String,
     /// The thread's session, or `None` to start one.
     pub(crate) session: Option<String>,
     pub(crate) workspace: PathBuf,
@@ -215,7 +221,7 @@ impl AntigravityTurn {
 
     /// Opens the thread's session with the turn's settings.
     async fn open(&self, send: &impl Fn(TaskUpdate)) -> Result<String, String> {
-        let params = |resumed| self.setup.params(&self.workspace, resumed);
+        let params = |resumed| self.setup.params(&self.thread, &self.workspace, resumed);
         let session = self.session.as_deref();
         let mut opened = self.acp.open(session, params(session.is_some())).await;
         // Its conversation may have been deleted in `agy`: the thread goes on in a new one.
@@ -244,11 +250,22 @@ impl AntigravityTurn {
                     send(TaskUpdate::Event(TurnEvent::Steered(id)));
                 }
                 if let Some(event) = feed.event(&update) {
+                    let called = matches!(event, TurnEvent::ToolCall(_));
                     send(TaskUpdate::Event(event));
+                    // A call that can't be made comes with its failure.
+                    if called && let Some(result) = feed.tool_result(&update) {
+                        send(TaskUpdate::Event(result));
+                    }
                 }
             }
             // The turn's own (see `turn`).
             Incoming::Answer { .. } => {}
+            // `agy` asks about every MCP tool, these too.
+            Incoming::Permission { id, request }
+                if thread_tool(str_at(&request, "/toolCall/name")).is_some() =>
+            {
+                self.acp.respond(&id, acp::allowed(&request));
+            }
             Incoming::Permission { id, request } => {
                 self.acp.respond(&id, acp::declined(&request));
                 feed.declined(&request);
@@ -416,7 +433,9 @@ impl Feed {
 fn tool_call(call_id: String, update: &Value) -> jarvis_proto::ToolPart {
     let args = update.get("args").or_else(|| update.get("rawInput"));
     let args = args.cloned().unwrap_or_default();
-    let mut part = tool_part(call_id, str_at(update, "/name").to_owned(), &args);
+    let name = str_at(update, "/name");
+    let name = thread_tool(name).unwrap_or(name);
+    let mut part = tool_part(call_id, name.to_owned(), &args);
     if part.kind != ToolKind::Other {
         return part;
     }
@@ -585,6 +604,7 @@ mod tests {
     use super::*;
     use crate::mock_agy;
     use crate::parts::{apply_event, finish_message};
+    use crate::threads;
 
     const LIST: &str = "List the files here, read README.md, change the port in it to 4900, and \
          run `python3 -c 'print(6*7)'`. Then answer in one short sentence.";
@@ -634,6 +654,7 @@ mod tests {
     fn setup() -> Setup {
         Setup {
             instructions: "Replies show in JARVIS.".into(),
+            threads: None,
         }
     }
 
@@ -670,6 +691,7 @@ mod tests {
         let turn = AntigravityTurn {
             acp: acp.clone(),
             setup: setup(),
+            thread: "t-1".into(),
             session: session.map(str::to_owned),
             workspace: "/work/kettle".into(),
             model: "gemini-4-neon".into(),
@@ -859,11 +881,62 @@ mod tests {
     }
 
     #[test]
-    fn sessions_get_the_instructions_once() {
-        let params = |resumed| setup().params(Path::new("/work/kettle"), resumed);
+    fn sessions_get_the_thread_tools_and_once_the_instructions() {
+        let threads = ThreadServer::start(Arc::new(|_| {})).unwrap();
+        let setup = Setup {
+            threads: Some(threads),
+            ..setup()
+        };
+        let params = |resumed| setup.params("t-1", Path::new("/work/kettle"), resumed);
         let append = "/_meta/antigravity/systemPrompt/append";
-        assert!(params(false).pointer(append).is_some());
-        assert!(params(true).pointer(append).is_none());
+        for resumed in [false, true] {
+            let params = params(resumed);
+            let server = &params["mcpServers"][0];
+            assert_eq!(server["args"], json!(["mcp", "t-1"]));
+            let eager = &params["_meta"]["antigravity"]["eagerMcpServers"];
+            assert_eq!(*eager, json!([server["name"]]));
+            assert_eq!(params.pointer(append).is_none(), resumed);
+        }
+        let call = json!({
+            "sessionUpdate": "tool_call", "toolCallId": "a", "kind": "other",
+            "name": "mcp_jarvis_threads_b8f7acaa_message_thread",
+            "args": {"thread_id": "t-2", "message": "Done?", "toolSummary": "Ask"},
+        });
+        let part = tool_call("a".into(), &call);
+        assert_eq!(part.kind, ToolKind::Thread);
+        assert_eq!(
+            (part.subject.as_str(), part.output.as_deref()),
+            ("t-2", Some("Done?"))
+        );
+    }
+
+    #[test]
+    fn agents_may_use_the_thread_tools_without_being_asked() {
+        let acp = mock_agy::acp(&["threads"]);
+        let prompt = "Which app do your replies show in, going by your instructions? Then call \
+             list_threads and tell me the id of this thread, as it says.";
+        let ran = run(&acp, None, prompt);
+        assert_eq!(ran.outcome, Ok(String::new()));
+        let tool = ran.tools()[0];
+        assert_eq!(
+            (tool.tool.as_str(), tool.kind, tool.state),
+            (threads::LIST, ToolKind::Thread, ToolState::Completed)
+        );
+        assert!(ran.reply.content.contains("JARVIS"));
+        acp.shut_down();
+    }
+
+    #[test]
+    fn a_call_that_fails_at_once_says_why() {
+        let acp = mock_agy::acp(&["resume-tools"]);
+        let session = "a828fda6-dba9-4fb4-beef-7e862cf337b9";
+        let prompt = "Call list_threads again: what is this thread's id? Just the id.";
+        let ran = run(&acp, Some(session), prompt);
+        let states: Vec<_> = ran.tools().iter().map(|t| t.state).collect();
+        assert_eq!(states, [ToolState::Failed, ToolState::Completed]);
+        let error = ran.tools()[0].output.as_deref().unwrap();
+        assert!(error.starts_with("unknown tool"), "{error}");
+        acp.shut_down();
     }
 
     #[test]

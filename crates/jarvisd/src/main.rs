@@ -10,6 +10,24 @@ fn main() {
         {
             std::process::exit(i32::from(code != std::process::ExitCode::SUCCESS));
         }
+    }
+
+    // An agent's harness started it for the tools that reach the other threads.
+    let mut arguments = std::env::args().skip(1);
+    if arguments.next().as_deref() == Some("mcp") {
+        let Some(thread) = arguments.next() else {
+            eprintln!("usage: jarvisd mcp <thread id>");
+            std::process::exit(2);
+        };
+        if let Err(err) = jarvisd::serve_thread_tools(&thread) {
+            eprintln!("jarvisd mcp: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    #[cfg(unix)]
+    {
         let chosen = nanocode_psh::shell().map(nanocode_home::shell::choose);
         if !matches!(chosen, Ok(Ok(()))) || nanocode_psh_embedded::embed().is_err() {
             eprintln!("jarvisd: failed to make psh the shell: {chosen:?}");
