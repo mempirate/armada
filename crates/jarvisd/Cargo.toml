@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+ignore.workspace = true
 jarvis-proto.workspace = true
 jiff.workspace = true
 nanocode.workspace = true

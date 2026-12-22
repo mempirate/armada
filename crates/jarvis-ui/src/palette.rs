@@ -341,7 +341,7 @@ const NAV_PAGE: usize = 8;
 
 /// Decodes a list step for a search-backed overlay: arrows, Ctrl+N/P, Page Up/Down, Home/End
 /// (while the query is empty), and Tab / Shift+Tab.
-fn nav_step(ev: &KeyEvent, query_empty: bool) -> Option<NavStep> {
+pub(crate) fn nav_step(ev: &KeyEvent, query_empty: bool) -> Option<NavStep> {
     if ev.key == Key::Tab {
         return Some(if ev.mods.shift {
             NavStep::Up

@@ -28,6 +28,7 @@ use agents::{
     TaskUpdate, TurnJob, close_agent,
 };
 use clients::{Client, ClientId, Clients, spawn_client_io};
+use files::FileIndex;
 use models::{default_model, model_entry, model_name, model_selection};
 use parts::{TurnEvent, apply_event, finish_message, replay_id, replay_steered};
 use registry::{Registry, RegistryWriter, ThreadEntry, ThreadSettings};
@@ -36,6 +37,7 @@ use sessions::{SessionCatalog, StoredSession, group_threads, new_items};
 mod agents;
 mod attachments;
 mod clients;
+mod files;
 mod models;
 mod parts;
 mod registry;
@@ -103,6 +105,8 @@ pub(crate) enum Inbox {
     Request(ClientId, ClientRequest),
     /// A client's `OpenWorkspace` for the path it sent, resolved off the main loop.
     WorkspaceOpened(ClientId, String, std::result::Result<PathBuf, String>),
+    /// The answer to a client's `SearchFiles`, found off the main loop.
+    FilesFound(ClientId, ServerEvent),
     /// A workspace's skills, rescanned.
     Skills(PathBuf, Vec<SkillSummary>),
     /// An update from the task with this id.
@@ -440,6 +444,8 @@ struct DaemonState {
     models: Vec<ModelEntry>,
     /// Workspaces with threads or opened by a client, and their skills.
     workspaces: BTreeMap<PathBuf, Vec<SkillSummary>>,
+    /// The files of the workspace searched last: only one is kept, to bound the memory.
+    files: Option<(PathBuf, std::sync::Arc<FileIndex>)>,
     runtimes: std::result::Result<Runtimes, String>,
     /// Reads threads back from Nanocode's session store.
     catalog: Option<SessionCatalog>,
@@ -482,6 +488,7 @@ impl DaemonState {
         let mut state = Self {
             models: build_model_catalog(),
             workspaces: BTreeMap::new(),
+            files: None,
             runtimes: backend.runtimes,
             catalog: backend.catalog,
             fetch_usage: backend.fetch_usage,
@@ -714,6 +721,7 @@ impl DaemonState {
                 let answer = ServerEvent::WorkspaceOpened { requested, path };
                 self.clients.send(client, &answer);
             }
+            Inbox::FilesFound(client, found) => self.clients.send(client, &found),
             Inbox::Skills(path, skills) => {
                 if let Some(known) = self.workspaces.get_mut(&path)
                     && *known != skills
@@ -1035,6 +1043,29 @@ impl DaemonState {
                 };
                 self.threads[idx].snapshot.seen_at = Some(unix_now());
                 self.mark_thread(idx);
+            }
+            ClientRequest::SearchFiles { workspace, query } => {
+                let path = PathBuf::from(&workspace);
+                if !self.workspaces.contains_key(&path) {
+                    let message = format!("{workspace} isn't an open workspace");
+                    return self.reply_error(client, None, message);
+                }
+                if self.files.as_ref().is_none_or(|(of, _)| *of != path) {
+                    self.files = Some((path.clone(), Default::default()));
+                }
+                let Some((_, index)) = self.files.clone() else {
+                    return;
+                };
+                let inbox = self.inbox.clone();
+                nanocode_executor::spawn_blocking(move || {
+                    let files = index.search(&path, &query);
+                    let found = ServerEvent::FilesFound {
+                        workspace,
+                        query,
+                        files,
+                    };
+                    let _ = inbox.send(Inbox::FilesFound(client, found));
+                });
             }
             ClientRequest::FetchImage { thread_id, source } => {
                 let workspace = self

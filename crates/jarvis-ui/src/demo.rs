@@ -629,3 +629,34 @@ pub(crate) fn with_diagrams(s: &mut AppState) {
         ),
     ];
 }
+
+/// The `mention` scenes: a draft referencing one file and completing a second, after a prompt
+/// that references one.
+pub(crate) fn with_mention(s: &mut AppState) {
+    *s = state();
+    s.workspaces[0].path = REPO.into();
+    s.threads[0].workspace = REPO.into();
+    s.threads[0].messages.push(ChatMessage {
+        sent_at: Some(unix_now()),
+        ..ChatMessage::new(
+            "mention-msg".into(),
+            MessageRole::User,
+            "Does @crates/jarvisd/src/files.rs follow what @AGENTS.md says?".into(),
+        )
+    });
+    s.draft = rune::TextEdit::new("Move the parsing from @crates/jarvis-ui/src/main.rs to @ma");
+    s.draft.set_caret(s.draft.text.len());
+    s.draft.focused = true;
+    s.sync_mention();
+    let files = [
+        "Makefile",
+        "crates/jarvisd/src/main.rs",
+        "crates/jarvis-ui/src/main.rs",
+        "docs/images/",
+        "crates/jarvis-ui/src/demo_data/a_folder/with_a/very_long/path/to_it/markdown_samples.md",
+    ];
+    s.files_found(REPO, "ma", files.map(str::to_owned).to_vec());
+}
+
+/// This repository, whose files the `mention` scene references.
+const REPO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");

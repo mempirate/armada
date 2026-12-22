@@ -17,6 +17,7 @@ pub mod glyph {
     pub static RENAME: &Icon = &icons::PENCIL_LINE;
     pub static FORK: &Icon = &icons::FORK;
     pub static FOLDER: &Icon = &icons::FOLDER;
+    pub static FILE: &Icon = &icons::FILE_DOCUMENT;
     pub static REMOVE: &Icon = &icons::CLOSE_SMALL;
     pub static MODEL: &Icon = &icons::MODELS;
     pub static PROMPT: &Icon = &icons::PROMPT;

@@ -90,6 +90,9 @@ pub(crate) fn surface_instructions(shown: &Path) -> String {
         "\
 # Where your replies show
 Your replies show in JARVIS, a desktop app, not a terminal. It renders GitHub-flavored Markdown.
+- `@path` in the user's message names a file, or a folder when it ends in `/`, relative to your \
+working directory (`@\"a path\"` if it has spaces). Its contents aren't included: read it when the \
+request depends on them.
 - Link local files as [label](/absolute/path/file.rs:42); the user can click one to open the \
 file. Inline code naming a file that exists, like `src/main.rs:42`, is clickable too.
 - To show the user an image (a chart, screenshot, plot or diagram you made or found on disk), \

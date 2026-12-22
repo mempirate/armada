@@ -1,12 +1,17 @@
 use serde::{Deserialize, Serialize};
 
+pub mod fuzzy;
 mod images;
+pub mod links;
 pub use images::{
     Attachment, ImageSource, MAX_IMAGES, MAX_PROMPT_IMAGE_BYTES, MAX_SHOWN_IMAGE_BYTES,
     NewAttachment, b64, image_extension, image_mime,
 };
 
 pub const DEFAULT_DAEMON_ADDR: &str = "127.0.0.1:7742";
+
+/// The most files a `FilesFound` lists.
+pub const MAX_FOUND_FILES: usize = 50;
 
 /// Longest thread title, in chars.
 pub const TITLE_LIMIT: usize = 80;
@@ -39,6 +44,7 @@ pub fn normalize_title(raw: &str) -> Option<String> {
 /// The title a thread takes from its first prompt: the prompt's first non-blank line,
 /// normalized, and cut at a word boundary with an ellipsis when it is long.
 pub fn prompt_title(prompt: &str) -> Option<String> {
+    let prompt = links::plain_thread_links(prompt);
     let line = prompt.lines().find(|line| !line.trim().is_empty())?;
     let title = normalize_title(line)?;
     if title.chars().count() <= PROMPT_TITLE_LIMIT {
@@ -258,6 +264,14 @@ pub struct ChatMessage {
     /// A user message sent into a running turn, which the agent read mid-turn.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub steered: bool,
+}
+
+/// A thread, as messages between threads and references name it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadRef {
+    pub id: String,
+    /// Its title at the time.
+    pub title: String,
 }
 
 impl ChatMessage {
@@ -645,6 +659,12 @@ pub enum ClientRequest {
         thread_ids: Vec<String>,
         archived: bool,
     },
+    /// Asks for the files and folders of a workspace that best match `query` (all of them for
+    /// an empty one). The answer is a `FilesFound` for this client alone.
+    SearchFiles {
+        workspace: String,
+        query: String,
+    },
     /// Asks for an image's bytes: one sent with a prompt, or one a reply shows. The answer
     /// is an `ImageLoaded` for this client alone.
     FetchImage {
@@ -723,6 +743,13 @@ pub enum ServerEvent {
     Notice {
         thread_id: Option<String>,
         text: String,
+    },
+    /// The answer to `SearchFiles`: paths relative to the workspace, best first, at most
+    /// [`MAX_FOUND_FILES`]. A folder's ends in `/`.
+    FilesFound {
+        workspace: String,
+        query: String,
+        files: Vec<String>,
     },
     /// The answer to `FetchImage`: the image's type and bytes (base64), or why there are none.
     ImageLoaded {

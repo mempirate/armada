@@ -4,6 +4,7 @@ mod demo;
 mod diagrams;
 mod fuzzy;
 mod images;
+mod mentions;
 mod palette;
 mod theme;
 mod transcript;
@@ -17,6 +18,7 @@ use std::sync::{Arc, LazyLock, mpsc};
 use std::time::{Duration, Instant};
 
 use images::{DraftImage, Pictures, attachment_key, picture_key};
+use jarvis_proto::links::{THREAD_SCHEME, plain_thread_links};
 use jarvis_proto::{
     ChatMessage, ClientRequest, DEFAULT_DAEMON_ADDR, EffortLevel, HarnessKind, ImageSource,
     MessageRole, ModelEntry, ServerEvent, ThreadSnapshot, ThreadStatus, UsageLimits, UsageWindow,
@@ -153,6 +155,8 @@ pub(crate) struct AppState {
     pub(crate) draft: TextEdit,
     /// The images the draft sends.
     pub(crate) draft_images: Vec<DraftImage>,
+    /// The `@` reference being typed in the draft.
+    pub(crate) mention: Option<mentions::Mention>,
     /// Whether files are being dragged over the window, to drop into the draft.
     drop_hover: bool,
     /// The images the transcript shows, as jarvisd sent them.
@@ -205,6 +209,7 @@ impl AppState {
             selected_thread: String::new(),
             draft: TextEdit::new(""),
             draft_images: Vec::new(),
+            mention: None,
             drop_hover: false,
             pictures: Pictures::default(),
             overlay: ActiveOverlay::None,
@@ -446,11 +451,19 @@ impl AppState {
         }
     }
 
-    /// Opens a link in a reply: a web address in the browser, a file the agent named (a path
+    /// Opens a link in a message: another thread, a web address in the browser, a file the agent named (a path
     /// in the thread's workspace, maybe with `:42` or `#L42` after it) in its default app.
     /// Something that would run when opened (a script, an app) is shown in Finder instead.
     pub(crate) fn open_link(&mut self, url: &str, tx: &mut Tx) {
         let url = url.trim();
+        if let Some(id) = url.strip_prefix(THREAD_SCHEME) {
+            if self.threads.iter().any(|t| t.id == id) {
+                self.select_thread(id);
+            } else {
+                self.last_notice = Some("That thread was deleted".into());
+            }
+            return;
+        }
         let lower = url.to_ascii_lowercase();
         let result = if ["http://", "https://", "mailto:"]
             .iter()
@@ -621,16 +634,13 @@ impl AppState {
         if !rest.is_empty() {
             let paths: Vec<String> = rest.iter().map(|p| p.display().to_string()).collect();
             let text = paths.join(" ");
-            let draft = self.draft.text.trim_end();
-            let text = if draft.is_empty() {
+            let draft = mentions::prompt_of(&self.draft);
+            let draft = draft.trim_end();
+            self.draft = mentions::draft_of(&if draft.is_empty() {
                 text
             } else {
                 format!("{draft} {text}")
-            };
-            let end = text.len();
-            self.draft = TextEdit::new(text);
-            self.draft.anchor = end;
-            self.draft.focus = end;
+            });
         }
         self.draft.focused = true;
         self.mode = Mode::Insert;
@@ -792,7 +802,7 @@ impl AppState {
     }
 
     fn send_draft(&mut self, steer: bool) {
-        let text = self.draft.text.trim().to_owned();
+        let text = mentions::prompt_of(&self.draft).trim().to_owned();
         if text.is_empty() && self.draft_images.is_empty() {
             return;
         }
@@ -890,10 +900,7 @@ impl AppState {
                 .into_iter()
                 .map(DraftImage::kept)
                 .collect();
-            let end = prompt.text.len();
-            self.draft = TextEdit::new(prompt.text);
-            self.draft.anchor = end;
-            self.draft.focus = end;
+            self.draft = mentions::draft_of(&prompt.text);
             self.draft.focused = true;
         }
         true
@@ -922,6 +929,9 @@ impl AppState {
     fn escape(&mut self, tx: &mut Tx) -> bool {
         if !matches!(self.overlay, ActiveOverlay::None) || self.renaming.is_some() {
             return false;
+        }
+        if self.dismiss_mention() {
+            return true;
         }
         if self.turn_running() {
             // One press is easy to make by accident: it takes two to stop the turn.
@@ -972,16 +982,14 @@ impl AppState {
         self.draft_images.extend(images.map(DraftImage::kept));
         let queued: Vec<String> = queued.into_iter().map(|p| p.text).collect();
         if !queued.is_empty() {
-            let text = std::iter::once(self.draft.text.trim_end())
+            let draft = mentions::prompt_of(&self.draft);
+            let text = std::iter::once(draft.trim_end())
                 .filter(|t| !t.is_empty())
                 .chain(queued.iter().map(String::as_str))
                 .collect::<Vec<_>>()
                 .join("\n\n");
-            let end = text.len();
             let focused = self.draft.focused;
-            self.draft = TextEdit::new(text);
-            self.draft.anchor = end;
-            self.draft.focus = end;
+            self.draft = mentions::draft_of(&text);
             self.draft.focused = focused;
         }
         true
@@ -1191,10 +1199,7 @@ impl AppState {
             stashed_images,
         });
         self.draft_images = images.into_iter().map(DraftImage::kept).collect();
-        let end = text.len();
-        self.draft = TextEdit::new(text);
-        self.draft.anchor = end;
-        self.draft.focus = end;
+        self.draft = mentions::draft_of(&text);
         self.draft.focused = true;
         self.mode = Mode::Insert;
         tx.focus(COMPOSER_INPUT_KEY, false);
@@ -1341,6 +1346,11 @@ impl AppState {
                 true
             }
             ServerEvent::ThreadClosed { thread_id } => self.remove_thread(&thread_id),
+            ServerEvent::FilesFound {
+                workspace,
+                query,
+                files,
+            } => self.files_found(&workspace, &query, files),
             ServerEvent::ImageLoaded {
                 thread_id,
                 source,
@@ -1655,7 +1665,7 @@ fn thread_preview(thread: &ThreadSnapshot) -> String {
         .rev()
         .find(|m| m.role == MessageRole::User)
     {
-        Some(prompt) => first_line(&prompt.content)
+        Some(prompt) => first_line(&plain_thread_links(&prompt.content))
             .or_else(|| images_label(prompt.attachments.len()))
             .unwrap_or_default(),
         None => "No messages yet".into(),
@@ -2232,6 +2242,25 @@ fn message_images(msg: &ChatMessage, pictures: &Pictures, k: &Kit) -> Option<El>
     Some(col().gap(6.0).items_end().children(rows))
 }
 
+/// A prompt's text; the files and threads it references (`@src/main.rs`) open when pressed.
+fn prompt_text(msg: &ChatMessage, reply: &transcript::Reply, k: &Kit) -> El {
+    let (mut spans, mut links) = (Vec::new(), Vec::new());
+    let (content, targets) = mentions::shown(&msg.content, reply.workspace.as_deref());
+    for (at, target) in targets {
+        spans.push(rune::Span::new(at.start, at.end).weight(k.ty.ui_medium.weight));
+        links.push(rune::Link::new(at, target));
+    }
+    let shown = text(content)
+        .font(k.ty.body)
+        .wrap()
+        .selectable(true)
+        .spans(spans);
+    links
+        .into_iter()
+        .fold(shown, El::link)
+        .on_link(|s: &mut AppState, path: &str, tx: &mut Tx| s.open_link(path, tx))
+}
+
 /// One message. `header` puts the harness over an assistant turn: only when it changed from
 /// the turn before, since the footer already names the model.
 #[allow(clippy::too_many_arguments)]
@@ -2257,13 +2286,7 @@ fn message_card(
                 .radius(k.radius.xl)
                 .fill(accent.subtle)
                 .border(1.0, accent.border)
-                .child(
-                    text(msg.content.clone())
-                        .font(k.ty.body)
-                        .color(accent.ink)
-                        .wrap()
-                        .selectable(true),
-                );
+                .child(prompt_text(msg, reply, k).color(accent.ink));
             if let Some(at) = sent_at(msg) {
                 bubble = bubble.help(at);
             }
@@ -2663,8 +2686,8 @@ fn queued_stack(thread: &ThreadSnapshot, running: bool, k: &Kit) -> Option<El> {
             Badge::new("Queued").variant(BadgeVariant::Subtle)
         };
         let images = images_label(prompt.attachments.len());
-        let first_line = prompt
-            .text
+        let plain = plain_thread_links(&prompt.text);
+        let first_line = plain
             .lines()
             .find(|l| !l.trim().is_empty())
             .or(images.as_deref())
@@ -2791,7 +2814,11 @@ fn empty_state(s: &AppState, model: Option<&str>) -> (String, String) {
         _ => (
             "Start a conversation".into(),
             match model {
-                Some(model) => format!("Talking to {model} · Type / or press ⌘K for commands"),
+                Some(model) => {
+                    format!(
+                        "Talking to {model} · @ references a file or thread · / or ⌘K for commands"
+                    )
+                }
                 None => "Loading models…".into(),
             },
         ),
@@ -3158,12 +3185,20 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                 .auto_grow(2, 8)
                 .width(None)
                 .on_edit(|s: &mut AppState| &mut s.draft)
-                .on_change(|s: &mut AppState, tx: &mut Tx| s.sync_slash_menu(tx))
+                .spans(mentions::draft_spans(s, k))
+                .pill_style(mentions::chip(k))
+                .on_change(|s: &mut AppState, tx: &mut Tx| {
+                    s.sync_slash_menu(tx);
+                    s.sync_mention();
+                })
                 .on_submit(|s: &mut AppState, _| s.submit_prompt())
                 .on_input_paste(|s: &mut AppState, content, _: &mut Tx| {
                     s.paste_into_composer(content)
                 })
                 .on_key_preview(|s: &mut AppState, ev: &KeyEvent, _: &mut Tx| {
+                    if s.mention_key(ev) {
+                        return true;
+                    }
                     let plain = ev.mods == rune::Mods::default();
                     if plain && ev.key == rune::Key::Backspace && s.draft.text.is_empty() {
                         // Backspace in an empty draft takes back its last image.
@@ -3242,6 +3277,7 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .reduced_motion(cx.is_reduced_motion())
         .build(k);
 
+    mentions::build_list(s, k, &mut layer);
     build_overlays(s, k, &mut layer);
     diagrams::build_viewer(s, cx, k, &mut layer);
     if let Some(notice) = &s.last_notice {
@@ -3511,6 +3547,11 @@ fn build_app() -> App<AppState> {
                 thread.queued = std::iter::once(demo::steering())
                     .chain(demo::queued())
                     .collect();
+            }),
+            ("mention", demo::with_mention),
+            ("mention-dark", |s: &mut AppState| {
+                demo::with_mention(s);
+                s.dark = true;
             }),
             ("expanded", |s: &mut AppState| {
                 *s = demo::state();
@@ -5036,6 +5077,68 @@ mod tests {
             rx.try_iter().collect::<Vec<_>>().as_slice(),
             [ClientRequest::SetModel { model, .. }] if model == "gpt-6.3-astra"
         ));
+    }
+
+    #[test]
+    fn an_at_sign_completes_a_file_from_jarvisd() {
+        let mut rt = headless();
+        // No other threads to list.
+        rt.state.threads.truncate(1);
+        let rx = connect(&mut rt);
+        let answer = |rt: &mut Runtime<AppState>, query: &str, files: &[&str]| {
+            let shown = rt.state.apply_server_event(ServerEvent::FilesFound {
+                workspace: demo::WORKSPACE.into(),
+                query: query.into(),
+                files: files.iter().map(|f| f.to_string()).collect(),
+            });
+            redraw(rt);
+            shown
+        };
+        click(&mut rt, "composer-input");
+        type_text(&mut rt, "Fix @");
+        type_text(&mut rt, "s");
+        let asked: Vec<_> = rx.try_iter().collect();
+        assert!(
+            matches!(asked.as_slice(), [
+                ClientRequest::SearchFiles { query: all, .. },
+                ClientRequest::SearchFiles { query, workspace },
+            ] if all.is_empty() && query == "s" && workspace == demo::WORKSPACE),
+            "{asked:?}"
+        );
+        assert!(!answer(&mut rt, "", &["old"]), "an answer that came late");
+        assert!(rt.find("mention-list-content").is_none());
+        assert!(answer(&mut rt, "s", &["src/", "src/main.rs", "my s.md"]));
+        assert!(rt.find("mention-list-content").is_some());
+
+        // Tab opens a folder; ↓ and Enter pick a file and send nothing.
+        press(&mut rt, Key::Tab);
+        assert_eq!(rt.state.draft.text, "Fix @src/");
+        answer(&mut rt, "src/", &["src/", "src/main.rs"]);
+        press(&mut rt, Key::Down);
+        press(&mut rt, Key::Enter);
+        assert_eq!(rt.state.draft.text, "Fix @src/main.rs ");
+        assert!(rt.find("mention-list-content").is_none());
+        rx.try_iter().for_each(drop);
+
+        // Esc closes the list, and only that; Enter then sends what's typed.
+        type_text(&mut rt, "@m");
+        answer(&mut rt, "m", &["my s.md"]);
+        press(&mut rt, Key::Escape);
+        assert!(rt.find("mention-list-content").is_none());
+        assert_eq!(rt.state.mode, Mode::Insert);
+        press(&mut rt, Key::Enter);
+        let sent: Vec<_> = rx.try_iter().collect();
+        assert!(
+            matches!(sent.last(), Some(ClientRequest::SendPrompt { text, .. })
+                if text == "Fix @src/main.rs @m"),
+            "{sent:?}"
+        );
+
+        // A path with a space is quoted; clicking a row picks it.
+        type_text(&mut rt, "@m");
+        answer(&mut rt, "m", &["my s.md", "main.rs"]);
+        click(&mut rt, "mention-list-option-my s.md");
+        assert_eq!(rt.state.draft.text, "@\"my s.md\" ");
     }
 
     #[test]
