@@ -1,6 +1,7 @@
-//! Nanocode agents bound to threads, and the tasks that use them off the main loop: turns
-//! and forks. A task owns its thread's agent while it runs, and reports back through
-//! [`TaskUpdate`]s, handing the agent back when it finishes.
+//! Nanocode agents bound to threads, and the tasks that use them off the main loop: turns,
+//! forks and compactions. A task owns its thread's agent while it runs, and reports back through
+//! [`TaskUpdate`]s, handing the agent back when it finishes. Between tasks an [`IdleAgent`]
+//! watches it for turns Nanocode starts itself, when a subagent finishes.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -10,15 +11,17 @@ use jarvis_proto::{EffortLevel, HarnessKind};
 use nanocode::agent::events::{AgentEvent, AgentEventKind};
 use nanocode::{
     Agent, AgentEvents, ClaudeClient, ClaudeHarness, CodexHarness, ForkRequest, HarnessFamily,
-    ModelSelection, Nanocode, OpenAi, PromptRequest, SessionTitle, Thinking, TurnResult, gates,
+    ModelSelection, Nanocode, OpenAi, PromptRequest, SessionTitle, Thinking, gates,
 };
 use nanocode_sync::mpsc::UnboundedReceiver;
 use nanocode_sync::{OnceCell, oneshot};
 
+use crate::extract::AnyExtract;
 use crate::forks::ForkStore;
 use crate::models::{effort_from_thinking, thinking_from_effort};
-use crate::parts::{TurnEvent, decode_event};
+use crate::parts::{TurnEvent, background_notices, decode_event};
 use crate::sessions::{SessionCatalog, harness_of};
+use crate::subagents;
 use crate::web_search::WebSearch;
 
 /// A Nanocode agent bound to a thread, with the settings last applied to it.
@@ -28,7 +31,122 @@ pub(crate) struct BoundAgent {
     pub(crate) effort: EffortLevel,
     pub(crate) agent: Agent,
     pub(crate) events: AgentEvents,
+    /// A turn Nanocode started, whose events come next in `events`.
+    pub(crate) woken: Option<Woken>,
 }
+
+impl BoundAgent {
+    /// Reads the events that came while nothing did, up to a turn Nanocode started. Returns
+    /// whether there is one.
+    fn catch_up(&mut self) -> bool {
+        while self.woken.is_none()
+            && let Some(event) = self.events.try_recv()
+        {
+            self.woken = Woken::from_event(&event, self.agent.session_id());
+        }
+        self.woken.is_some()
+    }
+}
+
+/// A turn Nanocode started itself, to tell the agent that subagents finished.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Woken {
+    /// The request id its [`nanocode::TurnControl`] is listed under.
+    request: String,
+    /// The id its events carry.
+    turn: String,
+    /// What finished, to show.
+    notices: Vec<String>,
+}
+
+impl Woken {
+    /// The turn `event` starts, when Nanocode started it in `session`.
+    fn from_event(event: &AgentEvent, session: &str) -> Option<Self> {
+        let (kind, woken) = completion(event, session)?;
+        (kind == "prompt").then_some(woken)
+    }
+}
+
+/// Request ids Nanocode gives the prompts that tell an agent its subagents finished.
+const COMPLETION_REQUEST: &str = "subagent-completion:";
+
+/// The input `event` hands the agent of `session`, when it says that subagents finished:
+/// its kind (`prompt` starts a turn, `steer` joins the running one) and what it says.
+fn completion(event: &AgentEvent, session: &str) -> Option<(String, Woken)> {
+    #[derive(serde::Deserialize)]
+    struct Accepted {
+        turn_id: String,
+        kind: String,
+        request_id: Option<String>,
+        input: serde_json::Value,
+    }
+    if event.kind != AgentEventKind::InputAccepted || &*event.request_id != session {
+        return None;
+    }
+    let input = event.decode_payload::<Accepted>().ok()?;
+    let request = input
+        .request_id
+        .filter(|id| id.starts_with(COMPLETION_REQUEST))?;
+    let notices = input.input.as_str().and_then(background_notices);
+    let woken = Woken {
+        request,
+        turn: input.turn_id,
+        notices: notices.unwrap_or_else(|| vec!["A subagent finished".to_owned()]),
+    };
+    Some((input.kind, woken))
+}
+
+/// A thread's agent while no task uses it, watched for turns Nanocode starts itself.
+pub(crate) struct IdleAgent {
+    pub(crate) agent: Agent,
+    release: oneshot::Sender<()>,
+    released: oneshot::Receiver<BoundAgent>,
+}
+
+impl IdleAgent {
+    /// Watches `bound`, calling `woke` once if Nanocode starts a turn.
+    pub(crate) fn watch(mut bound: BoundAgent, woke: impl FnOnce() + Send + 'static) -> Self {
+        let (release, mut asked) = oneshot::channel::<()>();
+        let (give, released) = oneshot::channel();
+        let agent = bound.agent.clone();
+        nanocode_executor::spawn(async move {
+            let taken = loop {
+                if bound.woken.is_some() {
+                    woke();
+                    break false;
+                }
+                nanocode_sync::select! {
+                    _ = &mut asked => break true,
+                    event = bound.events.recv() => match event {
+                        Some(event) => {
+                            bound.woken = Woken::from_event(&event, bound.agent.session_id());
+                        }
+                        // The agent stopped: nothing more to watch for.
+                        None => break false,
+                    },
+                }
+            };
+            if !taken {
+                let _ = asked.await;
+            }
+            let _ = give.send(bound);
+        });
+        Self {
+            agent,
+            release,
+            released,
+        }
+    }
+
+    /// Stops watching and takes the agent back.
+    pub(crate) async fn take(self) -> Option<BoundAgent> {
+        let _ = self.release.send(());
+        self.released.await.ok()
+    }
+}
+
+/// Takes the news of every runtime's subagents.
+pub(crate) type SubagentReports = Arc<dyn Fn(subagents::Report) + Send + Sync>;
 
 /// One Nanocode runtime per workspace, built on first use; all share the daemon's gate
 /// store, so one session catalog sees every workspace's sessions.
@@ -37,16 +155,24 @@ pub(crate) struct Runtimes {
     forks: ForkStore,
     /// What agents learn about the app their replies show in ([`surface_instructions`]).
     instructions: Arc<str>,
+    report: SubagentReports,
     cells: HashMap<PathBuf, Arc<OnceCell<Nanocode>>>,
 }
 
 impl Runtimes {
-    /// Runtimes whose agents keep images they show in `shown`.
-    pub(crate) fn new(gates: gates::SharedGates, forks: ForkStore, shown: &Path) -> Self {
+    /// Runtimes whose agents keep images they show in `shown`, and whose subagents' news go
+    /// to `report`.
+    pub(crate) fn new(
+        gates: gates::SharedGates,
+        forks: ForkStore,
+        shown: &Path,
+        report: SubagentReports,
+    ) -> Self {
         Self {
             gates,
             forks,
             instructions: surface_instructions(shown).into(),
+            report,
             cells: HashMap::new(),
         }
     }
@@ -56,6 +182,7 @@ impl Runtimes {
             gates: Arc::clone(&self.gates),
             forks: self.forks.clone(),
             instructions: Arc::clone(&self.instructions),
+            report: Arc::clone(&self.report),
             workspace: workspace.to_path_buf(),
             cell: Arc::clone(self.cells.entry(workspace.to_path_buf()).or_default()),
         }
@@ -68,6 +195,7 @@ pub(crate) struct RuntimeHandle {
     gates: gates::SharedGates,
     forks: ForkStore,
     instructions: Arc<str>,
+    report: SubagentReports,
     workspace: PathBuf,
     cell: Arc<OnceCell<Nanocode>>,
 }
@@ -75,7 +203,21 @@ pub(crate) struct RuntimeHandle {
 impl RuntimeHandle {
     pub(crate) async fn get(&self) -> Result<Nanocode, String> {
         self.cell
-            .get_or_try_init(|| build_runtime(&self.workspace, &self.gates, &self.instructions))
+            .get_or_try_init(|| async {
+                let runtime =
+                    build_runtime(&self.workspace, &self.gates, &self.instructions).await?;
+                if let Some(mut updates) = runtime.take_subagent_updates() {
+                    let report = Arc::clone(&self.report);
+                    nanocode_executor::spawn(async move {
+                        while let Some(update) = updates.recv().await {
+                            if let Some(news) = subagents::read(update) {
+                                report(news);
+                            }
+                        }
+                    });
+                }
+                crate::Result::Ok(runtime)
+            })
             .await
             .cloned()
             .map_err(|err| {
@@ -149,10 +291,7 @@ async fn build_runtime(
     gate_store: &gates::SharedGates,
     instructions: &Arc<str>,
 ) -> crate::Result<Nanocode> {
-    let (store, logs) = gates::gate_sessions(
-        Arc::clone(gate_store),
-        Arc::new(gates::ClaudeExtract::new(Vec::new())),
-    );
+    let (store, logs) = gates::gate_sessions(Arc::clone(gate_store), AnyExtract::shared());
     let store = nanocode::session_store(store)?;
     // Native tools rather than code mode: the models call their harness's own tools
     // directly, in parallel, instead of wrapping each call in an `exec` script. Direct
@@ -198,14 +337,17 @@ pub(crate) enum TaskUpdate {
         agent: Agent,
         change: SessionChange,
     },
+    /// Nanocode had started a turn before the prompt could: the task runs that one, and the
+    /// prompt is the daemon's again.
+    Yielded,
     /// `outcome` is the turn's final message, or an error ready to show. `interrupted` when
-    /// the user stopped the turn (`outcome` is then what it had said). `checkpoint` is the
-    /// turn's result when the session can fork from right after it.
+    /// the user stopped the turn (`outcome` is then what it had said). `checkpoint` is where
+    /// to fork the session from right after the turn, when it can.
     TurnFinished {
         bound: Option<Box<BoundAgent>>,
         outcome: Result<String, String>,
         interrupted: bool,
-        checkpoint: Option<Box<TurnResult>>,
+        checkpoint: Option<Box<ForkRequest>>,
     },
     /// `source` is the forked thread's agent, handed back.
     ForkFinished {
@@ -249,6 +391,7 @@ impl TaskUpdate {
             Self::Event(_)
             | Self::Notice(_)
             | Self::Covered(_)
+            | Self::Yielded
             | Self::SteerRefused(_)
             | Self::SteerWithdrawn { .. } => Vec::new(),
         }
@@ -271,6 +414,7 @@ impl TaskUpdate {
             | Self::Notice(_)
             | Self::Covered(_)
             | Self::Starting(_)
+            | Self::Yielded
             | Self::Session { .. }
             | Self::SteerRefused(_)
             | Self::SteerWithdrawn { .. } => Vec::new(),
@@ -329,7 +473,7 @@ pub(crate) enum SteerCommand {
 pub(crate) struct TurnJob {
     pub(crate) runtime: RuntimeHandle,
     pub(crate) plan: AgentPlan,
-    pub(crate) bound: Option<BoundAgent>,
+    pub(crate) bound: Option<IdleAgent>,
     pub(crate) target: Target,
     pub(crate) prompt: nanocode::backend::Prompt,
     /// The thread's title, saved to any session the turn opens or starts.
@@ -353,6 +497,10 @@ impl TurnJob {
             mut cancel,
             mut steers,
         } = self;
+        let mut bound = match bound {
+            Some(idle) => idle.take().await,
+            None => None,
+        };
         let end = |bound: Option<BoundAgent>, outcome, interrupted, checkpoint| {
             send(TaskUpdate::TurnFinished {
                 bound: bound.map(Box::new),
@@ -366,6 +514,13 @@ impl TurnJob {
             Ok(runtime) => runtime,
             Err(err) => return finish(bound, Err(err)),
         };
+        // Before the thread's settings reach an agent that is in the middle of a turn.
+        if bound.as_mut().is_some_and(BoundAgent::catch_up)
+            && let Some(bound) = bound
+        {
+            send(TaskUpdate::Yielded);
+            return follow(&handle, bound, cancel, steers, send).await;
+        }
         let prepared = prepare_agent(&handle, &runtime, plan, bound, &target, &send).await;
         let (mut bound, fresh) = match prepared {
             Ok(prepared) => prepared,
@@ -382,6 +537,11 @@ impl TurnJob {
             // Interrupted while the agent was starting: there's nothing to stop yet.
             Ok(()) => return end(Some(bound), Ok(String::new()), true, None),
             Err(oneshot::error::TryRecvError::Empty) => {}
+        }
+
+        if bound.catch_up() {
+            send(TaskUpdate::Yielded);
+            return follow(&handle, bound, cancel, steers, send).await;
         }
 
         // A request id and an acknowledged prompt, as the Nanocode CLI sends them: with them,
@@ -422,6 +582,10 @@ impl TurnJob {
                     // stays mid-tools, and the next turn's first tool call fails with
                     // "TurnGate may not move from executing to gated".
                     stopping = Some(stop.is_ok());
+                    // One Nanocode started just ahead of the prompt goes too.
+                    for (_, active) in bound.agent.turn_controls() {
+                        let _ = active.cancel().await;
+                    }
                     let _ = control.cancel().await;
                 }
                 Some(command) = steers.recv(), if stopping.is_none() => {
@@ -436,6 +600,11 @@ impl TurnJob {
 
         // What the turn said before it ended (or was stopped) still lands in its message.
         while let Some(event) = bound.events.try_recv() {
+            // Nanocode started the next turn already: that one is shown on its own.
+            bound.woken = Woken::from_event(&event, &feed.session);
+            if bound.woken.is_some() {
+                break;
+            }
             if let Some(update) = feed.update(&event) {
                 send(update);
             }
@@ -453,7 +622,7 @@ impl TurnJob {
                 let checkpoint = result
                     .boundary()
                     .is_some()
-                    .then(|| Box::new(result.clone()));
+                    .then(|| Box::new(ForkRequest::at_turn(&result)));
                 (Ok(result.final_message().to_owned()), checkpoint)
             }
             Err(err) => (Err(format!("Nanocode turn failed: {err}")), None),
@@ -502,10 +671,118 @@ async fn steer(
     }
 }
 
+/// Shows the turn Nanocode started in `bound`'s session (see [`BoundAgent::woken`]) as the
+/// daemon's own turns are shown, and lets the user steer and stop it like them.
+pub(crate) async fn follow(
+    handle: &RuntimeHandle,
+    mut bound: BoundAgent,
+    mut cancel: oneshot::Receiver<()>,
+    mut steers: UnboundedReceiver<SteerCommand>,
+    send: impl Fn(TaskUpdate),
+) {
+    let end = |bound: BoundAgent, outcome, interrupted, checkpoint| {
+        send(TaskUpdate::TurnFinished {
+            bound: Some(Box::new(bound)),
+            outcome,
+            interrupted,
+            checkpoint,
+        });
+    };
+    let Some(woken) = bound.woken.take() else {
+        return end(bound, Ok(String::new()), false, None);
+    };
+    send(TaskUpdate::Event(TurnEvent::Background(woken.notices)));
+    let mut feed = Feed::new(&bound.agent);
+    // None when the turn ended before it was noticed: its events tell what it said.
+    let control = bound
+        .agent
+        .turn_controls()
+        .into_iter()
+        .find_map(|(request, control)| (request == woken.request).then_some(control));
+    let settled = bound.agent.requests_settled();
+    let mut stopping = None;
+    let mut accepted = HashSet::new();
+    let outcome = loop {
+        nanocode_sync::select! {
+            event = bound.events.recv() => {
+                let Some(event) = event else {
+                    break Err("Nanocode stopped the agent".to_owned());
+                };
+                if let Some(update) = feed.update(&event) {
+                    send(update);
+                }
+                if let Some(outcome) = turn_end(&event, &feed.session, &woken.turn) {
+                    break outcome;
+                }
+            }
+            // `Ok` is an interrupt; an error means the thread was closed.
+            stop = &mut cancel, if stopping.is_none() => {
+                stopping = Some(stop.is_ok());
+                if let Some(control) = &control {
+                    let _ = control.cancel().await;
+                }
+            }
+            Some(command) = steers.recv(), if stopping.is_none() && control.is_some() => {
+                if let Some(control) = &control {
+                    steer(control, command, &mut accepted, &send).await;
+                }
+            }
+        }
+    };
+    // Its last event comes a little before the turn is over and its session at rest.
+    settled.await;
+    if stopping == Some(false) {
+        return close_agent(bound.agent).await;
+    }
+    let interrupted = stopping.is_some();
+    let _ = bound.agent.flush().await;
+    if feed.compacted {
+        let family = bound.agent.harness_family();
+        send(handle.covered(&feed.session, &family).await);
+    }
+    // There is no turn result to fork from, but the session is right after the turn, unless
+    // another one started.
+    let checkpoint = if outcome.is_ok() && bound.agent.turn_controls().is_empty() {
+        let point = bound.agent.checkpoint().await.ok();
+        point.map(|point| Box::new(ForkRequest::at(point)))
+    } else {
+        None
+    };
+    let outcome = match outcome {
+        Err(_) if interrupted => Ok(()),
+        outcome => outcome,
+    };
+    end(
+        bound,
+        outcome.map(|()| String::new()),
+        interrupted,
+        checkpoint,
+    );
+}
+
+/// How turn `turn` of `session` ended, when `event` ends it.
+fn turn_end(event: &AgentEvent, session: &str, turn: &str) -> Option<Result<(), String>> {
+    #[derive(serde::Deserialize)]
+    struct Ended {
+        turn_id: String,
+    }
+    if !event.kind.is_terminal() || &*event.request_id != session {
+        return None;
+    }
+    let ended = event.decode_payload::<Ended>().ok()?;
+    (ended.turn_id == turn).then(|| match event.kind {
+        AgentEventKind::RunCompleted => Ok(()),
+        _ => Err("Nanocode turn failed".to_owned()),
+    })
+}
+
 /// Turns the events of a running turn into updates.
 struct Feed {
     session: String,
     streamed_items: HashSet<String>,
+    /// Finished subagents the turn was told of, by the id of the steer that did: shown once
+    /// the agent reads it.
+    completions: HashMap<String, Vec<String>>,
     /// The session was compacted, as it is when its context fills up.
     compacted: bool,
 }
@@ -515,6 +792,7 @@ impl Feed {
         Self {
             session: agent.session_id().to_owned(),
             streamed_items: HashSet::new(),
+            completions: HashMap::new(),
             compacted: false,
         }
     }
@@ -525,8 +803,21 @@ impl Feed {
     fn update(&mut self, event: &AgentEvent) -> Option<TaskUpdate> {
         self.compacted |= event.kind == AgentEventKind::ModelCompactionCompleted
             && *event.request_id == *self.session;
+        if let Some((kind, told)) = completion(event, &self.session) {
+            if kind == "steer" {
+                self.completions.insert(told.request, told.notices);
+                return None;
+            }
+            // Nanocode's turn got in just ahead of the prompt: the prompt's reply follows
+            // this one's.
+            return Some(TaskUpdate::Event(TurnEvent::Background(told.notices)));
+        }
         match decode_event(event, &mut self.streamed_items)? {
             TurnEvent::Context(_) if *event.request_id != *self.session => None,
+            TurnEvent::Steered(id) => Some(TaskUpdate::Event(match self.completions.remove(&id) {
+                Some(notices) => TurnEvent::Background(notices),
+                None => TurnEvent::Steered(id),
+            })),
             update => Some(TaskUpdate::Event(update)),
         }
     }
@@ -536,7 +827,7 @@ impl Feed {
 pub(crate) struct ForkJob {
     pub(crate) runtime: RuntimeHandle,
     /// The thread's live agent, or `None` to reopen `session`.
-    pub(crate) bound: Option<BoundAgent>,
+    pub(crate) bound: Option<IdleAgent>,
     pub(crate) session: String,
     /// Where the fork starts: the latest turn, or right after an earlier one.
     pub(crate) point: ForkRequest,
@@ -550,11 +841,15 @@ impl ForkJob {
                 fork,
             });
         };
+        let bound = match self.bound {
+            Some(idle) => idle.take().await,
+            None => None,
+        };
         let runtime = match self.runtime.get().await {
             Ok(runtime) => runtime,
-            Err(err) => return finish(self.bound, Err(err)),
+            Err(err) => return finish(bound, Err(err)),
         };
-        let source = match self.bound {
+        let source = match bound {
             Some(bound) => bound,
             None => match open_agent(&self.runtime, &runtime, &self.session).await {
                 Ok(bound) => {
@@ -584,6 +879,7 @@ impl ForkJob {
                     effort: source.effort,
                     agent,
                     events,
+                    woken: None,
                 })
             })
             .map_err(|err| format!("Could not fork the Nanocode session: {err}"));
@@ -595,7 +891,7 @@ impl ForkJob {
 pub(crate) struct CompactJob {
     pub(crate) runtime: RuntimeHandle,
     /// The thread's live agent, or `None` to reopen `session`.
-    pub(crate) bound: Option<BoundAgent>,
+    pub(crate) bound: Option<IdleAgent>,
     pub(crate) session: String,
     /// What the user asked of the summary.
     pub(crate) instructions: Option<String>,
@@ -610,12 +906,15 @@ impl CompactJob {
                 outcome,
             });
         };
-        let bound = self.bound;
+        let bound = match self.bound {
+            Some(idle) => idle.take().await,
+            None => None,
+        };
         let runtime = match self.runtime.get().await {
             Ok(runtime) => runtime,
             Err(err) => return finish(bound, Err(Some(err))),
         };
-        let bound = match bound {
+        let mut bound = match bound {
             Some(bound) => bound,
             None => match open_agent(&self.runtime, &runtime, &self.session).await {
                 Ok(bound) => {
@@ -631,6 +930,11 @@ impl CompactJob {
                 }
             },
         };
+        // Compacting would stop the turn. The daemon shows it once it has the agent back.
+        if bound.catch_up() {
+            let message = "the agent just went on with a subagent's answer".to_owned();
+            return finish(Some(bound), Err(Some(message)));
+        }
         let (session, family) = (
             bound.agent.session_id().to_owned(),
             bound.agent.harness_family(),
@@ -644,7 +948,11 @@ impl CompactJob {
         };
         // Only shutting the agent down stops it. The next prompt reopens the session.
         let bound = match &done {
-            Some(_) => Some(bound),
+            Some(_) => {
+                // Up to a turn Nanocode started meanwhile, which the daemon shows.
+                bound.catch_up();
+                Some(bound)
+            }
             None => {
                 close_agent(bound.agent).await;
                 None
@@ -796,6 +1104,7 @@ async fn prepare_agent(
                     effort: target.effort,
                     agent,
                     events,
+                    woken: None,
                 };
                 return Ok((bound, true));
             }
@@ -824,6 +1133,7 @@ async fn prepare_agent(
         effort: target.effort,
         agent,
         events,
+        woken: None,
     };
     Ok((bound, true))
 }
@@ -864,6 +1174,7 @@ async fn open_agent(
             effort: effort_from_thinking(thinking),
             agent,
             events,
+            woken: None,
         }),
         Err(err) => {
             close_agent(agent).await;

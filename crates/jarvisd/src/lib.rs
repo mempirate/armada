@@ -18,13 +18,13 @@ use jarvis_proto::{
     image_mime, is_id, new_id, normalize_title, prompt_title, unix_now,
 };
 use nanocode::durability::{SessionRecord, SessionSummary};
-use nanocode::{Agent, ForkRequest, SessionTitle, TurnResult, gates};
+use nanocode::{Agent, ForkRequest, SessionTitle, gates};
 use nanocode_home::{AgentHome, Scope};
-use nanocode_sync::mpsc::{UnboundedSender, unbounded_channel};
+use nanocode_sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use nanocode_sync::oneshot;
 
 use agents::{
-    AgentPlan, BoundAgent, CompactJob, ForkJob, RuntimeHandle, Runtimes, SessionChange,
+    AgentPlan, BoundAgent, CompactJob, ForkJob, IdleAgent, RuntimeHandle, Runtimes, SessionChange,
     SteerCommand, Target, TaskUpdate, TurnJob, close_agent,
 };
 use clients::{Client, ClientId, Clients, spawn_client_io};
@@ -38,12 +38,14 @@ use sessions::{SessionCatalog, StoredSession, group_threads, new_items};
 mod agents;
 mod attachments;
 mod clients;
+mod extract;
 mod files;
 mod forks;
 mod models;
 mod parts;
 mod registry;
 mod sessions;
+mod subagents;
 mod usage;
 mod web_search;
 
@@ -113,6 +115,10 @@ pub(crate) enum Inbox {
     Skills(PathBuf, Vec<SkillSummary>),
     /// An update from the task with this id.
     Task(u64, TaskUpdate),
+    /// Nanocode started a turn in this session, whose agent was idle.
+    Woke(String),
+    /// News of a subagent of some thread's agent.
+    Subagent(subagents::Report),
     /// A fresh listing of Nanocode's sessions.
     Sessions(Vec<SessionSummary>),
     /// A restored thread's history, read from its sessions' transcripts.
@@ -169,16 +175,16 @@ struct ThreadRecord {
     /// moves to a new session when it switches harness.
     sessions: Vec<String>,
     /// The idle agent; a running task owns it until it finishes.
-    agent: Option<BoundAgent>,
+    agent: Option<IdleAgent>,
     /// The thread's live agent, kept while a task owns it (e.g. to save a title mid-turn).
     handle: Option<Agent>,
     task: Option<RunningTask>,
     /// A session the running task is starting and hasn't reported yet.
     starting: Option<String>,
     title: TitleKind,
-    /// The result of each turn the thread can fork or roll back to right after, by its
+    /// The point right after each turn the thread can fork or roll back to, by the turn's
     /// assistant message's id: turns run since jarvisd started, in the current conversation.
-    turns: HashMap<String, TurnResult>,
+    turns: HashMap<String, ForkRequest>,
     /// Sessions the thread left behind by rolling back (see [`ThreadEntry::dropped`]).
     dropped: Vec<String>,
     /// A restored thread's prompt images (see [`ThreadEntry::attachments`]), until its
@@ -318,15 +324,49 @@ impl ThreadRecord {
             .ok_or("That message has no finished turn to go back to")
     }
 
-    /// The turn result to fork from right after the turn ending at message `end`.
-    fn rewind_point(&self, end: usize) -> std::result::Result<TurnResult, &'static str> {
+    /// Where to fork from right after the turn ending at message `end`.
+    fn rewind_point(&self, end: usize) -> std::result::Result<ForkRequest, &'static str> {
         self.turns
             .get(&self.snapshot.messages[end].id)
             .cloned()
             .ok_or(UNAVAILABLE_POINT)
     }
 
-    /// Drops the messages after index `keep` (and the turn results of those).
+    /// Adds the message the running turn's reply streams into.
+    fn begin_reply(&mut self) {
+        let snap = &mut self.snapshot;
+        snap.messages.push(ChatMessage {
+            harness: Some(snap.harness),
+            model: Some(snap.model.clone()),
+            streaming: true,
+            sent_at: Some(unix_now()),
+            ..ChatMessage::new(new_id(), MessageRole::Assistant, String::new())
+        });
+    }
+
+    /// Ends the running turn's reply so far (dropping it if it said nothing yet) with
+    /// `messages`: the rest of the turn streams into a new one after them.
+    fn split_reply(&mut self, messages: impl IntoIterator<Item = ChatMessage>) {
+        let now = Instant::now();
+        let started = self
+            .task
+            .as_mut()
+            .map(|task| std::mem::replace(&mut task.started, now));
+        let shown = &mut self.snapshot.messages;
+        if let Some(msg) = shown.last_mut().filter(|m| m.streaming) {
+            if msg.content.is_empty() && msg.parts.is_empty() {
+                shown.pop();
+            } else {
+                let duration_ms =
+                    started.map(|at| u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX));
+                finish_message(msg, Ok(String::new()), duration_ms);
+            }
+        }
+        shown.extend(messages);
+        self.begin_reply();
+    }
+
+    /// Drops the messages after index `keep` (and the fork points of those).
     fn truncate_after(&mut self, keep: usize) {
         self.snapshot.messages.truncate(keep + 1);
         let kept: HashSet<&str> = self
@@ -351,6 +391,25 @@ struct RunningTask {
     /// dropping it (e.g. by closing the thread) shuts the turn down.
     cancel: Option<oneshot::Sender<()>>,
     steering: Steering,
+}
+
+impl RunningTask {
+    /// Task `id`, running a turn, with the turn's ends of its interrupt and its steers.
+    fn turn(id: u64) -> (Self, oneshot::Receiver<()>, UnboundedReceiver<SteerCommand>) {
+        let (cancel_tx, cancel) = oneshot::channel();
+        let (steer_tx, steers) = unbounded_channel();
+        let task = Self {
+            id,
+            started: Instant::now(),
+            kind: TaskKind::Turn,
+            cancel: Some(cancel_tx),
+            steering: Steering {
+                tx: Some(steer_tx),
+                ..Steering::default()
+            },
+        };
+        (task, cancel, steers)
+    }
 }
 
 /// The prompts a running turn is steered with.
@@ -755,6 +814,10 @@ impl DaemonState {
                 if self.shutdown == Shutdown::Stopping {
                     self.stop_turns_between_tools();
                 }
+            }
+            Inbox::Woke(session) => self.follow_turn(&session),
+            Inbox::Subagent(report) => {
+                self.subagent_news(report);
             }
             Inbox::Sessions(sessions) => self.add_sessions(sessions),
             Inbox::History {
@@ -1234,6 +1297,7 @@ impl DaemonState {
             context_tokens: None,
             archived: false,
             seen_at: Some(unix_now()),
+            subagents: Vec::new(),
             parent: None,
         };
         self.threads.insert(0, ThreadRecord::new(snapshot, kind));
@@ -1266,9 +1330,9 @@ impl DaemonState {
                     .turn_end(message_id)
                     .and_then(|end| Ok((thread.rewind_point(end)?, end)));
                 match point {
-                    Ok((result, end)) => {
+                    Ok((point, end)) => {
                         let upto = thread.snapshot.messages[end].id.clone();
-                        (ForkRequest::at_turn(&result), Some(upto))
+                        (point, Some(upto))
                     }
                     Err(message) => {
                         return self.reply_error(client, Some(source_thread_id), message);
@@ -1456,7 +1520,7 @@ impl DaemonState {
     fn spawn_rewind(
         &mut self,
         idx: usize,
-        point: TurnResult,
+        point: ForkRequest,
         upto: String,
         prompt: Option<UserPrompt>,
     ) -> std::result::Result<(), &'static str> {
@@ -1474,7 +1538,7 @@ impl DaemonState {
             runtime,
             bound: thread.agent.take(),
             session,
-            point: ForkRequest::at_turn(&point),
+            point,
         };
         thread.task = Some(RunningTask {
             id,
@@ -1504,9 +1568,8 @@ impl DaemonState {
         let bound = match fork {
             Ok(bound) => bound,
             Err(message) => {
-                thread.handle = source.as_ref().map(|b| b.agent.clone());
-                thread.agent = source.map(|b| *b);
                 let thread_id = thread.snapshot.id.clone();
+                self.keep_agent(idx, source.map(|b| *b));
                 self.clients.broadcast(&ServerEvent::Error {
                     thread_id: Some(thread_id),
                     message,
@@ -1523,13 +1586,13 @@ impl DaemonState {
         thread.dropped.extend(left);
         thread.sessions.push(session.clone());
         thread.snapshot.nanocode_session_id = Some(session);
-        thread.handle = Some(bound.agent.clone());
-        thread.agent = Some(*bound);
         thread.snapshot.context_tokens = None;
+        thread.snapshot.subagents.clear();
         if let Some(end) = thread.snapshot.messages.iter().position(|m| m.id == upto) {
             thread.truncate_after(end);
         }
         thread.snapshot.status = ThreadStatus::Idle;
+        self.keep_agent(idx, Some(*bound));
         self.save_fork(idx);
         self.save_thread(idx);
         self.broadcast_thread(idx);
@@ -1553,6 +1616,7 @@ impl DaemonState {
         thread.snapshot.nanocode_session_id = None;
         thread.snapshot.context_tokens = None;
         thread.snapshot.messages.clear();
+        thread.snapshot.subagents.clear();
         thread.turns.clear();
         self.save_thread(idx);
         self.broadcast_thread(idx);
@@ -1680,14 +1744,14 @@ impl DaemonState {
             context_tokens: src.context_tokens.filter(|_| upto.is_none()),
             archived: false,
             seen_at: Some(unix_now()),
+            subagents: Vec::new(),
             parent: Some(src.id.clone()),
         };
         let mut record = ThreadRecord::new(snapshot, kind);
         record.sessions.extend(session);
         record.turns = turns;
-        record.handle = bound.as_ref().map(|b| b.agent.clone());
-        record.agent = bound;
         self.threads.insert(0, record);
+        self.keep_agent(0, bound);
         self.save_fork(0);
         self.broadcast_thread(0);
         self.save_thread(0);
@@ -1753,6 +1817,7 @@ impl DaemonState {
                 archived: false,
                 // Until it's viewed, what a thread said before jarvisd tracked it is read.
                 seen_at: Some(unix_now()),
+                subagents: Vec::new(),
                 parent: None,
             };
             let mut record = ThreadRecord::new(snapshot, kind);
@@ -1916,15 +1981,11 @@ impl DaemonState {
             attachments: prompt.attachments.clone(),
             ..ChatMessage::new(new_id(), MessageRole::User, prompt.text.clone())
         });
-        snap.messages.push(ChatMessage {
-            harness: Some(snap.harness),
-            model: Some(snap.model.clone()),
-            streaming: true,
-            sent_at: now,
-            ..ChatMessage::new(new_id(), MessageRole::Assistant, String::new())
-        });
         snap.status = ThreadStatus::Busy;
+        // The ones that finished were the last prompt's.
+        snap.subagents.retain(|s| s.state.is_active());
         let harness = snap.harness;
+        thread.begin_reply();
         self.broadcast_thread(idx);
         // The registry keeps the prompt's images: Nanocode's transcript won't.
         if !prompt.attachments.is_empty() {
@@ -1939,6 +2000,99 @@ impl DaemonState {
             return self.settle(idx, Ok(echo), None);
         }
         self.spawn_turn(idx, prompt);
+    }
+
+    /// Keeps thread `idx`'s agent between tasks, watched for turns Nanocode starts itself.
+    fn keep_agent(&mut self, idx: usize, bound: Option<BoundAgent>) {
+        let inbox = self.inbox.clone();
+        let thread = &mut self.threads[idx];
+        thread.handle = bound.as_ref().map(|b| b.agent.clone());
+        thread.agent = bound.map(|bound| {
+            let session = bound.agent.session_id().to_owned();
+            IdleAgent::watch(bound, move || drop(inbox.send(Inbox::Woke(session))))
+        });
+    }
+
+    /// Updates the subagents of the thread whose agent they belong to.
+    fn subagent_news(&mut self, report: subagents::Report) {
+        let thread = self
+            .threads
+            .iter_mut()
+            .find(|t| t.sessions.contains(&report.root));
+        // None once the thread is closed, or went back to before its agent started them.
+        let Some(thread) = thread else {
+            return;
+        };
+        let Some(changed) = subagents::apply(&mut thread.snapshot.subagents, report) else {
+            return;
+        };
+        let event = ServerEvent::SubagentUpdated {
+            thread_id: thread.snapshot.id.clone(),
+            subagent: changed.clone(),
+        };
+        self.clients.broadcast(&event);
+    }
+
+    /// Shows the turn Nanocode started in `session` when a subagent finished, as its own
+    /// task. A thread that got busy since shows it itself: the task has the agent.
+    fn follow_turn(&mut self, session: &str) {
+        let idle = |t: &ThreadRecord| {
+            let agent = t.agent.as_ref();
+            t.task.is_none() && agent.is_some_and(|idle| idle.agent.session_id() == session)
+        };
+        let Some(idx) = self.threads.iter().position(idle) else {
+            return;
+        };
+        let Ok(runtime) = self.runtime_for(idx) else {
+            return;
+        };
+        let id = self.next_task_id();
+        let (task, cancel, steers) = RunningTask::turn(id);
+        let thread = &mut self.threads[idx];
+        let Some(idle) = thread.agent.take() else {
+            return;
+        };
+        thread.task = Some(task);
+        thread.snapshot.status = ThreadStatus::Busy;
+        thread.begin_reply();
+        self.broadcast_thread(idx);
+        let inbox = self.inbox.clone();
+        nanocode_executor::spawn(async move {
+            let send = move |update| drop(inbox.send(Inbox::Task(id, update)));
+            match idle.take().await {
+                Some(bound) => agents::follow(&runtime, bound, cancel, steers, send).await,
+                None => send(TaskUpdate::TurnFinished {
+                    bound: None,
+                    outcome: Err("Lost the thread's agent".to_owned()),
+                    interrupted: false,
+                    checkpoint: None,
+                }),
+            }
+        });
+    }
+
+    /// The prompt thread `idx`'s task was to run came just after Nanocode started a turn: the
+    /// task shows that one instead, steered with the prompt (or, if it can't be, followed by
+    /// it), as a prompt sent a moment later would be.
+    fn yielded(&mut self, idx: usize) {
+        let messages = &mut self.threads[idx].snapshot.messages;
+        let reply = messages.pop_if(|m| m.streaming);
+        let prompt = messages.pop_if(|m| m.role == MessageRole::User);
+        messages.extend(reply);
+        let Some(prompt) = prompt else {
+            return;
+        };
+        let id = new_id();
+        let queued = QueuedPrompt {
+            id: id.clone(),
+            text: prompt.content,
+            attachments: prompt.attachments,
+            steering: false,
+        };
+        self.threads[idx].snapshot.queued.insert(0, queued);
+        self.steer(idx, &id);
+        self.broadcast_thread(idx);
+        self.broadcast_queue(idx);
     }
 
     /// Runs a Nanocode turn as its own task, which reports back through `Inbox::Task`.
@@ -1957,8 +2111,7 @@ impl DaemonState {
             Err(err) => return self.settle(idx, Err(err), None),
         };
         let id = self.next_task_id();
-        let (cancel_tx, cancel) = oneshot::channel();
-        let (steer_tx, steers) = unbounded_channel();
+        let (task, cancel, steers) = RunningTask::turn(id);
         let thread = &mut self.threads[idx];
         let job = TurnJob {
             runtime,
@@ -1975,16 +2128,7 @@ impl DaemonState {
             cancel,
             steers,
         };
-        thread.task = Some(RunningTask {
-            id,
-            started: Instant::now(),
-            kind: TaskKind::Turn,
-            cancel: Some(cancel_tx),
-            steering: Steering {
-                tx: Some(steer_tx),
-                ..Steering::default()
-            },
-        });
+        thread.task = Some(task);
         let inbox = self.inbox.clone();
         nanocode_executor::spawn(job.run(move |update| {
             let _ = inbox.send(Inbox::Task(id, update));
@@ -2004,6 +2148,16 @@ impl DaemonState {
         };
         match update {
             TaskUpdate::Event(TurnEvent::Steered(id)) => self.steered(idx, &id),
+            TaskUpdate::Event(TurnEvent::Background(notices)) => {
+                let now = Some(unix_now());
+                let notices = notices.into_iter().map(|text| ChatMessage {
+                    sent_at: now,
+                    ..ChatMessage::new(new_id(), MessageRole::System, text)
+                });
+                self.threads[idx].split_reply(notices);
+                self.broadcast_thread(idx);
+            }
+            TaskUpdate::Yielded => self.yielded(idx),
             TaskUpdate::SteerRefused(id) => {
                 let thread = &mut self.threads[idx];
                 if let Some(task) = &mut thread.task {
@@ -2091,10 +2245,9 @@ impl DaemonState {
                         prompt.steering = false;
                     }
                 }
-                thread.handle = bound.as_ref().map(|b| b.agent.clone());
-                thread.agent = bound.map(|b| *b);
-                // A turn spends the subscription's allowance: show what's left.
                 let harness = thread.snapshot.harness;
+                self.keep_agent(idx, bound.map(|b| *b));
+                // A turn spends the subscription's allowance: show what's left.
                 self.settle(idx, outcome, started);
                 self.keep_covered(idx);
                 // With the size of its context now.
@@ -2103,10 +2256,8 @@ impl DaemonState {
                 self.run_queued(idx);
             }
             TaskUpdate::CompactFinished { bound, outcome } => {
-                let thread = &mut self.threads[idx];
-                thread.task = None;
-                thread.handle = bound.as_ref().map(|b| b.agent.clone());
-                thread.agent = bound.map(|b| *b);
+                self.threads[idx].task = None;
+                self.keep_agent(idx, bound.map(|b| *b));
                 self.compacted(idx, outcome);
                 self.keep_covered(idx);
                 self.save_thread(idx);
@@ -2128,9 +2279,8 @@ impl DaemonState {
                     }
                     TaskKind::Turn | TaskKind::Compact => return,
                 };
-                thread.handle = source.as_ref().map(|b| b.agent.clone());
-                thread.agent = source.map(|b| *b);
                 let source_id = thread.snapshot.id.clone();
+                self.keep_agent(idx, source.map(|b| *b));
                 // The fork copies the source's messages before prompts queued during the
                 // fork start there: the fork's session never saw them.
                 match fork {
@@ -2266,31 +2416,13 @@ impl DaemonState {
             return;
         };
         task.steering.withdrawing.remove(id);
-        let started = std::mem::replace(&mut task.started, Instant::now());
-        let snap = &mut thread.snapshot;
-        snap.queued.retain(|p| p.id != id);
-        if let Some(msg) = snap.messages.last_mut().filter(|m| m.streaming) {
-            if msg.content.is_empty() && msg.parts.is_empty() {
-                snap.messages.pop();
-            } else {
-                let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                finish_message(msg, Ok(String::new()), Some(duration_ms));
-            }
-        }
-        let now = Some(unix_now());
-        snap.messages.push(ChatMessage {
-            sent_at: now,
+        thread.snapshot.queued.retain(|p| p.id != id);
+        thread.split_reply([ChatMessage {
+            sent_at: Some(unix_now()),
             attachments: prompt.attachments,
             steered: true,
             ..ChatMessage::new(new_id(), MessageRole::User, prompt.text)
-        });
-        snap.messages.push(ChatMessage {
-            harness: Some(snap.harness),
-            model: Some(snap.model.clone()),
-            streaming: true,
-            sent_at: now,
-            ..ChatMessage::new(new_id(), MessageRole::Assistant, String::new())
-        });
+        }]);
         self.broadcast_thread(idx);
         self.broadcast_queue(idx);
         // The registry keeps which prompts were steers: the transcript lists them twice.
@@ -2376,6 +2508,7 @@ pub fn run_daemon(addr: &str, home: PathBuf) -> Result<()> {
 
     exec.block_on(async move {
         let forks = ForkStore::new(home.join("forks"));
+        let subagent_inbox = inbox_tx.clone();
         let (backend, sessions) = match gates::home_gates(&home).await {
             Ok(gate_store) => {
                 let catalog = SessionCatalog::new(std::sync::Arc::clone(&gate_store));
@@ -2389,6 +2522,9 @@ pub fn run_daemon(addr: &str, home: PathBuf) -> Result<()> {
                         gate_store,
                         forks.clone(),
                         &home.join("shown"),
+                        std::sync::Arc::new(move |news| {
+                            drop(subagent_inbox.send(Inbox::Subagent(news)));
+                        }),
                     )),
                     forks,
                     catalog: Some(catalog),
@@ -2690,8 +2826,9 @@ mod tests {
     }
 
     /// A turn result to go back to (without a real session behind it).
-    fn point() -> TurnResult {
-        TurnResult::from_backend(None, String::new(), None, None)
+    fn point() -> ForkRequest {
+        let result = nanocode::TurnResult::from_backend(None, String::new(), None, None);
+        ForkRequest::at_turn(&result)
     }
 
     /// A thread with two finished turns jarvisd ran: `[first, one, second, two]`, both
@@ -3046,6 +3183,87 @@ mod tests {
         state.threads[0].snapshot.messages.clear();
         let loading = state.compact_thread(0, None).unwrap_err();
         assert!(loading.contains("loading"), "{loading}");
+    }
+
+    /// A thread whose task 7 runs a turn, having shown a prompt and the start of its reply.
+    fn running(state: &mut DaemonState, reply: &str) -> UnboundedReceiver<SteerCommand> {
+        create(state, None);
+        let (task, _cancel, steers) = RunningTask::turn(7);
+        let thread = &mut state.threads[0];
+        thread.task = Some(task);
+        let prompt = ChatMessage::new("prompt".into(), MessageRole::User, "Check it".into());
+        thread.snapshot.messages = vec![prompt];
+        thread.begin_reply();
+        if !reply.is_empty() {
+            thread.snapshot.messages[1].push_text(reply);
+        }
+        steers
+    }
+
+    fn shape(state: &DaemonState) -> Vec<(MessageRole, &str, bool)> {
+        let messages = &state.threads[0].snapshot.messages;
+        messages
+            .iter()
+            .map(|m| (m.role, m.content.as_str(), m.streaming))
+            .collect()
+    }
+
+    #[test]
+    fn finished_subagents_show_where_the_agent_was_told() {
+        let mut state = daemon(Registry::default(), Vec::new());
+        let _steers = running(&mut state, "Spawned");
+        let told = |state: &mut DaemonState, text: &str| {
+            let event = TurnEvent::Background(vec![text.to_owned()]);
+            state.handle_task_update(7, TaskUpdate::Event(event));
+        };
+        told(&mut state, "Subagent 1 finished");
+        // Told again before it said anything: no empty reply in between.
+        told(&mut state, "Subagent 2 finished");
+        assert_eq!(
+            shape(&state),
+            [
+                (MessageRole::User, "Check it", false),
+                (MessageRole::Assistant, "Spawned", false),
+                (MessageRole::System, "Subagent 1 finished", false),
+                (MessageRole::System, "Subagent 2 finished", false),
+                (MessageRole::Assistant, "", true),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_prompt_that_met_a_turn_nanocode_started_steers_it() {
+        let mut state = daemon(Registry::default(), Vec::new());
+        let mut steers = running(&mut state, "");
+        state.handle_task_update(7, TaskUpdate::Yielded);
+        let event = TurnEvent::Background(vec!["Subagent 1 finished".to_owned()]);
+        state.handle_task_update(7, TaskUpdate::Event(event));
+        let queued = state.threads[0].snapshot.queued.clone();
+        assert_eq!(
+            (queued[0].text.as_str(), queued[0].steering),
+            ("Check it", true)
+        );
+        let Ok(SteerCommand::Send { id, .. }) = steers.try_recv() else {
+            panic!("the prompt steers the turn");
+        };
+        assert_eq!(id, queued[0].id);
+        assert_eq!(
+            shape(&state),
+            [
+                (MessageRole::System, "Subagent 1 finished", false),
+                (MessageRole::Assistant, "", true),
+            ]
+        );
+        state.handle_task_update(7, TaskUpdate::Event(TurnEvent::Steered(id)));
+        assert_eq!(
+            shape(&state),
+            [
+                (MessageRole::System, "Subagent 1 finished", false),
+                (MessageRole::User, "Check it", false),
+                (MessageRole::Assistant, "", true),
+            ]
+        );
+        assert!(state.threads[0].snapshot.queued.is_empty());
     }
 
     #[test]

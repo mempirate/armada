@@ -6,6 +6,7 @@ mod fuzzy;
 mod images;
 mod mentions;
 mod palette;
+mod subagents;
 mod theme;
 mod transcript;
 
@@ -169,7 +170,12 @@ pub(crate) struct AppState {
     /// Whether a turn's steps block shows open or folded, by message id, where the user
     /// chose other than the default (see [`transcript::View::show_steps`]).
     show_steps: HashMap<String, bool>,
-    /// The time now, in Unix seconds: the poll keeps it current while a turn runs.
+    /// Whether the lines of subagents at work are folded into their summary.
+    fold_working_subagents: bool,
+    /// Whether finished subagents show a line each, rather than only their summary.
+    show_finished_subagents: bool,
+    /// The time now, in Unix seconds: the poll keeps it current while a turn or a subagent
+    /// runs.
     now: u64,
     /// The thread whose sidebar row is an inline rename field, and the title typed in it.
     pub(crate) renaming: Option<String>,
@@ -216,6 +222,8 @@ impl AppState {
             diagram_zoom: rune_kit::ZoomPan::new(),
             open_parts: HashMap::new(),
             show_steps: HashMap::new(),
+            fold_working_subagents: false,
+            show_finished_subagents: false,
             now: unix_now(),
             renaming: None,
             rename_edit: TextEdit::new(""),
@@ -1282,6 +1290,14 @@ impl AppState {
             .is_some_and(|t| t.messages.iter().any(|m| m.streaming))
     }
 
+    /// Whether what the shown thread shows includes a running time.
+    fn clock_running(&self) -> bool {
+        self.turn_running()
+            || self
+                .current_thread()
+                .is_some_and(ThreadSnapshot::subagents_active)
+    }
+
     /// Whether a first Esc is waiting for the second that stops the turn.
     fn stop_hint_shown(&self) -> bool {
         self.turn_running() && self.stop_armed.is_some_and(|at| at.elapsed() < STOP_WINDOW)
@@ -1421,6 +1437,20 @@ impl AppState {
                 }
                 None => false,
             },
+            ServerEvent::SubagentUpdated {
+                thread_id,
+                subagent,
+            } => {
+                let shown = self.current_thread().is_some_and(|t| t.id == thread_id);
+                let Some(thread) = self.thread_mut(&thread_id) else {
+                    return false;
+                };
+                match thread.subagents.iter_mut().find(|s| s.id == subagent.id) {
+                    Some(known) => *known = subagent,
+                    None => thread.subagents.push(subagent),
+                }
+                shown
+            }
             ServerEvent::QueueUpdated { thread_id, queued } => {
                 let shown = self.current_thread().is_some_and(|t| t.id == thread_id);
                 match self.thread_mut(&thread_id) {
@@ -3327,6 +3357,7 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .pb(4.0)
         .pt(8.0)
         .items_center()
+        .children(active.and_then(|t| subagents::card(s, t, k)))
         .children(active.and_then(|t| queued_stack(t, s.turn_running(), k)))
         .children(s.editing.as_ref().map(|_| editing_banner(k)))
         .children(s.stop_hint_shown().then(|| stop_hint(k)))
@@ -3412,6 +3443,10 @@ const REPLY_PAD_X: f32 = 4.0;
 static TOGGLE_STEPS: LazyLock<Chord> =
     LazyLock::new(|| Chord::parse("ctrl+o").expect("a valid chord"));
 
+/// Ctrl+S, the literal Control key: folds or opens the thread's subagents.
+static TOGGLE_SUBAGENTS: LazyLock<Chord> =
+    LazyLock::new(|| Chord::parse("ctrl+s").expect("a valid chord"));
+
 /// The zoom levels ⌘+ and ⌘- step through, as in Chromium.
 const ZOOM_STEPS: [f32; 11] = [0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0];
 
@@ -3449,6 +3484,10 @@ fn on_key_capture(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if TOGGLE_STEPS.matches_tx(ev, tx) {
         s.toggle_latest_steps();
+        return true;
+    }
+    if TOGGLE_SUBAGENTS.matches_tx(ev, tx) {
+        s.toggle_subagents();
         return true;
     }
     if ev.is_command('p') && !ev.mods.shift && !ev.mods.alt {
@@ -3554,8 +3593,8 @@ fn start_daemon_bridge(addr: String, workspace: Option<String>, handle: AppHandl
                             // A reply that finishes, or a thread that arrives, while shown is read.
                             s.mark_seen();
                             s.fetch_pictures();
-                            if s.turn_running() {
-                                tx.request_poll(); // starts the running turn's clock
+                            if s.clock_running() {
+                                tx.request_poll(); // starts the clock
                             }
                             changed
                         });
@@ -3669,6 +3708,15 @@ fn build_app() -> App<AppState> {
                 demo::with_mention(s);
                 s.dark = true;
             }),
+            ("subagents", demo::with_subagents),
+            ("subagents-details", |s: &mut AppState| {
+                demo::with_subagents(s);
+                s.toggle_part("sub-2", 0);
+            }),
+            ("subagents-done", |s: &mut AppState| {
+                demo::with_subagents(s);
+                demo::finish_subagents(s);
+            }),
             ("expanded", |s: &mut AppState| {
                 *s = demo::state();
                 s.toggle_steps("msg-2");
@@ -3700,10 +3748,10 @@ fn build_app() -> App<AppState> {
         .on_key_capture(on_key_capture)
 }
 
-/// Keeps [`AppState::now`] current while the shown thread runs a turn, waking at each
-/// second so the turn's duration ticks; idle, it asks for nothing.
+/// Keeps [`AppState::now`] current while the shown thread runs a turn or a subagent, waking
+/// at each second so its duration ticks; idle, it asks for nothing.
 fn poll(s: &mut AppState, _: f64, tx: &mut Tx) -> bool {
-    if !s.turn_running() {
+    if !s.clock_running() {
         return s.stop_armed.take().is_some();
     }
     // The "Esc again" hint goes once its window has passed.
@@ -4101,6 +4149,82 @@ mod tests {
         rt.state.now = 0;
         redraw(&mut rt);
         assert_eq!(rt.state.now, 0);
+    }
+
+    #[test]
+    fn subagents_show_a_line_each_until_theyre_done() {
+        let mut rt = headless();
+        demo::with_subagents(&mut rt.state);
+        rt.state.now = 0; // stale, until the poll sets it
+        redraw(&mut rt);
+        assert!(!rt.state.turn_running());
+        assert!(
+            rt.state.now >= unix_now() - 1,
+            "the clock runs for subagents alone"
+        );
+        let shown = texts_in(&rt, "subagents").join("|");
+        for part in [
+            "2 of 3 subagents working",
+            "60.0k tokens",
+            "Reviewer",
+            "44.6k tokens",
+            "48s",
+        ] {
+            assert!(shown.contains(part), "{part} in {shown}");
+        }
+
+        // A line opens to what the subagent is doing.
+        assert!(!shown.contains("14 tool calls"));
+        rt.state.toggle_part("sub-2", 0);
+        redraw(&mut rt);
+        let shown = texts_in(&rt, "subagents").join("|");
+        assert!(shown.contains("Subagent 2 · Opus 5.5 · 14 tool calls"));
+        assert!(shown.contains("cargo test -p jarvis-proto"));
+
+        // Ctrl+S leaves the summary.
+        let ctrl_s = || {
+            let mut key = cmd_key('s');
+            key.mods = Mods {
+                ctrl: true,
+                ..Mods::default()
+            };
+            key
+        };
+        rt.key(ctrl_s());
+        redraw(&mut rt);
+        let shown = texts_in(&rt, "subagents").join("|");
+        assert!(shown.contains("subagents working") && !shown.contains("Reviewer"));
+        rt.key(ctrl_s());
+        redraw(&mut rt);
+        assert!(texts_in(&rt, "subagents").join("|").contains("Reviewer"));
+
+        // The last ones finish: only the summary stays.
+        let thread_id = rt.state.current_thread().unwrap().id.clone();
+        for mut subagent in rt.state.current_thread().unwrap().subagents.clone() {
+            subagent.state = jarvis_proto::SubagentState::Finished;
+            subagent.started_at = None;
+            assert!(rt.state.apply_server_event(ServerEvent::SubagentUpdated {
+                thread_id: thread_id.clone(),
+                subagent,
+            }));
+        }
+        redraw(&mut rt);
+        let shown = texts_in(&rt, "subagents").join("|");
+        assert!(
+            shown.contains("3 subagents done") && !shown.contains("Reviewer"),
+            "{shown}"
+        );
+        rt.key(ctrl_s());
+        redraw(&mut rt);
+        assert!(texts_in(&rt, "subagents").join("|").contains("Reviewer"));
+
+        // A single one needs no summary.
+        rt.state.current_thread_mut().unwrap().subagents.truncate(1);
+        rt.key(ctrl_s());
+        redraw(&mut rt);
+        let shown = texts_in(&rt, "subagents").join("|");
+        assert!(shown.contains("Explore") && !shown.contains("subagents"));
+        assert!(shown.contains("the registry only adds titles"));
     }
 
     #[test]

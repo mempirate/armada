@@ -4,8 +4,8 @@
 
 use jarvis_proto::{
     ChatMessage, EffortLevel, HarnessKind, MessagePart, MessageRole, ModelEntry, QueuedPrompt,
-    SkillSummary, ThreadSnapshot, ThreadStatus, ToolKind, ToolPart, ToolState, UsageLimits,
-    UsageWindow, WorkspaceSummary, unix_now,
+    SkillSummary, Subagent, SubagentState, ThreadSnapshot, ThreadStatus, TokenUse, ToolKind,
+    ToolPart, ToolState, UsageLimits, UsageWindow, WorkspaceSummary, unix_now,
 };
 
 use crate::{AppState, ConnectionState};
@@ -36,6 +36,7 @@ pub(crate) fn state() -> AppState {
             context_tokens: None,
             archived: false,
             seen_at: None,
+            subagents: Vec::new(),
             parent: None,
         }
     };
@@ -475,6 +476,93 @@ pub(crate) fn streaming_turn() -> [ChatMessage; 2] {
         ..assistant("msg-4", parts, true, None)
     };
     [prompt, answer]
+}
+
+/// The `subagents` scene: a turn that ended while its three subagents still work, one done.
+pub(crate) fn with_subagents(s: &mut AppState) {
+    *s = state();
+    let now = unix_now();
+    s.now = now;
+    let subagent = |number: u64, role: &str, task: &str, secs: u64, tokens| Subagent {
+        id: format!("sub-{number}"),
+        number,
+        role: role.into(),
+        task: task.into(),
+        harness: Some(HarnessKind::Claude),
+        model: Some("claude-opus-5-5".into()),
+        state: SubagentState::Working,
+        started_at: Some(now - secs),
+        tokens,
+        ..Subagent::default()
+    };
+    let tokens = |input, cached, output| TokenUse {
+        input,
+        cached,
+        output,
+    };
+    s.threads[0].subagents = vec![
+        Subagent {
+            state: SubagentState::Finished,
+            started_at: None,
+            worked_secs: 48,
+            tool_calls: 5,
+            answer: Some("Threads live in the GateLog; the registry only adds titles.".into()),
+            ..subagent(
+                1,
+                "Explore",
+                "Survey how jarvisd persists threads",
+                0,
+                tokens(9_100, 61_000, 1_300),
+            )
+        },
+        Subagent {
+            tool_calls: 14,
+            steps: vec![
+                text("The parser drops the last frame. Checking who calls it."),
+                tool(
+                    ToolKind::Search,
+                    ("Grep", "Search"),
+                    "parse_frame in crates/",
+                    OK,
+                    Some(38),
+                    "",
+                ),
+                tool(
+                    ToolKind::Shell,
+                    SHELL,
+                    "cargo test -p jarvis-proto",
+                    ToolState::Running,
+                    None,
+                    "",
+                ),
+            ],
+            ..subagent(
+                2,
+                "Reviewer",
+                "Review the wire protocol for messages a slow client could lose, and say which \
+                 tests are missing. Don't change any files.",
+                134,
+                tokens(38_400, 512_000, 6_200),
+            )
+        },
+        subagent(
+            3,
+            "Docs",
+            "Check that every command in the README still runs",
+            21,
+            tokens(4_800, 9_000, 240),
+        ),
+    ];
+}
+
+/// The `subagents-done` scene: all of them finished.
+pub(crate) fn finish_subagents(s: &mut AppState) {
+    let now = s.now;
+    for subagent in &mut s.threads[0].subagents {
+        subagent.worked_secs = subagent.elapsed(now);
+        subagent.started_at = None;
+        subagent.state = SubagentState::Finished;
+    }
 }
 
 /// A `width` × `height` PNG: a diagonal gradient from `from` to `to`.

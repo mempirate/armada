@@ -344,6 +344,85 @@ pub enum MessagePart {
     },
 }
 
+/// A subagent that a thread's agent started. Its time and tokens add up over every task it
+/// was given.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Subagent {
+    pub id: String,
+    /// What the thread's agent knows it by: "Subagent 2".
+    pub number: u64,
+    /// The number of the subagent that started it, when the thread's own agent didn't.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<u64>,
+    pub role: String,
+    pub task: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<HarnessKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub state: SubagentState,
+    /// When it started what it's working on, in Unix seconds; `None` while it isn't.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<u64>,
+    /// How long it worked before that.
+    #[serde(default)]
+    pub worked_secs: u64,
+    #[serde(default)]
+    pub tokens: TokenUse,
+    #[serde(default)]
+    pub tool_calls: u32,
+    /// The latest steps of its current task, oldest first; tool calls come without output.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<MessagePart>,
+    /// What it answered, or why it failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
+}
+
+impl Subagent {
+    /// How long it has worked as of `now`, in seconds.
+    pub fn elapsed(&self, now: u64) -> u64 {
+        let current = self.started_at.map_or(0, |at| now.saturating_sub(at));
+        self.worked_secs + current
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentState {
+    /// Started, but not working yet.
+    #[default]
+    Waiting,
+    Working,
+    Finished,
+    Failed,
+    Stopped,
+}
+
+impl SubagentState {
+    pub const fn is_active(self) -> bool {
+        matches!(self, Self::Waiting | Self::Working)
+    }
+}
+
+/// The tokens model calls used.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenUse {
+    /// Input read for the first time.
+    pub input: u64,
+    /// Input read again from the provider's cache. Every call reads the whole conversation
+    /// again, so this dwarfs the rest while costing little.
+    pub cached: u64,
+    pub output: u64,
+}
+
+impl TokenUse {
+    /// New input and output, without what came from the cache.
+    pub const fn used(&self) -> u64 {
+        self.input + self.output
+    }
+}
+
 /// A tool call, summarised by the daemon so clients need no per-harness knowledge.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolPart {
@@ -438,12 +517,20 @@ pub struct ThreadSnapshot {
     /// is unread. `None` when jarvisd doesn't track it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seen_at: Option<u64>,
+    /// The agent's subagents: those at work, and those that finished since the last prompt.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subagents: Vec<Subagent>,
     /// The thread this one was forked from, or the nearest one before it that's still there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
 }
 
 impl ThreadSnapshot {
+    /// Whether any of the thread's subagents is still at work.
+    pub fn subagents_active(&self) -> bool {
+        self.subagents.iter().any(|s| s.state.is_active())
+    }
+
     /// When the thread's latest reply finished, in Unix seconds; `None` while it streams.
     pub fn replied_at(&self) -> Option<u64> {
         let reply = self
@@ -727,6 +814,11 @@ pub enum ServerEvent {
         thread_id: String,
         tokens: u64,
     },
+    /// One of the thread's subagents started or changed.
+    SubagentUpdated {
+        thread_id: String,
+        subagent: Subagent,
+    },
     /// A thread's queued prompts changed.
     QueueUpdated {
         thread_id: String,
@@ -843,6 +935,7 @@ mod tests {
             context_tokens: None,
             archived: false,
             seen_at: None,
+            subagents: Vec::new(),
             parent: None,
         };
         assert_eq!(thread.last_activity(), None);

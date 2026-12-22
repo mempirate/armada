@@ -289,7 +289,7 @@ fn faint(s: impl Into<String>, k: &Kit) -> El {
 
 /// A disclosure row of [`ROW_H`] that toggles part `index` of message `msg_id` open. `a11y`
 /// names it for assistive tech; `title` draws it.
-fn disclosure(
+pub(crate) fn disclosure(
     msg_id: &str,
     index: usize,
     open: bool,
@@ -311,7 +311,7 @@ fn disclosure(
 
 /// `title` after a fixed-width status mark: a spinner while running, then a check, a cross
 /// or a dash. `None` keeps the slot empty so rows stay aligned.
-fn marked(state: Option<ToolState>, title: El, k: &Kit) -> El {
+pub(crate) fn marked(state: Option<ToolState>, title: El, k: &Kit) -> El {
     let mark = state.map(|state| match state {
         ToolState::Running => Spinner::new().size(12.0).build(k),
         ToolState::Completed => icon(&glyphs::CHECK, 12.0).color(k.c.success.icon),
@@ -333,17 +333,27 @@ fn marked_with(mark: Option<El>, title: El) -> El {
         .child(title)
 }
 
-fn tool_row(msg_id: &str, i: usize, t: &ToolPart, open: bool, k: &Kit) -> El {
+/// What tool call `t` does and how it went, on one line.
+fn tool_title(t: &ToolPart, k: &Kit) -> El {
     let meta = match (t.state, t.duration_ms) {
         (ToolState::Stopped, _) => Some(faint("Stopped", k)),
         (ToolState::Completed | ToolState::Failed, Some(ms)) => Some(faint(format_duration(ms), k)),
         _ => None,
     };
     let code = !matches!(t.kind, ToolKind::Subagent | ToolKind::Todo);
-    let title = marked(Some(t.state), label(&t.title, &t.subject, code, meta, k), k);
+    marked(Some(t.state), label(&t.title, &t.subject, code, meta, k), k)
+}
+
+/// A tool call without its output.
+pub(crate) fn tool_line(t: &ToolPart, k: &Kit) -> El {
+    row().w_full().h(ROW_H).center_y().child(tool_title(t, k))
+}
+
+fn tool_row(msg_id: &str, i: usize, t: &ToolPart, open: bool, k: &Kit) -> El {
     let Some(output) = t.output.as_deref().filter(|o| !o.trim().is_empty()) else {
-        return row().w_full().h(ROW_H).center_y().child(title);
+        return tool_line(t, k);
     };
+    let title = tool_title(t, k);
     let a11y = format!("{} {}", t.title, t.subject);
     let mut row = disclosure(msg_id, i, open, a11y, title, k);
     if open {
@@ -495,7 +505,7 @@ fn format_duration(ms: u64) -> String {
 }
 
 /// A running turn's time, ticking each second: `0s`, `42s`, `1m 05s`, `1h 02m`.
-fn format_elapsed(secs: u64) -> String {
+pub(crate) fn format_elapsed(secs: u64) -> String {
     match secs {
         0..60 => format!("{secs}s"),
         60..3_600 => format!("{}m {:02}s", secs / 60, secs % 60),

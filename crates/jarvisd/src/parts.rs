@@ -38,6 +38,8 @@ pub(crate) enum TurnEvent {
     Context(u64),
     /// The agent read the steer with this id: its prompt belongs in the transcript here.
     Steered(String),
+    /// Work in the background finished, and the agent was told of it here.
+    Background(Vec<String>),
 }
 
 /// The part of a `model_call.completed` payload that sizes the context. `input_tokens`
@@ -166,8 +168,8 @@ pub(crate) fn apply_event(
     let index = match event {
         // The thread keeps the context size, not the message (see `DaemonState`).
         TurnEvent::Context(_) => return None,
-        // The daemon moves a read steer into the transcript itself.
-        TurnEvent::Steered(_) => return None,
+        // The daemon moves a read steer (or a notice) into the transcript itself.
+        TurnEvent::Steered(_) | TurnEvent::Background(_) => return None,
         TurnEvent::Text(text) => {
             msg.push_text(&text);
             return Some(ServerEvent::Delta {
@@ -444,10 +446,9 @@ pub(crate) fn replay_id(session_id: &str, n: usize) -> String {
 }
 
 /// Whether a transcript's user item is a prompt someone typed, rather than a note
-/// Nanocode injected (a cancelled turn, or background tasks finishing).
+/// Nanocode injected (a cancelled turn, or background tasks or subagents finishing).
 pub(crate) fn is_prompt(text: &str) -> bool {
-    let text = text.trim_start();
-    !text.starts_with("<turn_aborted>") && !text.starts_with(TASK_NOTIFICATION)
+    !text.trim_start().starts_with("<turn_aborted>") && background_notices(text).is_none()
 }
 
 const TASK_NOTIFICATION: &str = "<task-notification>";
@@ -603,9 +604,33 @@ fn stored_output(stored: String) -> String {
     }
 }
 
-/// The summaries of the background-task notifications Nanocode injects as a prompt, as the
-/// CLI shows them; `None` for a real prompt.
-fn background_notices(text: &str) -> Option<Vec<String>> {
+/// What a prompt Nanocode injects when subagents finish says to the user: `None` for any
+/// other prompt. The agent gets their results in it, which its reply is about.
+fn subagent_notice(text: &str) -> Option<String> {
+    let (body, mark) = text.trim_end().rsplit_once('\n')?;
+    if !mark.starts_with("<subagent_completion agent_id=") {
+        return None;
+    }
+    let first = body.lines().next()?;
+    if let Some(count) = first.strip_suffix(" subagents finished:") {
+        return Some(format!("{count} subagents finished"));
+    }
+    let (id, what) = first.strip_prefix("Subagent ")?.split_once(' ')?;
+    Some(if what.starts_with("completed") {
+        format!("Subagent {id} finished")
+    } else if what.starts_with("was interrupted") {
+        format!("Subagent {id} was interrupted")
+    } else {
+        first.to_owned()
+    })
+}
+
+/// The summaries of the background tasks and subagents that a prompt Nanocode injects says
+/// finished, as the CLI shows them; `None` for a real prompt.
+pub(crate) fn background_notices(text: &str) -> Option<Vec<String>> {
+    if let Some(notice) = subagent_notice(text) {
+        return Some(vec![notice]);
+    }
     const OPEN: &str = TASK_NOTIFICATION;
     let rest = text.trim_start().strip_prefix(OPEN)?;
     let tag = |notification: &str, name: &str| {
@@ -638,6 +663,55 @@ mod tests {
     use super::*;
     use jarvis_proto::MessageRole;
     use serde_json::json;
+
+    #[test]
+    fn finished_subagents_replay_as_notices() {
+        let done = |first: &str, status: &str| {
+            format!(
+                "{first}\n\nContinue the current task.\n\n\
+                 <subagent_completion agent_id=\"2\" status=\"{status}\" />"
+            )
+        };
+        let items = vec![
+            TranscriptItem::User("Spawn two".into()),
+            TranscriptItem::Assistant("Spawned".into()),
+            TranscriptItem::User(done(
+                "Subagent 2 completed with this structured result:\n\"MANGO\"",
+                "completed",
+            )),
+            TranscriptItem::Assistant("It said MANGO".into()),
+            TranscriptItem::User(done("Subagent 2 failed: no disk", "failed")),
+            TranscriptItem::User(done(
+                "Subagent 2 was interrupted before finishing. Continue",
+                "interrupted",
+            )),
+            TranscriptItem::User(done(
+                "2 subagents finished:\nSubagent 1 completed: a\nSubagent 2 completed: b",
+                "completed",
+            )),
+            TranscriptItem::User("What is <subagent_completion agent_id=?".into()),
+        ];
+        let steers = BTreeMap::from([(1, "What is <subagent_completion agent_id=?".to_owned())]);
+        let messages = replay_steered(items, HarnessKind::Claude, "m", "s", &steers, 0);
+        let shown: Vec<_> = messages
+            .iter()
+            .map(|m| (m.role, m.content.as_str()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (MessageRole::User, "Spawn two"),
+                (MessageRole::Assistant, "Spawned"),
+                (MessageRole::System, "Subagent 2 finished"),
+                (MessageRole::Assistant, "It said MANGO"),
+                (MessageRole::System, "Subagent 2 failed: no disk"),
+                (MessageRole::System, "Subagent 2 was interrupted"),
+                (MessageRole::System, "2 subagents finished"),
+                (MessageRole::User, "What is <subagent_completion agent_id=?"),
+            ]
+        );
+        assert!(messages.last().unwrap().steered, "notices don't count");
+    }
 
     #[test]
     fn classifies_harness_tools() {
