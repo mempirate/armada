@@ -278,6 +278,14 @@ pub struct ThreadRef {
 }
 
 impl ChatMessage {
+    /// The tool calls that wait for the user to allow or decline them.
+    pub fn waiting(&self) -> impl Iterator<Item = &ToolPart> {
+        self.parts.iter().filter_map(|part| match part {
+            MessagePart::Tool(tool) if tool.state == ToolState::Waiting => Some(tool),
+            _ => None,
+        })
+    }
+
     /// A finished message with no parts, harness or model.
     pub fn new(id: String, role: MessageRole, content: String) -> Self {
         Self {
@@ -444,6 +452,11 @@ pub struct ToolPart {
     /// Tool output or error text, truncated by the daemon.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<String>,
+    /// All that the user is asked to allow while the call is [`ToolState::Waiting`]: the whole
+    /// command, the edit's lines after `-` and `+`, or the arguments. `None` when there's no
+    /// more to it than its title and subject.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -465,11 +478,16 @@ pub enum ToolKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolState {
+    /// The agent waits for the user to allow or decline the call (see
+    /// [`ClientRequest::RespondPermission`]).
+    Waiting,
     Running,
     Completed,
     Failed,
     /// The turn ended (or was cancelled) before the call finished.
     Stopped,
+    /// The user didn't allow the call.
+    Declined,
 }
 
 /// The current time in Unix seconds, for [`ChatMessage::sent_at`].
@@ -554,8 +572,14 @@ impl ThreadSnapshot {
         Some(reply.sent_at? + reply.duration_ms.unwrap_or(0) / 1000)
     }
 
-    /// Whether the thread waits on the user: its latest reply finished after they last
-    /// viewed it.
+    /// Whether the thread's agent waits for the user to allow or decline a tool call.
+    pub fn awaits_approval(&self) -> bool {
+        self.messages
+            .last()
+            .is_some_and(|reply| reply.waiting().next().is_some())
+    }
+
+    /// Whether the thread's latest reply finished after the user last viewed it.
     pub fn unread(&self) -> bool {
         self.status != ThreadStatus::Busy
             && self
@@ -744,6 +768,13 @@ pub enum ClientRequest {
     InterruptTurn {
         thread_id: String,
     },
+    /// Allows, this once, or declines tool call `call_id`, which is [`ToolState::Waiting`].
+    /// The first answer counts.
+    RespondPermission {
+        thread_id: String,
+        call_id: String,
+        allow: bool,
+    },
     /// Forks a thread into a new one with the client-chosen id `new_thread_id`.
     ForkThread {
         source_thread_id: String,
@@ -925,6 +956,7 @@ mod tests {
             state: ToolState::Running,
             duration_ms: None,
             output: None,
+            approval: None,
         });
         assert!(msg.set_part(2, tool.clone()));
         assert!(!msg.set_part(4, tool));

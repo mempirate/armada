@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
+use std::fmt::Write;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -27,9 +28,8 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(60);
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long `agy models` and `agy usage` may take: about two seconds, unless the network hangs.
 const ASK_TIMEOUT: Duration = Duration::from_secs(20);
-
-/// What a declined tool call shows: `agy` says the user denied it, who was never asked.
-const DECLINED: &str = "Declined: Antigravity asked for approval, which JARVIS can't show yet.";
+/// How much of what a call wants to do its approval shows. Its start: what's cut is said.
+const APPROVAL_LIMIT: usize = 64 * 1024;
 
 /// The `agy` to run: `$JARVIS_AGY_BIN`, or the one on the `PATH`.
 fn program() -> OsString {
@@ -123,7 +123,24 @@ impl AntigravityTurn {
             steer: None,
         }]);
         let mut accepted = HashSet::new();
+        // Steers to pass on.
+        let mut held: VecDeque<(String, Prompt)> = VecDeque::new();
         let reply = loop {
+            if feed.takes_steers() {
+                for (id, prompt) in held.drain(..) {
+                    match self.acp.prompt(&session, blocks(&prompt)) {
+                        Ok(number) => {
+                            accepted.insert(id.clone());
+                            prompts.push_back(Prompted {
+                                number,
+                                steer: Some(id),
+                            });
+                        }
+                        // `agy` is gone, and the turn with it.
+                        Err(_) => send(TaskUpdate::SteerRefused(id)),
+                    }
+                }
+            }
             nanocode_sync::select! {
                 message = incoming.recv() => {
                     let (number, reply) = match message {
@@ -157,20 +174,17 @@ impl AntigravityTurn {
                     }
                 }
                 Some(command) = self.steers.recv(), if !feed.stopping => match command {
-                    SteerCommand::Send { id, prompt } => {
-                        match self.acp.prompt(&session, blocks(&prompt)) {
-                            Ok(number) => {
-                                accepted.insert(id.clone());
-                                prompts.push_back(Prompted { number, steer: Some(id) });
-                            }
-                            // `agy` is gone, and the turn with it.
-                            Err(_) => send(TaskUpdate::SteerRefused(id)),
-                        }
-                    }
+                    SteerCommand::Send { id, prompt } => held.push_back((id, prompt)),
                     SteerCommand::Withdraw(id) => {
+                        held.retain(|(steer, _)| *steer != id);
                         // `agy` can't give one back.
                         let withdrawn = !accepted.contains(&id);
                         send(TaskUpdate::SteerWithdrawn { id, withdrawn });
+                    }
+                    SteerCommand::Permit { call_id, allow } => {
+                        if let Some((id, answer)) = feed.permit(call_id, allow) {
+                            self.acp.respond(&id, answer);
+                        }
                     }
                 },
                 // `Ok` is an interrupt; an error means the thread was closed.
@@ -181,6 +195,9 @@ impl AntigravityTurn {
                         return Ok(true);
                     }
                     self.acp.cancel(&session);
+                    for (_, (id, _)) in feed.asked.drain() {
+                        self.acp.respond(&id, acp::withdrawn());
+                    }
                     feed.stop_by = Some(Box::pin(nanocode_executor::sleep(STOP_TIMEOUT)));
                 }
                 () = async {
@@ -208,14 +225,8 @@ impl AntigravityTurn {
             Some("max_turn_requests") => {
                 Err("Antigravity reached its limit of steps for one turn".to_owned())
             }
-            // Declining a call ends the turn, without a word.
-            _ => match feed.ended_by {
-                Some(call) => Err(format!(
-                    "Antigravity stopped: it asked for approval to run `{call}`, and JARVIS \
-                     declines what it can't show you yet. Tell it how to go on without that."
-                )),
-                None => Ok(false),
-            },
+            // Declining a call ends the turn too, without a word.
+            _ => Ok(false),
         }
     }
 
@@ -264,11 +275,15 @@ impl AntigravityTurn {
             Incoming::Permission { id, request }
                 if thread_tool(str_at(&request, "/toolCall/name")).is_some() =>
             {
+                let call = str_at(&request, "/toolCall/toolCallId");
+                feed.resuming.insert(call.to_owned());
                 self.acp.respond(&id, acp::allowed(&request));
             }
+            Incoming::Permission { id, .. } if feed.stopping => {
+                self.acp.respond(&id, acp::withdrawn());
+            }
             Incoming::Permission { id, request } => {
-                self.acp.respond(&id, acp::declined(&request));
-                feed.declined(&request);
+                send(TaskUpdate::Event(feed.ask(id, request)));
             }
         }
     }
@@ -313,8 +328,11 @@ struct Feed {
     started: HashMap<String, Instant>,
     /// The calls that were declined.
     declined: HashSet<String>,
-    /// The declined call the turn ended with, unless it goes on after all.
-    ended_by: Option<String>,
+    /// The allowed calls `agy` hasn't said it runs yet.
+    resuming: HashSet<String>,
+    /// The permission requests that wait for the user, each with `agy`'s id for it, by the id
+    /// of the call it's about.
+    asked: HashMap<String, (Value, Value)>,
     /// How many model calls have ended. Each ends with a `usage_update`, which comes after
     /// what the model said and before the tools it called.
     calls: usize,
@@ -336,6 +354,16 @@ fn str_at<'a>(value: &'a Value, pointer: &str) -> &'a str {
 }
 
 impl Feed {
+    /// Whether the turn can be steered now. `agy` refuses that while a call waits for
+    /// approval, until it runs. A declined call ends the turn: the daemon runs the steers left
+    /// after it.
+    fn takes_steers(&self) -> bool {
+        !self.stopping
+            && self.asked.is_empty()
+            && self.resuming.is_empty()
+            && self.declined.is_empty()
+    }
+
     /// The turn took steer `id`. A model call that is under way doesn't know it yet, which
     /// only shows once it said something: before, the steer shows a call early.
     fn taken(&mut self, id: String) {
@@ -367,7 +395,7 @@ impl Feed {
         let text = || Some(str_at(update, "/content/text").to_owned()).filter(|t| !t.is_empty());
         let kind = str_at(update, "/sessionUpdate");
         self.speaking |= matches!(kind, "agent_message_chunk" | "agent_thought_chunk");
-        let event = match kind {
+        Some(match kind {
             "agent_message_chunk" => TurnEvent::Text(text()?),
             "agent_thought_chunk" => TurnEvent::Reasoning(text()?),
             "usage_update" => {
@@ -384,27 +412,29 @@ impl Feed {
             }
             "tool_call_update" => return self.tool_result(update),
             _ => return None,
-        };
-        self.ended_by = None;
-        Some(event)
+        })
     }
 
     /// The result a `tool_call_update` brings, once the call is over.
     fn tool_result(&mut self, update: &Value) -> Option<TurnEvent> {
         let call_id = str_at(update, "/toolCallId").to_owned();
+        if str_at(update, "/status") != "pending" {
+            self.resuming.remove(&call_id);
+        }
         let exit = update
             .pointer("/rawOutput/exit_code")
             .and_then(Value::as_i64);
         let state = match str_at(update, "/status") {
             // `agy` completes a command that failed.
             "completed" if exit.unwrap_or(0) == 0 => ToolState::Completed,
-            "failed" if self.stopping => ToolState::Stopped,
+            "failed" if self.declined.contains(&call_id) => ToolState::Declined,
+            // Declining one of several calls ends the turn, and the others with it.
+            "failed" if self.stopping || self.asked.contains_key(&call_id) => ToolState::Stopped,
             "completed" | "failed" => ToolState::Failed,
             _ => return None,
         };
-        let output = if self.declined.contains(&call_id) {
-            Some(DECLINED.to_owned())
-        } else if state == ToolState::Stopped {
+        self.asked.remove(&call_id);
+        let output = if matches!(state, ToolState::Stopped | ToolState::Declined) {
             None
         } else {
             let output = tool_output(update, state);
@@ -419,13 +449,112 @@ impl Feed {
         })
     }
 
-    /// The call permission request `request` is about was declined.
-    fn declined(&mut self, request: &Value) {
-        let title = one_line(str_at(request, "/toolCall/title"));
-        self.ended_by = Some(title);
-        let call = str_at(request, "/toolCall/toolCallId");
-        self.declined.insert(call.to_owned());
+    /// `agy` asks for the user's permission with `request`, under `id`.
+    fn ask(&mut self, id: Value, request: Value) -> TurnEvent {
+        let call = &request["toolCall"];
+        let call_id = str_at(call, "/toolCallId").to_owned();
+        let mut part = tool_call(call_id.clone(), call);
+        part.state = ToolState::Waiting;
+        part.approval = approval(part.kind, call);
+        self.asked.insert(call_id, (id, request));
+        TurnEvent::Asked(part)
     }
+
+    /// The answer that allows, or declines, call `call_id`, and the id of the request it's
+    /// for; `None` when the call no longer waits for one.
+    fn permit(&mut self, call_id: String, allow: bool) -> Option<(Value, Value)> {
+        let (id, request) = self.asked.remove(&call_id)?;
+        if allow {
+            // It runs from now, rather than since it was asked for.
+            self.started.insert(call_id.clone(), Instant::now());
+            self.resuming.insert(call_id);
+            return Some((id, acp::allowed(&request)));
+        }
+        self.declined.insert(call_id);
+        Some((id, acp::declined(&request)))
+    }
+}
+
+/// All that the user is asked to allow with `call` (see [`jarvis_proto::ToolPart::approval`]).
+fn approval(kind: ToolKind, call: &Value) -> Option<String> {
+    let args = call.get("args").or_else(|| call.get("rawInput"));
+    let mut args = args.and_then(Value::as_object).cloned().unwrap_or_default();
+    // What `agy` says of the call, rather than what it does.
+    for about in ["toolSummary", "toolAction", "WaitMsBeforeAsync"] {
+        args.remove(about);
+    }
+    let blocks = call.get("content").and_then(Value::as_array);
+    let edits = blocks.into_iter().flatten();
+    let edits: Vec<_> = edits
+        .filter(|block| str_at(block, "/type") == "diff")
+        .map(|edit| {
+            let lines = changed_lines(str_at(edit, "/oldText"), str_at(edit, "/newText"));
+            format!("{}\n{lines}", str_at(edit, "/path"))
+        })
+        .collect();
+    let command = args.get("CommandLine").and_then(Value::as_str);
+    let text = if !edits.is_empty() {
+        edits.join("\n\n")
+    } else if let Some(command) = command.filter(|_| kind == ToolKind::Shell) {
+        let command = command.to_owned();
+        args.remove("CommandLine");
+        // Where it runs, for one.
+        let rest = args
+            .iter()
+            .map(|(name, value)| format!("\n{name}: {value}"));
+        std::iter::once(command).chain(rest).collect()
+    } else if args.is_empty() {
+        return None;
+    } else {
+        serde_json::to_string_pretty(&args).unwrap_or_default()
+    };
+    Some(plain(&text))
+}
+
+/// The lines of `new` after `+`, and of `old` after `-`, with those they start and end with
+/// in common after a space.
+fn changed_lines(old: &str, new: &str) -> String {
+    let (old, new): (Vec<_>, Vec<_>) = (old.lines().collect(), new.lines().collect());
+    let same = |(a, b): &(&&str, &&str)| a == b;
+    let start = old.iter().zip(&new).take_while(same).count();
+    let (gone, added) = (&old[start..], &new[start..]);
+    let end = gone.iter().rev().zip(added.iter().rev());
+    let end = end.take_while(same).count();
+    let mark = |mark: char, lines: &[&str]| -> Vec<String> {
+        lines.iter().map(|line| format!("{mark}{line}")).collect()
+    };
+    let lines = [
+        mark(' ', &old[..start]),
+        mark('-', &gone[..gone.len() - end]),
+        mark('+', &added[..added.len() - end]),
+        mark(' ', &gone[gone.len() - end..]),
+    ];
+    lines.concat().join("\n")
+}
+
+/// The start of `text`, with the characters that could make it look like something else
+/// spelled out: control characters, and those that hide or turn text around.
+fn plain(text: &str) -> String {
+    let mut shown = String::new();
+    for (at, c) in text.char_indices() {
+        if shown.len() >= APPROVAL_LIMIT {
+            let _ = write!(shown, "\n… and {} more bytes", text.len() - at);
+            break;
+        }
+        match c {
+            '\n' | '\t' => shown.push(c),
+            c if c.is_control() => shown.extend(c.escape_unicode()),
+            '\u{ad}'
+            | '\u{61c}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{e0000}'..='\u{e007f}' => shown.extend(c.escape_unicode()),
+            c => shown.push(c),
+        }
+    }
+    shown
 }
 
 /// Tool call `call_id` as it starts. `agy` sends its own tool names and arguments beside
@@ -645,9 +774,11 @@ mod tests {
         refused: Vec<String>,
         /// The last size of the context, and the model's window.
         context: (u64, usize),
+        /// The calls that waited for the user's approval.
+        asked: Vec<jarvis_proto::ToolPart>,
     }
 
-    /// What happens to a turn at its first tool call.
+    /// What happens to a turn at its first tool call, or when it asks for approval.
     enum Then<'a> {
         Go,
         Stop,
@@ -655,6 +786,15 @@ mod tests {
         Steer(&'a str),
         /// The same, but at once.
         SteerAtOnce(&'a str),
+        /// The `n`th call it asks approval for is allowed or declined; before that, it's
+        /// steered twice, and the second steer is asked back.
+        Answer {
+            n: usize,
+            allow: bool,
+            steer: Option<&'a str>,
+        },
+        /// It's stopped when it asks for approval.
+        StopAsked,
     }
 
     impl Ran {
@@ -709,6 +849,7 @@ mod tests {
             steered: Vec::new(),
             refused: Vec::new(),
             context: (0, 0),
+            asked: Vec::new(),
         });
         let turn = AntigravityTurn {
             acp: acp.clone(),
@@ -722,7 +863,7 @@ mod tests {
             steers,
             cancel,
         };
-        exec.block_on(turn.run(|update| {
+        let turn = turn.run(|update| {
             let ran = &mut *ran.borrow_mut();
             match update {
                 TaskUpdate::Event(TurnEvent::Steered(id)) => {
@@ -731,7 +872,8 @@ mod tests {
                 TaskUpdate::Event(TurnEvent::Context(tokens)) => ran.context.0 = tokens,
                 TaskUpdate::ContextWindow { tokens, .. } => ran.context.1 = tokens,
                 TaskUpdate::SteerRefused(id) => ran.refused.push(id),
-                TaskUpdate::SteerWithdrawn { withdrawn, .. } => assert!(!withdrawn),
+                // Only one that waited for the user's approval can be.
+                TaskUpdate::SteerWithdrawn { id, withdrawn } => assert_eq!(withdrawn, id == "s2"),
                 TaskUpdate::Event(event) => {
                     if matches!(event, TurnEvent::ToolCall(_)) {
                         let mut first = first_call.borrow_mut();
@@ -742,6 +884,32 @@ mod tests {
                                 *first = Some((cancel, Then::Go));
                             }
                             // Dropping it would close the thread.
+                            go => *first = go,
+                        }
+                    }
+                    if let TurnEvent::Asked(call) = &event {
+                        ran.asked.push(call.clone());
+                        let mut first = first_call.borrow_mut();
+                        match first.take() {
+                            Some((cancel, Then::StopAsked)) => cancel.send(()).unwrap(),
+                            Some((cancel, Then::Answer { n, allow, steer }))
+                                if n == ran.asked.len() =>
+                            {
+                                for (id, text) in ["s1", "s2"].into_iter().zip(steer.iter().cycle())
+                                {
+                                    let (id, prompt) = (id.to_owned(), Prompt::new(*text));
+                                    let send = SteerCommand::Send { id, prompt };
+                                    steer_tx.send(send).ok().unwrap();
+                                }
+                                if steer.is_some() {
+                                    let back = SteerCommand::Withdraw("s2".into());
+                                    steer_tx.send(back).ok().unwrap();
+                                }
+                                let call_id = call.call_id.clone();
+                                let answer = SteerCommand::Permit { call_id, allow };
+                                steer_tx.send(answer).ok().unwrap();
+                                *first = Some((cancel, Then::Go));
+                            }
                             go => *first = go,
                         }
                     }
@@ -758,12 +926,16 @@ mod tests {
                 }
                 _ => panic!("not an Antigravity turn's update"),
             }
-        }));
+        });
+        // One that waits for an answer it doesn't get would never end.
+        let limit = Duration::from_secs(20);
+        let ended = exec.block_on(async { nanocode_executor::timeout(limit, turn).await.is_ok() });
+        assert!(ended, "the turn doesn't end");
         ran.into_inner()
     }
 
     #[test]
-    fn a_turn_shows_its_steps_and_a_declined_call_says_why_it_ended() {
+    fn a_turn_shows_its_steps() {
         let acp = mock_agy::acp(&["tools"]);
         let ran = run(&acp, None, LIST);
         assert_eq!(ran.outcome, Ok(String::new()));
@@ -792,13 +964,145 @@ mod tests {
 
         // The next turn stays in the session.
         let session = ran.session.unwrap();
-        let ran = run(&acp, Some(&session), THREADS);
+        let ran = run_with(&acp, Some(&session), Prompt::new(THREADS), answer(false));
         assert_eq!(ran.session, None);
-        assert_eq!(ran.tools()[0].state, ToolState::Failed);
-        assert_eq!(ran.tools()[0].output.as_deref(), Some(DECLINED));
-        let error = ran.outcome.unwrap_err();
-        assert!(error.contains("`Run mcp_jarvis_list_threads`"), "{error}");
+        // Declined, it ends without a word.
+        assert_eq!(ran.outcome, Ok(String::new()));
+        assert_eq!(ran.tools()[0].state, ToolState::Declined);
+        assert_eq!(ran.tools()[0].output, None);
         acp.shut_down();
+    }
+
+    fn answer(allow: bool) -> Then<'static> {
+        Then::Answer {
+            n: 1,
+            allow,
+            steer: None,
+        }
+    }
+
+    #[test]
+    fn an_allowed_call_runs_and_then_the_turn_is_steered() {
+        let acp = mock_agy::acp(&["approve"]);
+        let prompt = "Run `sleep 3; touch made.txt; echo made` with run_command, then say what it \
+             printed.";
+        let then = Then::Answer {
+            n: 1,
+            allow: true,
+            steer: Some("Also say BANANA at the end."),
+        };
+        let ran = run_with(&acp, None, Prompt::new(prompt), then);
+        assert_eq!(ran.outcome, Ok(String::new()));
+        let command = "sleep 3; touch made.txt; echo made";
+        let asked = &ran.asked[0];
+        assert_eq!(
+            (asked.state, asked.approval.as_deref()),
+            (ToolState::Waiting, Some(command))
+        );
+        let tools = ran.tools();
+        assert_eq!(tools.len(), 1, "the call it asked about");
+        assert_eq!(
+            (tools[0].state, tools[0].approval.as_deref()),
+            (ToolState::Completed, None)
+        );
+        assert_eq!(tools[0].output.as_deref(), Some("made\n"));
+        assert!(ran.reply.content.ends_with("BANANA"));
+        assert_eq!(ran.steered, [("s1".to_owned(), 1)]);
+        assert!(ran.refused.is_empty());
+        acp.shut_down();
+    }
+
+    #[test]
+    fn declining_one_of_two_calls_ends_the_turn_and_the_other() {
+        let acp = mock_agy::acp(&["approve-two"]);
+        let prompt = "In one step, make two parallel run_command calls: `touch a.txt; echo aa` and \
+             `touch b.txt; echo bb`. Then say what each printed.";
+        let then = Then::Answer {
+            n: 2,
+            allow: false,
+            steer: None,
+        };
+        let ran = run_with(&acp, None, Prompt::new(prompt), then);
+        assert_eq!(ran.outcome, Ok(String::new()));
+        let tools: Vec<_> = ran
+            .tools()
+            .iter()
+            .map(|t| (t.subject.as_str(), t.state))
+            .collect();
+        assert_eq!(
+            tools,
+            [
+                ("touch a.txt; echo aa", ToolState::Declined),
+                ("touch b.txt; echo bb", ToolState::Stopped),
+            ]
+        );
+        acp.shut_down();
+    }
+
+    #[test]
+    fn a_subagents_call_waits_for_approval_like_the_agents_own() {
+        let acp = mock_agy::acp(&["approve-subagent"]);
+        let prompt = "Start one subagent whose only job is to run `touch sub.txt; echo sub` with \
+             run_command and report what it printed. Wait for it, then tell me in one sentence.";
+        let ran = run_with(&acp, None, Prompt::new(prompt), answer(true));
+        assert_eq!(ran.outcome, Ok(String::new()));
+        let tools: Vec<_> = ran.tools().iter().map(|t| (t.kind, t.state)).collect();
+        assert_eq!(
+            tools,
+            [
+                (ToolKind::Subagent, ToolState::Completed),
+                (ToolKind::Shell, ToolState::Completed),
+            ]
+        );
+        acp.shut_down();
+    }
+
+    #[test]
+    fn an_interrupt_withdraws_what_a_turn_asks() {
+        let acp = mock_agy::acp(&["approve-stop"]);
+        let prompt = Prompt::new("Run `touch made.txt` with run_command.");
+        let ran = run_with(&acp, None, prompt, Then::StopAsked);
+        assert!(ran.interrupted);
+        assert_eq!(ran.tools()[0].state, ToolState::Stopped);
+        assert_eq!(ran.tools()[0].approval, None);
+        let ran = run(&acp, ran.session.as_deref(), "Say only OK.");
+        assert_eq!(ran.reply.content, "OK");
+        acp.shut_down();
+    }
+
+    #[test]
+    fn approvals_show_all_that_a_call_would_do() {
+        let edit = json!({"content": [{
+            "type": "diff", "path": "/work/a.rs", "oldText": "one\ntwo\nfour\nfive",
+            "newText": "one\nthree\nfour\nfive",
+        }]});
+        let shown = approval(ToolKind::Edit, &edit);
+        assert_eq!(
+            shown.unwrap(),
+            "/work/a.rs\n one\n-two\n+three\n four\n five"
+        );
+        let new = json!({"content": [{
+            "type": "diff", "path": "/work/a.rs", "oldText": null, "newText": "one",
+        }]});
+        assert_eq!(approval(ToolKind::Edit, &new).unwrap(), "/work/a.rs\n+one");
+
+        let run = |command: &str| {
+            let args = json!({"CommandLine": command, "Cwd": "/etc", "toolSummary": "List files"});
+            approval(ToolKind::Shell, &json!({"args": args})).unwrap()
+        };
+        assert_eq!(run("ls\nrm -r x"), "ls\nrm -r x\nCwd: \"/etc\"");
+        // Nothing hides or turns around what it says.
+        assert_eq!(run("ls \u{202e}x\r"), "ls \\u{202e}x\\u{d}\nCwd: \"/etc\"");
+        let long = run(&"é".repeat(APPROVAL_LIMIT));
+        assert!(long.ends_with("more bytes") && long.len() < APPROVAL_LIMIT + 50);
+
+        let call = json!({"args": {"id": 7, "toolSummary": "Look it up"}});
+        assert_eq!(
+            approval(ToolKind::Other, &call).unwrap(),
+            "{\n  \"id\": 7\n}"
+        );
+        let call = json!({"args": {"toolSummary": "Look around"}});
+        assert_eq!(approval(ToolKind::Other, &call), None);
     }
 
     #[test]
@@ -953,7 +1257,8 @@ mod tests {
         let acp = mock_agy::acp(&["resume-tools"]);
         let session = "a828fda6-dba9-4fb4-beef-7e862cf337b9";
         let prompt = "Call list_threads again: what is this thread's id? Just the id.";
-        let ran = run(&acp, Some(session), prompt);
+        // Recorded when the server had another name: the second call isn't let through.
+        let ran = run_with(&acp, Some(session), Prompt::new(prompt), answer(true));
         let states: Vec<_> = ran.tools().iter().map(|t| t.state).collect();
         assert_eq!(states, [ToolState::Failed, ToolState::Completed]);
         let error = ran.tools()[0].output.as_deref().unwrap();

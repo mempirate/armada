@@ -34,7 +34,7 @@ use files::FileIndex;
 use forks::{ForkStore, Kept};
 use mcp::ThreadServer;
 use models::{default_model, model_entry, model_name, model_selection};
-use parts::{TurnEvent, apply_event, finish_message, replay_id, replay_steered};
+use parts::{TurnEvent, apply_event, finish_message, replay_id, replay_steered, tool_mut};
 use registry::{Registry, RegistryWriter, ThreadEntry, ThreadSettings};
 use sessions::{SessionCatalog, StoredSession, antigravity_threads, group_threads, new_items};
 
@@ -385,7 +385,11 @@ impl ThreadRecord {
             .as_mut()
             .map(|task| std::mem::replace(&mut task.started, now));
         let shown = &mut self.snapshot.messages;
+        let mut waiting = Vec::new();
         if let Some(msg) = shown.last_mut().filter(|m| m.streaming) {
+            // What a subagent asks for stays open, and goes along.
+            waiting = msg.waiting().cloned().map(MessagePart::Tool).collect();
+            msg.parts.retain(|part| !waiting.contains(part));
             if msg.content.is_empty() && msg.parts.is_empty() {
                 shown.pop();
             } else {
@@ -396,6 +400,9 @@ impl ThreadRecord {
         }
         shown.extend(messages);
         self.begin_reply();
+        if let Some(reply) = self.snapshot.messages.last_mut() {
+            reply.parts = waiting;
+        }
     }
 
     /// Drops the messages after index `keep` (and the fork points of those).
@@ -1239,6 +1246,19 @@ impl DaemonState {
                     && let Some(cancel) = task.cancel.take()
                 {
                     let _ = cancel.send(());
+                }
+            }
+            ClientRequest::RespondPermission {
+                thread_id,
+                call_id,
+                allow,
+            } => {
+                let Some(idx) = self.thread_index(&thread_id) else {
+                    return self.reply_error(client, Some(thread_id), "Thread not found");
+                };
+                if !self.permit(idx, call_id, allow) {
+                    let text = "That call no longer waits for your approval";
+                    self.reply_error(client, Some(thread_id), text);
                 }
             }
             ClientRequest::ForkThread {
@@ -2833,6 +2853,42 @@ impl DaemonState {
         true
     }
 
+    /// Passes on that the user allows, or declines, tool call `call_id`. Returns whether it
+    /// waited for that: another client may have answered, or its turn ended.
+    fn permit(&mut self, idx: usize, call_id: String, allow: bool) -> bool {
+        let thread = &mut self.threads[idx];
+        let snap = &mut thread.snapshot;
+        let reply = snap.messages.last_mut().filter(|m| m.streaming);
+        let Some((reply, tx)) =
+            reply.zip(thread.task.as_ref().and_then(|t| t.steering.tx.as_ref()))
+        else {
+            return false;
+        };
+        let message_id = reply.id.clone();
+        let Some((index, tool)) =
+            tool_mut(reply, &call_id).filter(|(_, tool)| tool.state == ToolState::Waiting)
+        else {
+            return false;
+        };
+        if tx.send(SteerCommand::Permit { call_id, allow }).is_err() {
+            return false;
+        }
+        tool.state = if allow {
+            ToolState::Running
+        } else {
+            ToolState::Declined
+        };
+        tool.approval = None;
+        let part = MessagePart::Tool(tool.clone());
+        self.clients.broadcast(&ServerEvent::PartUpdated {
+            thread_id: snap.id.clone(),
+            message_id,
+            index,
+            part,
+        });
+        true
+    }
+
     /// The agent read steer `id`: it leaves the queue for the transcript, where it ends the
     /// reply so far; the rest of the turn streams into a new one after it.
     fn steered(&mut self, idx: usize, id: &str) {
@@ -3847,6 +3903,79 @@ mod tests {
             .collect()
     }
 
+    /// The running turn asks for approval of call `id`.
+    fn ask(state: &mut DaemonState, id: &str) {
+        let args = serde_json::json!({"CommandLine": "ls"});
+        let mut call = parts::tool_part(id.into(), "run_command".into(), &args);
+        call.state = ToolState::Waiting;
+        call.approval = Some("ls".into());
+        state.handle_task_update(7, TaskUpdate::Event(TurnEvent::Asked(call)));
+    }
+
+    #[test]
+    fn the_first_answer_to_a_request_counts() {
+        let mut state = daemon(Registry::default(), Vec::new());
+        let mut turn = running(&mut state, "");
+        ask(&mut state, "a");
+        ask(&mut state, "b");
+        assert!(state.threads[0].snapshot.awaits_approval());
+        let respond = |state: &mut DaemonState, call_id: &str, allow| {
+            let request = ClientRequest::RespondPermission {
+                thread_id: state.threads[0].snapshot.id.clone(),
+                call_id: call_id.to_owned(),
+                allow,
+            };
+            state.handle_request(0, request);
+        };
+        respond(&mut state, "a", true);
+        respond(&mut state, "a", false);
+        respond(&mut state, "b", false);
+        respond(&mut state, "c", true);
+        let mut sent = Vec::new();
+        while let Ok(SteerCommand::Permit { call_id, allow }) = turn.try_recv() {
+            sent.push((call_id, allow));
+        }
+        assert_eq!(sent, [("a".to_owned(), true), ("b".to_owned(), false)]);
+        let snap = &state.threads[0].snapshot;
+        let states: Vec<_> = snap.messages[1]
+            .parts
+            .iter()
+            .map(|part| match part {
+                MessagePart::Tool(tool) => (tool.state, tool.approval.is_some()),
+                _ => panic!("not a tool"),
+            })
+            .collect();
+        assert_eq!(
+            states,
+            [(ToolState::Running, false), (ToolState::Declined, false)]
+        );
+        assert!(!snap.awaits_approval());
+    }
+
+    #[test]
+    fn an_open_request_goes_along_when_a_steer_splits_the_reply() {
+        let mut state = daemon(Registry::default(), Vec::new());
+        let _turn = running(&mut state, "Started a subagent");
+        ask(&mut state, "a");
+        state.threads[0].split_reply([ChatMessage::new(
+            "steer".into(),
+            MessageRole::User,
+            "Hurry".into(),
+        )]);
+        let snap = &state.threads[0].snapshot;
+        assert_eq!(
+            shape(&state),
+            [
+                (MessageRole::User, "Check it", false),
+                (MessageRole::Assistant, "Started a subagent", false),
+                (MessageRole::User, "Hurry", false),
+                (MessageRole::Assistant, "", true),
+            ]
+        );
+        assert_eq!(snap.messages[1].waiting().count(), 0);
+        assert!(snap.awaits_approval());
+    }
+
     #[test]
     fn finished_subagents_show_where_the_agent_was_told() {
         let mut state = daemon(Registry::default(), Vec::new());
@@ -3948,6 +4077,7 @@ mod tests {
         let mut sent = || match turn.try_recv() {
             Ok(SteerCommand::Send { id, .. }) => format!("send {id}"),
             Ok(SteerCommand::Withdraw(id)) => format!("withdraw {id}"),
+            Ok(SteerCommand::Permit { call_id, allow }) => format!("permit {call_id} {allow}"),
             Err(_) => "nothing".to_owned(),
         };
 
@@ -4175,6 +4305,7 @@ mod tests {
             state: ToolState::Running,
             duration_ms: None,
             output: None,
+            approval: None,
         };
         state.handle(Inbox::Task(
             7,

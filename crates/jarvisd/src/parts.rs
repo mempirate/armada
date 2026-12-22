@@ -29,6 +29,8 @@ pub(crate) enum TurnEvent {
     Text(String),
     Reasoning(String),
     ToolCall(ToolPart),
+    /// This call, which may be new, waits for the user's approval.
+    Asked(ToolPart),
     ToolResult {
         call_id: String,
         state: ToolState,
@@ -186,20 +188,24 @@ pub(crate) fn apply_event(
             msg.parts.push(MessagePart::Tool(part));
             msg.parts.len() - 1
         }
+        TurnEvent::Asked(asked) => match tool_mut(msg, &asked.call_id) {
+            Some((index, tool)) => {
+                tool.state = asked.state;
+                tool.approval = asked.approval;
+                index
+            }
+            None => {
+                msg.parts.push(MessagePart::Tool(asked));
+                msg.parts.len() - 1
+            }
+        },
         TurnEvent::ToolResult {
             call_id,
             state,
             duration_ms,
             output,
         } => {
-            let (index, tool) =
-                msg.parts
-                    .iter_mut()
-                    .enumerate()
-                    .find_map(|(index, part)| match part {
-                        MessagePart::Tool(tool) if tool.call_id == call_id => Some((index, tool)),
-                        _ => None,
-                    })?;
+            let (index, tool) = tool_mut(msg, &call_id)?;
             let keep_output = state == ToolState::Failed
                 || matches!(
                     tool.kind,
@@ -207,6 +213,7 @@ pub(crate) fn apply_event(
                 );
             tool.state = state;
             tool.duration_ms = duration_ms;
+            tool.approval = None;
             // A message to a thread shows what it said, not that it was delivered.
             if tool.tool != threads::MESSAGE || state == ToolState::Failed {
                 tool.output = output.filter(|_| keep_output);
@@ -230,6 +237,18 @@ pub(crate) fn apply_event(
     })
 }
 
+/// Tool call `call_id` of `msg`, and which part it is.
+pub(crate) fn tool_mut<'a>(
+    msg: &'a mut ChatMessage,
+    call_id: &str,
+) -> Option<(usize, &'a mut ToolPart)> {
+    let mut parts = msg.parts.iter_mut().enumerate();
+    parts.find_map(|(index, part)| match part {
+        MessagePart::Tool(tool) if tool.call_id == call_id => Some((index, tool)),
+        _ => None,
+    })
+}
+
 /// Completes a turn's assistant message: stops unfinished tool calls, records the turn's
 /// duration and adds its outcome (the final text when none streamed, or the error).
 pub(crate) fn finish_message(
@@ -241,9 +260,10 @@ pub(crate) fn finish_message(
     msg.duration_ms = duration_ms;
     for part in &mut msg.parts {
         if let MessagePart::Tool(tool) = part
-            && tool.state == ToolState::Running
+            && matches!(tool.state, ToolState::Running | ToolState::Waiting)
         {
             tool.state = ToolState::Stopped;
+            tool.approval = None;
         }
     }
     match outcome {
@@ -274,6 +294,8 @@ pub(crate) fn tool_part(call_id: String, tool: String, args: &Value) -> ToolPart
         state: ToolState::Running,
         duration_ms: None,
         output: message,
+
+        approval: None,
     }
 }
 
@@ -1035,6 +1057,8 @@ mod tests {
             state: ToolState::Running,
             duration_ms: None,
             output: None,
+
+            approval: None,
         }
     }
 

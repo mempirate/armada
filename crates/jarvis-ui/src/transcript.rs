@@ -9,8 +9,8 @@ use std::rc::Rc;
 use jarvis_proto::{ChatMessage, MessagePart, ToolKind, ToolPart, ToolState};
 use rune::{Color, El, ScrollSpec, col, el, icon, row, spacer, text};
 use rune_kit::{
-    Badge, BadgeVariant, Collapsible, ControlSize, CopyButton, Kit, Markdown, MarkdownStyle,
-    Spinner, glyphs,
+    Badge, BadgeVariant, Button, ButtonVariant, Collapsible, ControlSize, CopyButton, Kit,
+    Markdown, MarkdownStyle, Spinner, glyphs,
 };
 
 use crate::AppState;
@@ -121,23 +121,80 @@ pub(crate) fn assistant_body(
     for (i, part) in errors.chain(answer) {
         body = body.children(part_view(msg, i, part, is_open(i), reply, k));
     }
+    body = body.children(msg.waiting().map(|call| approval_card(msg, call, k)));
     body.child(if msg.streaming {
         let elapsed = msg.sent_at.map(|at| view.now.saturating_sub(at));
-        status_line(msg.parts.last(), elapsed, k)
+        status_line(msg, elapsed, k)
     } else {
         footer(msg, model, k)
     })
 }
 
+/// Asks the user to allow or decline tool call `call`, showing all of what it would do.
+fn approval_card(msg: &ChatMessage, call: &ToolPart, k: &Kit) -> El {
+    let c = &k.c;
+    let agent = msg.harness.map_or("The agent", |harness| harness.label());
+    let (asks, subject) = match call.kind {
+        ToolKind::Shell => ("run a command", ""),
+        ToolKind::Edit => ("edit", call.subject.as_str()),
+        ToolKind::Read | ToolKind::Search => ("read", call.subject.as_str()),
+        ToolKind::Fetch => ("fetch", call.subject.as_str()),
+        _ => ("use", call.title.as_str()),
+    };
+    let lines = call.approval.as_deref().map(|all| all.lines().count());
+    let lines = lines.filter(|&n| n > 10);
+    let answer = |label: &str, variant, allow| {
+        let call_id = call.call_id.clone();
+        Button::new(label)
+            .control_size(ControlSize::Small)
+            .variant(variant)
+            .on_press(move |s: &mut AppState| s.respond_permission(&call_id, allow))
+            .build(k)
+            .key(format!("{label}-{}", call.call_id))
+    };
+    col()
+        .key(format!("approval-{}", call.call_id))
+        .role("group")
+        .label("Approval")
+        .w_full()
+        .my(4.0)
+        .px(12.0)
+        .pt(4.0)
+        .pb(10.0)
+        .gap(4.0)
+        .radius(k.radius.md)
+        .border(1.0, c.warning.border)
+        .child(row().w_full().h(ROW_H).center_y().child(label(
+            &format!("{agent} asks to {asks}"),
+            subject,
+            true,
+            // The box scrolls: there may be more than it shows.
+            lines.map(|n| faint(format!("{n} lines"), k)),
+            k,
+        )))
+        .children(
+            call.approval
+                .as_deref()
+                .map(|all| output_frame(mono(all, c.text_base, k), k)),
+        )
+        .child(
+            row()
+                .gap(8.0)
+                .child(answer("Allow", ButtonVariant::Contrast, true))
+                .child(answer("Decline", ButtonVariant::Neutral, false)),
+        )
+}
+
 /// The open-state index of the steps block itself.
 pub(crate) const STEPS: usize = usize::MAX;
 
-/// "Used 6 tools", or "Used 6 tools · 1 failed" when any of them failed.
+/// "Used 6 tools", or "Used 6 tools · 1 failed" when any of them failed or was declined.
 fn steps_label(steps: &[MessagePart], count: usize, k: &Kit) -> El {
-    let failed = steps
-        .iter()
-        .filter(|p| matches!(p, MessagePart::Tool(t) if t.state == ToolState::Failed))
-        .count();
+    let of = |state| {
+        let ended = |p: &&MessagePart| matches!(p, MessagePart::Tool(t) if t.state == state);
+        steps.iter().filter(ended).count()
+    };
+    let (failed, declined) = (of(ToolState::Failed), of(ToolState::Declined));
     let noun = if count == 1 { "tool" } else { "tools" };
     let title = if count == 0 {
         "Thought".to_owned()
@@ -153,6 +210,7 @@ fn steps_label(steps: &[MessagePart], count: usize, k: &Kit) -> El {
                 .font(k.ty.ui)
                 .color(k.c.danger.fg)
         }))
+        .children((declined > 0).then(|| faint(format!("· {declined} declined"), k)))
 }
 
 /// One part of a turn, or `None` for empty text.
@@ -313,12 +371,19 @@ pub(crate) fn disclosure(
 /// or a dash. `None` keeps the slot empty so rows stay aligned.
 pub(crate) fn marked(state: Option<ToolState>, title: El, k: &Kit) -> El {
     let mark = state.map(|state| match state {
+        ToolState::Waiting => waiting_dot(k),
         ToolState::Running => Spinner::new().size(12.0).build(k),
         ToolState::Completed => icon(&glyphs::CHECK, 12.0).color(k.c.success.icon),
         ToolState::Failed => icon(&glyphs::CLOSE, 12.0).color(k.c.danger.icon),
-        ToolState::Stopped => icon(&glyphs::DASH, 12.0).color(k.c.icon_faint),
+        ToolState::Stopped | ToolState::Declined => icon(&glyphs::DASH, 12.0).color(k.c.icon_faint),
     });
     marked_with(mark, title)
+}
+
+/// Marks what waits for the user.
+pub(crate) fn waiting_dot(k: &Kit) -> El {
+    let d = k.text_size(7.0);
+    el().size(d, d).radius(d / 2.0).fill(k.c.warning.icon)
 }
 
 /// `title` after `mark` in the fixed-width status slot.
@@ -336,7 +401,9 @@ fn marked_with(mark: Option<El>, title: El) -> El {
 /// What tool call `t` does and how it went, on one line.
 fn tool_title(t: &ToolPart, k: &Kit) -> El {
     let meta = match (t.state, t.duration_ms) {
+        (ToolState::Waiting, _) => Some(faint("Waiting for you", k)),
         (ToolState::Stopped, _) => Some(faint("Stopped", k)),
+        (ToolState::Declined, _) => Some(faint("Declined", k)),
         (ToolState::Completed | ToolState::Failed, Some(ms)) => Some(faint(format_duration(ms), k)),
         _ => None,
     };
@@ -445,9 +512,13 @@ fn error_card(title: &str, subject: &str, message: &str, k: &Kit) -> El {
         .child(mono(message, c.text_base, k))
 }
 
-/// What a running turn is doing, from its latest part: "Thinking…", "Running commands…".
-pub(crate) fn activity(latest: Option<&MessagePart>) -> &'static str {
-    match latest {
+/// What a running turn's `reply` says it's doing: what it waits for, or else what its latest
+/// part is, as "Thinking…" or "Running commands…".
+pub(crate) fn activity(reply: Option<&ChatMessage>) -> &'static str {
+    if reply.is_some_and(|reply| reply.waiting().next().is_some()) {
+        return "Waiting for your approval";
+    }
+    match reply.and_then(|reply| reply.parts.last()) {
         None | Some(MessagePart::Reasoning { .. }) => "Thinking…",
         Some(MessagePart::Text { .. }) => "Writing…",
         Some(MessagePart::Tool(t)) if t.state == ToolState::Running => match t.kind {
@@ -462,21 +533,27 @@ pub(crate) fn activity(latest: Option<&MessagePart>) -> &'static str {
     }
 }
 
-/// The live status line: what the turn is doing now, from its latest part, and how long it
-/// has run (`elapsed`, in seconds).
-fn status_line(latest: Option<&MessagePart>, elapsed: Option<u64>, k: &Kit) -> El {
-    let status = activity(latest);
+/// The live status line: what the turn that writes `msg` is doing now, and how long it has
+/// run (`elapsed`, in seconds).
+fn status_line(msg: &ChatMessage, elapsed: Option<u64>, k: &Kit) -> El {
+    let status = activity(Some(msg));
+    let waits = msg.waiting().next().is_some();
+    let mark = if waits {
+        row().size(12.0, 12.0).center().child(waiting_dot(k))
+    } else {
+        Spinner::new().size(12.0).build(k)
+    };
     row()
         .h(ROW_H)
         .gap(8.0)
         .center_y()
-        .child(Spinner::new().size(12.0).build(k))
+        .child(mark)
         .child(text(status).font(k.ty.ui).color(k.c.text_weak))
         .children(elapsed.map(|secs| faint(format_elapsed(secs), k)))
 }
 
 /// The settled lane: copy the answer, then a faint "Model · 12s" ("· Interrupted" when the
-/// user stopped it).
+/// user stopped it, or how else they ended it).
 fn footer(msg: &ChatMessage, model: &str, k: &Kit) -> El {
     let mut meta = match msg.duration_ms {
         Some(ms) => format!("{model} · {}", format_duration(ms)),
@@ -484,6 +561,11 @@ fn footer(msg: &ChatMessage, model: &str, k: &Kit) -> El {
     };
     if msg.interrupted {
         meta.push_str(" · Interrupted");
+    } else if let Some(MessagePart::Tool(last)) = msg.parts.last()
+        && last.state != ToolState::Completed
+        && declined(msg)
+    {
+        meta.push_str(" · Stopped when you declined");
     }
     row()
         .h(ROW_H)
@@ -496,6 +578,13 @@ fn footer(msg: &ChatMessage, model: &str, k: &Kit) -> El {
                 .build(k)
         }))
         .child(faint(meta, k))
+}
+
+/// Whether the user declined one of `msg`'s tool calls.
+fn declined(msg: &ChatMessage) -> bool {
+    let is =
+        |part: &MessagePart| matches!(part, MessagePart::Tool(t) if t.state == ToolState::Declined);
+    msg.parts.iter().any(is)
 }
 
 /// `850ms`, `4.2s`, `12s`, `1m 05s`.

@@ -103,8 +103,10 @@ fn serve() {
             Some(method) => rows.iter().position(|row| {
                 row.sent() && row.method() == Some(method) && text(&row.msg) == text(&asked)
             }),
-            // An answer to a request of `agy`'s.
-            None => (at..rows.len()).find(|&n| rows[n].sent() && rows[n].method().is_none()),
+            // An answer to a request of `agy`'s: the one it got then.
+            None => (at..rows.len())
+                .find(|&n| rows[n].sent() && rows[n].method().is_none())
+                .filter(|&n| rows[n].msg["result"] == asked["result"]),
         };
         at = found.unwrap_or_else(|| panic!("not in the recording: {asked}")) + 1;
         if let Some(was) = rows[at - 1].msg["id"].as_u64() {

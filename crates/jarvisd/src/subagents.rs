@@ -297,6 +297,7 @@ mod tests {
             state: ToolState::Running,
             duration_ms: None,
             output: None,
+            approval: None,
         })))
     }
 

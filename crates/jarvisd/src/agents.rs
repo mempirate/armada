@@ -482,7 +482,8 @@ pub(crate) struct Target {
     pub(crate) selection: ModelSelection,
 }
 
-/// What the daemon tells a running turn about the prompts the user steers it with.
+/// What the daemon tells a running turn: the prompts the user steers it with, and what they
+/// allow.
 pub(crate) enum SteerCommand {
     /// Adds prompt `id` to the turn; the agent reads it at its next step.
     Send {
@@ -491,6 +492,8 @@ pub(crate) enum SteerCommand {
     },
     /// Takes steer `id` back, if the agent hasn't read it yet.
     Withdraw(String),
+    /// The user allows, or declines, tool call `call_id`, which waits for that.
+    Permit { call_id: String, allow: bool },
 }
 
 /// One Nanocode turn, run as its own task so a long turn never blocks the main loop.
@@ -692,6 +695,8 @@ async fn steer(
             }
             send(TaskUpdate::SteerWithdrawn { id, withdrawn });
         }
+        // Nanocode's agents don't ask.
+        SteerCommand::Permit { .. } => {}
     }
 }
 

@@ -710,6 +710,25 @@ impl AppState {
         }
     }
 
+    /// Allows or declines tool call `call_id`, which waits for that.
+    pub(crate) fn respond_permission(&mut self, call_id: &str, allow: bool) {
+        let mut asking = self
+            .threads
+            .iter()
+            .filter_map(|t| t.messages.last().zip(Some(t)));
+        let Some(thread_id) = asking
+            .find(|(reply, _)| reply.waiting().any(|call| call.call_id == call_id))
+            .map(|(_, thread)| thread.id.clone())
+        else {
+            return;
+        };
+        self.send(ClientRequest::RespondPermission {
+            thread_id,
+            call_id: call_id.to_owned(),
+            allow,
+        });
+    }
+
     /// Archives the threads `ids`, or restores them.
     fn archive_threads(&mut self, ids: Vec<String>, archived: bool) {
         if ids.is_empty() {
@@ -728,9 +747,8 @@ impl AppState {
         }
     }
 
-    /// Shows the next thread, after the shown one, that waits on the user (archived ones
-    /// don't).
-    fn show_next_unread(&mut self) {
+    /// Shows the next thread, after the shown one, that waits on the user.
+    fn show_next_waiting(&mut self) {
         let at = self
             .threads
             .iter()
@@ -739,7 +757,7 @@ impl AppState {
         let n = self.threads.len();
         let next = (0..n)
             .map(|i| &self.threads[(at + i) % n])
-            .find(|t| t.unread() && !t.archived)
+            .find(|t| needs_you(t))
             .map(|t| t.id.clone());
         if let Some(id) = next {
             self.select_thread(&id);
@@ -1757,6 +1775,12 @@ fn family_tree(threads: &[ThreadSnapshot], members: &[usize]) -> Vec<(usize, u8)
     out
 }
 
+/// Whether `thread` waits on the user: it asks for approval, or has a reply they haven't read.
+/// Archived ones don't.
+fn needs_you(thread: &ThreadSnapshot) -> bool {
+    !thread.archived && (thread.unread() || thread.awaits_approval())
+}
+
 fn shelf(thread: &ThreadSnapshot, now: u64) -> Shelf {
     if thread.archived {
         return Shelf::Archived;
@@ -1781,7 +1805,7 @@ fn thread_preview(thread: &ThreadSnapshot) -> String {
         if live.is_some_and(|m| m.role == MessageRole::System) {
             return "Compacting…".to_owned();
         }
-        return transcript::activity(live.and_then(|m| m.parts.last())).to_owned();
+        return transcript::activity(live).to_owned();
     }
     let reply = thread
         .messages
@@ -1964,6 +1988,7 @@ fn sidebar_view(s: &AppState, cx: &Cx<AppState>, k: &Kit) -> El {
             .map_or(thread.model.as_str(), |m| m.name.as_str());
         let busy = thread.status == ThreadStatus::Busy;
         let unread = thread.unread();
+        let asks = thread.awaits_approval();
         let failed = thread.status == ThreadStatus::Error;
         // A running thread says so instead of when it last changed.
         let when = (!busy).then(|| thread.last_activity()).flatten().map(|at| {
@@ -1992,7 +2017,9 @@ fn sidebar_view(s: &AppState, cx: &Cx<AppState>, k: &Kit) -> El {
                 weight,
                 ..k.ty.body
             };
-            let mark = if busy {
+            let mark = if asks {
+                Some(transcript::waiting_dot(k))
+            } else if busy {
                 let spinner = rune_kit::Spinner::new().size(k.text_size(12.0));
                 Some(spinner.color(k.c.icon_muted).build(k))
             } else if unread {
@@ -2082,7 +2109,7 @@ fn sidebar_view(s: &AppState, cx: &Cx<AppState>, k: &Kit) -> El {
         }
         let version = (
             (&thread.title, thread.harness, model_name),
-            (thread.status as u8, unread, shelf as u8, depth),
+            (thread.status as u8, unread, asks, shelf as u8, depth),
             (selected, s.dark, k.text_size(1.0).to_bits()),
             preview.clone(),
         );
@@ -2202,11 +2229,7 @@ fn sidebar_view(s: &AppState, cx: &Cx<AppState>, k: &Kit) -> El {
         cx.wake_at_unix(i64::try_from(at.saturating_mul(1000)).unwrap_or(i64::MAX));
     }
 
-    let waiting = s
-        .threads
-        .iter()
-        .filter(|t| t.unread() && !t.archived)
-        .count();
+    let waiting = s.threads.iter().filter(|t| needs_you(t)).count();
     let need_you = if waiting == 0 {
         SidebarRow::new("Nothing needs you").icon(glyph::INBOX)
     } else {
@@ -2217,10 +2240,10 @@ fn sidebar_view(s: &AppState, cx: &Cx<AppState>, k: &Kit) -> El {
     };
     let need_you = need_you
         .height(32.0)
-        .on_select(|s: &mut AppState, _| s.show_next_unread())
+        .on_select(|s: &mut AppState, _| s.show_next_waiting())
         .build(k)
         .key("need-you")
-        .help("Show the next thread with a reply you haven't read");
+        .help("Show the next thread that asks for approval or has a reply you haven't read");
 
     let mut sidebar = Sidebar::new()
         .label("Threads")
@@ -3793,6 +3816,19 @@ fn build_app() -> App<AppState> {
                 thread.queued = std::iter::once(demo::steering())
                     .chain(demo::queued())
                     .collect();
+            }),
+            ("approval", demo::with_approval),
+            ("approval-edit", |s: &mut AppState| {
+                demo::with_approval(s);
+                demo::ask_for_edit(s);
+            }),
+            ("approval-dark", |s: &mut AppState| {
+                demo::with_approval(s);
+                s.dark = true;
+            }),
+            ("approval-declined", |s: &mut AppState| {
+                demo::with_approval(s);
+                demo::decline(s);
             }),
             ("forks", demo::with_forks),
             ("forks-dark", |s: &mut AppState| {
@@ -5411,6 +5447,56 @@ mod tests {
             seen_at: Some(at - 3 * 24 * 3600),
         });
         redraw(&mut rt);
+        assert_eq!(texts_in(&rt, "need-you"), ["1 needs you"]);
+    }
+
+    #[test]
+    fn a_call_waits_until_the_user_allows_or_declines_it() {
+        let mut rt = headless();
+        demo::with_approval(&mut rt.state);
+        demo::ask_for_edit(&mut rt.state);
+        let rx = connect(&mut rt);
+        redraw(&mut rt);
+        assert_eq!(texts_in(&rt, "need-you"), ["2 need you"]);
+        let calls: Vec<_> = {
+            let reply = rt.state.threads[0].messages.last().unwrap();
+            reply.waiting().map(|call| call.call_id.clone()).collect()
+        };
+        let card = texts_in(&rt, &format!("approval-{}", calls[0]));
+        assert!(
+            card.contains(&"Antigravity asks to run a command".to_owned()),
+            "{card:?}"
+        );
+        click(&mut rt, &format!("Allow-{}", calls[0]));
+        click(&mut rt, &format!("Decline-{}", calls[1]));
+        let sent: Vec<_> = rx
+            .try_iter()
+            .filter_map(|request| match request {
+                ClientRequest::RespondPermission {
+                    thread_id,
+                    call_id,
+                    allow,
+                } => Some((thread_id, call_id, allow)),
+                _ => None,
+            })
+            .collect();
+        let thread = rt.state.threads[0].id.clone();
+        assert_eq!(
+            sent,
+            [
+                (thread.clone(), calls[0].clone(), true),
+                (thread, calls[1].clone(), false),
+            ]
+        );
+        // jarvisd says they no longer wait.
+        let reply = rt.state.threads[0].messages.last_mut().unwrap();
+        for part in &mut reply.parts {
+            if let jarvis_proto::MessagePart::Tool(tool) = part {
+                tool.state = jarvis_proto::ToolState::Declined;
+            }
+        }
+        redraw(&mut rt);
+        assert!(texts_in(&rt, &format!("approval-{}", calls[0])).is_empty());
         assert_eq!(texts_in(&rt, "need-you"), ["1 needs you"]);
     }
 

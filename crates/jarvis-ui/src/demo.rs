@@ -360,6 +360,7 @@ fn tool(
         state,
         duration_ms,
         output: (!output.is_empty()).then(|| output.into()),
+        approval: None,
     })
 }
 
@@ -515,6 +516,58 @@ pub(crate) fn streaming_turn() -> [ChatMessage; 2] {
         ..assistant("msg-4", parts, true, None)
     };
     [prompt, answer]
+}
+
+/// The `approval` scene: a turn that waits for the user to allow a command.
+pub(crate) fn with_approval(s: &mut AppState) {
+    *s = state();
+    let [prompt, mut reply] = streaming_turn();
+    reply.harness = Some(HarnessKind::Antigravity);
+    let command = "cargo test --workspace && rm -rf target/debug/incremental";
+    let part = tool(
+        ToolKind::Shell,
+        SHELL,
+        command,
+        ToolState::Waiting,
+        None,
+        "",
+    );
+    reply.parts.truncate(2);
+    reply.parts.push(asking(part, command));
+    let thread = &mut s.threads[0];
+    thread.messages.extend([prompt, reply]);
+    thread.status = ThreadStatus::Busy;
+}
+
+fn asking(mut part: MessagePart, approval: &str) -> MessagePart {
+    if let MessagePart::Tool(tool) = &mut part {
+        tool.approval = Some(approval.into());
+    }
+    part
+}
+
+/// The `approval-edit` scene: it asks to edit a file at the same time.
+pub(crate) fn ask_for_edit(s: &mut AppState) {
+    let (path, kind) = ("/Users/you/.zshrc", ("edit_file", "Edit"));
+    let part = tool(ToolKind::Edit, kind, path, ToolState::Waiting, None, "");
+    let edit = "/Users/you/.zshrc\n export EDITOR=vim\n-export PORT=4000\n+export PORT=7878";
+    if let Some(reply) = s.threads[0].messages.last_mut() {
+        reply.parts.push(asking(part, edit));
+    }
+}
+
+/// The `approval-declined` scene: the user said no, which ended the turn.
+pub(crate) fn decline(s: &mut AppState) {
+    let thread = &mut s.threads[0];
+    thread.status = ThreadStatus::Idle;
+    if let Some(reply) = thread.messages.last_mut() {
+        reply.streaming = false;
+        reply.duration_ms = Some(14_000);
+        if let Some(MessagePart::Tool(tool)) = reply.parts.last_mut() {
+            tool.state = ToolState::Declined;
+            tool.approval = None;
+        }
+    }
 }
 
 /// The `subagents` scene: a turn that ended while its three subagents still work, one done.
@@ -814,6 +867,7 @@ pub(crate) fn with_threads(s: &mut AppState) {
         state: ToolState::Completed,
         duration_ms: Some(12),
         output: Some("Which files are you changing? I'm about to edit `lib.rs`.".into()),
+        approval: None,
     }));
     asked.push_text("I asked; it will answer here.");
     let messages = &mut s.threads[0].messages;

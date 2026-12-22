@@ -228,11 +228,7 @@ pub(crate) fn list<'a>(
             thread.title,
             thread.harness.label(),
             thread.model,
-            if thread.status == ThreadStatus::Busy {
-                "busy"
-            } else {
-                "idle"
-            },
+            state(thread),
             thread
                 .last_activity()
                 .and_then(|at| format_until(now, at))
@@ -247,6 +243,16 @@ pub(crate) fn list<'a>(
         "Other threads in this workspace:\n{lines}\nThis thread is {} \"{}\".",
         own.id, own.title
     )
+}
+
+fn state(thread: &ThreadSnapshot) -> &'static str {
+    if thread.awaits_approval() {
+        "waiting for the user's approval"
+    } else if thread.status == ThreadStatus::Busy {
+        "busy"
+    } else {
+        "idle"
+    }
 }
 
 /// What `read_thread` returns: the latest messages of `thread` before number `before` that
@@ -274,11 +280,7 @@ pub(crate) fn read(thread: &ThreadSnapshot, before: Option<usize>) -> String {
     }
     shown.reverse();
     let first = end + 1 - shown.len();
-    let state = if thread.status == ThreadStatus::Busy {
-        "busy"
-    } else {
-        "idle"
-    };
+    let state = state(thread);
     let mut text = format!("Thread \"{}\", {state}, {count} messages.\n", thread.title);
     if first > 1 {
         let _ = writeln!(text, "Earlier ones: read_thread with before={first}.");
@@ -311,6 +313,8 @@ fn describe(message: &ChatMessage) -> String {
             MessagePart::Tool(tool) => {
                 let state = match tool.state {
                     ToolState::Completed => "",
+                    ToolState::Waiting => " (waiting for the user's approval)",
+                    ToolState::Declined => " (declined by the user)",
                     ToolState::Running => " (running)",
                     ToolState::Failed => " (failed)",
                     ToolState::Stopped => " (stopped)",

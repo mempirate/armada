@@ -161,6 +161,11 @@ pub(crate) fn declined(request: &Value) -> Value {
     answered(request, "reject_once")
 }
 
+/// The answer to a permission request whose turn was told to stop.
+pub(crate) fn withdrawn() -> Value {
+    json!({"outcome": {"outcome": "cancelled"}})
+}
+
 /// Permission for what `request` asks, this once.
 pub(crate) fn allowed(request: &Value) -> Value {
     answered(request, "allow_once")
@@ -177,7 +182,7 @@ fn answered(request: &Value, kind: &str) -> Value {
         .and_then(|o| o.get("optionId"));
     match option {
         Some(option) => json!({"outcome": {"outcome": "selected", "optionId": option}}),
-        None => json!({"outcome": {"outcome": "cancelled"}}),
+        None => withdrawn(),
     }
 }
 
