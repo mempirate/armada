@@ -250,6 +250,9 @@ pub struct ChatMessage {
     /// How long the turn took, once it has finished.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
+    /// What the turn that ends here did to the repository's files, once that's counted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changes: Option<TurnChanges>,
     /// The user stopped the turn before it finished (see [`ClientRequest::InterruptTurn`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub interrupted: bool,
@@ -301,6 +304,7 @@ impl ChatMessage {
             sent_at: None,
             parts: Vec::new(),
             duration_ms: None,
+            changes: None,
             interrupted: false,
             rewind_point: false,
             attachments: Vec::new(),
@@ -676,6 +680,15 @@ impl ThreadSnapshot {
                 .is_some_and(|(seen, replied)| replied > seen)
     }
 
+    /// What the thread's turns changed, added up.
+    pub fn changes(&self) -> TurnChanges {
+        let mut all = TurnChanges::default();
+        for changes in self.messages.iter().filter_map(|m| m.changes) {
+            all += changes;
+        }
+        all
+    }
+
     /// When something last happened in the thread, in Unix seconds: it was created, a message
     /// was sent, or a turn finished. `None` when the thread has no timestamps at all.
     pub fn last_activity(&self) -> Option<u64> {
@@ -695,7 +708,7 @@ pub struct SkillSummary {
 }
 
 /// Lines added and removed.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct LineChanges {
     pub added: u64,
     pub removed: u64,
@@ -705,6 +718,23 @@ impl std::ops::AddAssign for LineChanges {
     fn add_assign(&mut self, more: Self) {
         self.added += more.added;
         self.removed += more.removed;
+    }
+}
+
+/// The lines a turn changed, whoever changed them: the files before it and after.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TurnChanges {
+    #[serde(flatten)]
+    pub lines: LineChanges,
+    /// Another thread worked in the same workspace meanwhile: some may be its changes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared: bool,
+}
+
+impl std::ops::AddAssign for TurnChanges {
+    fn add_assign(&mut self, more: Self) {
+        self.lines += more.lines;
+        self.shared |= more.shared;
     }
 }
 
@@ -1029,6 +1059,12 @@ pub enum ServerEvent {
     QueueUpdated {
         thread_id: String,
         queued: Vec<QueuedPrompt>,
+    },
+    /// A turn's changes were counted, for the message that ended it.
+    TurnCounted {
+        thread_id: String,
+        message_id: String,
+        changes: TurnChanges,
     },
     /// Streamed answer text for a message; apply with [`ChatMessage::push_text`].
     Delta {

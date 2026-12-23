@@ -35,6 +35,7 @@ pub(crate) fn fingerprint(msg: &ChatMessage) -> u64 {
         msg.streaming,
         msg.duration_ms,
         msg.interrupted,
+        msg.changes,
     )
         .hash(&mut h);
     for part in &msg.parts {
@@ -633,6 +634,20 @@ fn footer(msg: &ChatMessage, model: &str, k: &Kit) -> El {
                 .build(k)
         }))
         .child(faint(meta, k))
+        .children(msg.changes.map(|changes| {
+            let whose = if changes.shared {
+                "Lines changed during this turn, by other threads in this workspace too"
+            } else {
+                "Lines changed during this turn"
+            };
+            row()
+                .key("changes")
+                .gap(6.0)
+                .center_y()
+                .help(whose)
+                .child(faint("·", k))
+                .child(crate::line_changes(changes.lines, k))
+        }))
 }
 
 /// Whether the user declined one of `msg`'s tool calls.

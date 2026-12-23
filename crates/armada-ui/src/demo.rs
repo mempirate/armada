@@ -6,7 +6,7 @@ use armada_proto::{
     CallUse, ChatMessage, ContextItem, ContextKind, ContextPart, ContextReport, EffortLevel,
     FileChange, HarnessKind, LineChanges, MessagePart, MessageRole, ModelEntry, QueuedPrompt,
     SkillSummary, Subagent, SubagentState, ThreadRef, ThreadSnapshot, ThreadStatus, TokenUse,
-    ToolKind, ToolPart, ToolState, Unstaged, UsageGroup, UsageLimits, UsageWindow,
+    ToolKind, ToolPart, ToolState, TurnChanges, Unstaged, UsageGroup, UsageLimits, UsageWindow,
     WorkspaceSummary, unix_now,
 };
 
@@ -513,7 +513,16 @@ pub(crate) fn finished_turn() -> ChatMessage {
              the Nanocode links are unchecked.",
         ),
     ];
-    assistant("msg-2", parts, false, Some(48_200))
+    ChatMessage {
+        changes: Some(TurnChanges {
+            lines: LineChanges {
+                added: 3,
+                removed: 3,
+            },
+            shared: false,
+        }),
+        ..assistant("msg-2", parts, false, Some(48_200))
+    }
 }
 
 /// The user prompt and the in-flight answer of the `streaming` scene.

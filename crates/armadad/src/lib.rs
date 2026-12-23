@@ -12,11 +12,11 @@ use std::time::{Duration, Instant};
 
 use antigravity::{AntigravityCompact, AntigravityFork, AntigravityTurn, Conversation, Setup};
 use armada_proto::{
-    Attachment, ChatMessage, ClientRequest, EffortLevel, HarnessKind, ImageSource,
+    Attachment, ChatMessage, ClientRequest, EffortLevel, HarnessKind, ImageSource, LineChanges,
     MAX_SHOWN_IMAGE_BYTES, MessagePart, MessageRole, ModelEntry, QueuedPrompt, ServerEvent,
-    SkillSummary, ThreadRef, ThreadSnapshot, ThreadStatus, ToolState, Unstaged, UsageLimits,
-    WorkspaceSummary, b64, image_mime, is_id, new_id, normalize_title, prompt_title, unix_now,
-    workspace_name,
+    SkillSummary, ThreadRef, ThreadSnapshot, ThreadStatus, ToolState, TurnChanges, Unstaged,
+    UsageLimits, WorkspaceSummary, b64, image_mime, is_id, new_id, normalize_title, prompt_title,
+    unix_now, workspace_name,
 };
 use attachments::AttachmentStore;
 use nanocode::durability::{SessionRecord, SessionSummary};
@@ -166,6 +166,12 @@ pub(crate) enum Inbox {
     FilesFound(ClientId, ServerEvent),
     /// A workspace's skills and git branch, rescanned.
     WorkspaceScanned(PathBuf, WorkspaceState),
+    /// What the turn that ended with this message changed.
+    Counted {
+        thread_id: String,
+        message_id: String,
+        changes: TurnChanges,
+    },
     /// An update from the task with this id.
     Task(u64, TaskUpdate),
     /// Nanocode started a turn in this session, whose agent was idle.
@@ -296,6 +302,9 @@ struct ThreadRecord {
     restored_attachments: Option<BTreeMap<usize, Vec<Attachment>>>,
     /// A restored thread's steers (see [`ThreadEntry::steers`]), until its history arrives.
     restored_steers: Option<BTreeMap<usize, String>>,
+    /// What a restored thread's turns changed (see [`ThreadEntry::changes`]), until its history
+    /// arrives.
+    restored_changes: Option<BTreeMap<usize, TurnChanges>>,
     /// A restored Antigravity thread's history hasn't arrived yet: keeping what the thread
     /// shows would replace it.
     history_pending: bool,
@@ -321,6 +330,7 @@ impl ThreadRecord {
             dropped: Vec::new(),
             restored_attachments: None,
             restored_steers: None,
+            restored_changes: None,
             history_pending: false,
             covered: None,
             context: ContextLog::default(),
@@ -355,6 +365,22 @@ impl ThreadRecord {
             .filter(|(_, m)| m.steered)
             .map(|(n, m)| (n, m.content.clone()))
             .collect()
+    }
+
+    /// What the thread's turns changed, by how many user messages came before their end.
+    fn turn_changes(&self) -> BTreeMap<usize, TurnChanges> {
+        if let Some(restored) = &self.restored_changes {
+            return restored.clone();
+        }
+        let mut prompts = 0;
+        let mut all: BTreeMap<_, TurnChanges> = BTreeMap::new();
+        for message in &self.snapshot.messages {
+            prompts += usize::from(message.role == MessageRole::User);
+            if let Some(changes) = message.changes {
+                *all.entry(prompts).or_default() += changes;
+            }
+        }
+        all
     }
 
     /// The ids of every image the thread shows or will send.
@@ -413,6 +439,7 @@ impl ThreadRecord {
             seen_at: self.snapshot.seen_at,
             attachments: self.prompt_attachments(),
             steers: self.steer_prompts(),
+            changes: self.turn_changes(),
             parent: self.snapshot.parent.clone(),
             context_tokens: self.snapshot.context_tokens,
             used: self.context.total,
@@ -548,6 +575,10 @@ struct RunningTask {
     /// dropping it (e.g. by closing the thread) shuts the turn down.
     cancel: Option<oneshot::Sender<()>>,
     steering: Steering,
+    /// Counts what a turn changes.
+    counter: Option<git::Counter>,
+    /// Another thread's turn ran in the same workspace meanwhile.
+    shared: bool,
 }
 
 impl RunningTask {
@@ -560,6 +591,8 @@ impl RunningTask {
             kind,
             cancel: Some(cancel_tx),
             steering: Steering::default(),
+            counter: None,
+            shared: false,
         };
         (task, cancel)
     }
@@ -1126,6 +1159,11 @@ impl DaemonState {
                     });
                 }
             }
+            Inbox::Counted {
+                thread_id,
+                message_id,
+                changes,
+            } => self.counted(thread_id, message_id, changes),
             Inbox::Task(task_id, update) => {
                 self.handle_task_update(task_id, update);
                 if self.shutdown == Shutdown::Stopping {
@@ -2383,6 +2421,9 @@ impl DaemonState {
                 if !entry.attachments.is_empty() {
                     record.restored_attachments = Some(entry.attachments.clone());
                 }
+                if !entry.changes.is_empty() {
+                    record.restored_changes = Some(entry.changes.clone());
+                }
                 if !entry.steers.is_empty() {
                     record.restored_steers = Some(entry.steers.clone());
                 }
@@ -2530,6 +2571,7 @@ impl DaemonState {
                 let images = thread.restored_attachments.take().unwrap_or_default();
                 // The replay marked the steers.
                 thread.restored_steers = None;
+                show_changes(&mut messages, thread.restored_changes.take().as_ref());
                 let prompts = messages.iter_mut().filter(|m| m.role == MessageRole::User);
                 for (n, prompt) in prompts.enumerate() {
                     if let Some(images) = images.get(&n) {
@@ -2610,7 +2652,7 @@ impl DaemonState {
         let harness = HarnessKind::Antigravity;
         let prompt = self.attachments.prompt(&text, &prompt.attachments, harness);
         let (id, send) = self.new_task();
-        let (task, cancel, steers) = RunningTask::turn(id);
+        let (task, cancel, steers) = self.turn_task(id, idx);
         let recap = self.recap(idx);
         let thread = &mut self.threads[idx];
         let turn = AntigravityTurn {
@@ -2681,7 +2723,7 @@ impl DaemonState {
             return;
         };
         let (id, send) = self.new_task();
-        let (task, cancel, steers) = RunningTask::turn(id);
+        let (task, cancel, steers) = self.turn_task(id, idx);
         let thread = &mut self.threads[idx];
         let Some(idle) = thread.agent.take() else {
             return;
@@ -2727,6 +2769,64 @@ impl DaemonState {
         self.broadcast_queue(idx);
     }
 
+    /// Task `id`, running a turn of thread `idx` whose changes are counted.
+    fn turn_task(
+        &mut self,
+        id: u64,
+        idx: usize,
+    ) -> (
+        RunningTask,
+        oneshot::Receiver<()>,
+        UnboundedReceiver<SteerCommand>,
+    ) {
+        let (mut task, cancel, steers) = RunningTask::turn(id);
+        let workspace = self.threads[idx].snapshot.workspace.clone();
+        let beside = |t: &&mut ThreadRecord| t.snapshot.workspace == workspace;
+        for thread in self.threads.iter_mut().filter(beside) {
+            if let Some(other) = thread.task.as_mut().filter(|t| t.counter.is_some()) {
+                other.shared = true;
+                task.shared = true;
+            }
+        }
+        task.counter = Some(git::Counter::start(workspace.into()));
+        (task, cancel, steers)
+    }
+
+    /// Counts what the turn that `message_id` ended changed, off the main loop.
+    fn count_turn(&self, idx: usize, message_id: String, counter: git::Counter, shared: bool) {
+        let thread_id = self.threads[idx].snapshot.id.clone();
+        let inbox = self.inbox.clone();
+        std::thread::spawn(move || {
+            let lines = counter.finish();
+            if let Some(lines) = lines.filter(|lines| *lines != LineChanges::default()) {
+                let changes = TurnChanges { lines, shared };
+                let _ = inbox.send(Inbox::Counted {
+                    thread_id,
+                    message_id,
+                    changes,
+                });
+            }
+        });
+    }
+
+    /// Shows and saves what a turn changed.
+    fn counted(&mut self, thread_id: String, message_id: String, changes: TurnChanges) {
+        let Some(idx) = self.thread_index(&thread_id) else {
+            return;
+        };
+        let messages = &mut self.threads[idx].snapshot.messages;
+        let Some(message) = messages.iter_mut().find(|m| m.id == message_id) else {
+            return; // rolled back meanwhile
+        };
+        message.changes = Some(changes);
+        self.save_thread(idx);
+        self.clients.broadcast(&ServerEvent::TurnCounted {
+            thread_id,
+            message_id,
+            changes,
+        });
+    }
+
     /// Runs a Nanocode turn as its own task, which reports back through `Inbox::Task`.
     fn spawn_turn(&mut self, idx: usize, prompt: UserPrompt) {
         let snap = &self.threads[idx].snapshot;
@@ -2743,7 +2843,7 @@ impl DaemonState {
             Err(err) => return self.settle(idx, Err(err), None),
         };
         let (id, send) = self.new_task();
-        let (task, cancel, steers) = RunningTask::turn(id);
+        let (task, cancel, steers) = self.turn_task(id, idx);
         // Nanocode carries its own conversations on.
         let moves = self.threads[idx].antigravity.is_some();
         let recap = if moves { self.recap(idx) } else { None };
@@ -2881,8 +2981,12 @@ impl DaemonState {
                         thread.turns.insert(msg.id.clone(), point);
                     }
                 }
-                let task = thread.task.take();
+                let mut task = thread.task.take();
                 let started = task.as_ref().map(|task| task.started);
+                let ended = thread.snapshot.messages.last().map(|m| m.id.clone());
+                let counted = task
+                    .as_mut()
+                    .and_then(|t| Some((t.counter.take()?, t.shared)));
                 // Steers the turn didn't read run after it, but not ones the user took back.
                 if let Some(task) = task
                     && thread.snapshot.queued.iter().any(|p| p.steering)
@@ -2906,6 +3010,9 @@ impl DaemonState {
                 self.settle(idx, outcome, started);
                 // With the size of its context now.
                 self.save_thread(idx);
+                if let Some((message_id, (counter, shared))) = ended.zip(counted) {
+                    self.count_turn(idx, message_id, counter, shared);
+                }
                 self.rescan_workspace(workspace);
                 self.refresh_usage(harness, USAGE_MIN_AGE);
                 self.run_queued(idx);
@@ -3195,6 +3302,27 @@ impl DaemonState {
 fn model_label(models: &[ModelEntry], thread: &ThreadSnapshot) -> String {
     let model = model_name(models, thread.harness, &thread.model);
     format!("{} · {model}", thread.harness.label())
+}
+
+/// Puts what a thread's turns changed back on the replies that ended them (see
+/// [`ThreadEntry::changes`]).
+fn show_changes(messages: &mut [ChatMessage], changes: Option<&BTreeMap<usize, TurnChanges>>) {
+    let Some(changes) = changes else {
+        return;
+    };
+    let users = messages.iter().filter(|m| m.role == MessageRole::User);
+    let mut prompts = users.count();
+    let mut shown = HashSet::new();
+    for message in messages.iter_mut().rev() {
+        message.changes = None;
+        match message.role {
+            MessageRole::User => prompts -= 1,
+            MessageRole::Assistant if shown.insert(prompts) => {
+                message.changes = changes.get(&prompts).copied();
+            }
+            _ => {}
+        }
+    }
 }
 
 fn workspace_summary(path: &Path, state: &WorkspaceState) -> WorkspaceSummary {
@@ -3914,6 +4042,8 @@ mod tests {
             },
             cancel: Some(cancel),
             steering: Steering::default(),
+            counter: None,
+            shared: false,
         });
         prompt(&mut state, &id, "while forking");
         state.handle_task_update(
@@ -3969,6 +4099,8 @@ mod tests {
             kind: TaskKind::Turn,
             cancel: Some(cancel),
             steering: Steering::default(),
+            counter: None,
+            shared: false,
         });
         let mut answer = ChatMessage::new("answer".into(), MessageRole::Assistant, String::new());
         answer.streaming = true;
@@ -4032,6 +4164,8 @@ mod tests {
             kind: TaskKind::Turn,
             cancel: Some(cancel),
             steering: Steering::default(),
+            counter: None,
+            shared: false,
         });
         assert!(state.rollback(0, &ids[0]).is_err(), "not while a turn runs");
         assert!(state.edit_prompt(0, &ids[0], "x".into()).is_err());
@@ -4112,6 +4246,8 @@ mod tests {
             },
             cancel: Some(cancel),
             steering: Steering::default(),
+            counter: None,
+            shared: false,
         });
         state.handle_task_update(
             7,
@@ -4218,8 +4354,81 @@ mod tests {
             kind: TaskKind::Compact,
             cancel: Some(cancel),
             steering: Steering::default(),
+            counter: None,
+            shared: false,
         });
         stopped
+    }
+
+    #[test]
+    fn what_turns_changed_is_shown_and_survives_a_restart() {
+        let mut state = daemon(Registry::default(), Vec::new());
+        let events = clients::test_client(&mut state.clients, 1);
+        let id = create(&mut state, None);
+        let said = |role| ChatMessage::new(new_id(), role, "text".into());
+        let history = || {
+            use MessageRole::{Assistant, System, User};
+            // The second turn was steered, and the third woken by a notice.
+            [
+                User, Assistant, User, Assistant, User, Assistant, System, Assistant,
+            ]
+            .map(said)
+        };
+        state.threads[0].sessions = vec![id.clone()];
+        state.threads[0].snapshot.messages = history().into();
+        while events.try_recv().is_ok() {}
+        let changes = |added, shared| TurnChanges {
+            lines: LineChanges { added, removed: 1 },
+            shared,
+        };
+        for (at, changes) in [(1, changes(5, false)), (7, changes(2, true))] {
+            state.handle(Inbox::Counted {
+                thread_id: id.clone(),
+                message_id: state.threads[0].snapshot.messages[at].id.clone(),
+                changes,
+            });
+        }
+        let event = serde_json::from_str(&events.try_recv().unwrap()).unwrap();
+        assert!(
+            matches!(event, ServerEvent::TurnCounted { changes: c, .. } if c == changes(5, false))
+        );
+        let total = TurnChanges {
+            lines: LineChanges {
+                added: 7,
+                removed: 2,
+            },
+            shared: true,
+        };
+        assert_eq!(state.threads[0].snapshot.changes(), total);
+
+        let claude = model_selection(HarnessKind::Claude, "claude-opus-5-5").unwrap();
+        let listed = vec![stored(&id, claude, 1_000_000)];
+        let mut restarted = daemon(state.registry.clone(), listed);
+        // Saving before the history is here loses nothing.
+        restarted.save_thread(0);
+        restarted.show_history(&id, Ok(history().into()), BTreeMap::new());
+        let messages = &restarted.threads[0].snapshot.messages;
+        let shown: Vec<_> = messages.iter().map(|m| m.changes).collect();
+        assert_eq!(shown[1], Some(changes(5, false)));
+        assert_eq!(shown[7], Some(changes(2, true)));
+        assert_eq!(shown.iter().flatten().count(), 2);
+        assert_eq!(restarted.threads[0].registry_entry().changes.len(), 2);
+    }
+
+    #[test]
+    fn turns_side_by_side_in_a_workspace_know_it() {
+        let mut state = daemon(Registry::default(), Vec::new());
+        for _ in 0..3 {
+            create(&mut state, None);
+        }
+        state.threads[2].snapshot.workspace = "/elsewhere".into();
+        for (idx, shared) in [(0, false), (2, false), (1, true)] {
+            let (task, ..) = state.turn_task(idx as u64, idx);
+            assert_eq!(task.shared, shared, "{idx}");
+            state.threads[idx].task = Some(task);
+        }
+        let shared = |idx: usize| state.threads[idx].task.as_ref().unwrap().shared;
+        assert_eq!([0, 1, 2].map(shared), [true, true, false]);
     }
 
     #[test]
@@ -4501,6 +4710,8 @@ mod tests {
                 tx: Some(tx),
                 ..Steering::default()
             },
+            counter: None,
+            shared: false,
         });
         let mut answer = ChatMessage::new("answer".into(), MessageRole::Assistant, String::new());
         answer.streaming = true;
@@ -4747,6 +4958,8 @@ mod tests {
             kind: TaskKind::Turn,
             cancel: Some(cancel),
             steering: Steering::default(),
+            counter: None,
+            shared: false,
         });
         let mut answer = ChatMessage::new("answer".into(), MessageRole::Assistant, String::new());
         answer.streaming = true;
@@ -4794,6 +5007,8 @@ mod tests {
             kind: TaskKind::Turn,
             cancel: Some(cancel),
             steering: Steering::default(),
+            counter: None,
+            shared: false,
         });
         let mut answer = ChatMessage::new("answer".into(), MessageRole::Assistant, String::new());
         answer.streaming = true;
@@ -4859,6 +5074,8 @@ mod tests {
             kind: TaskKind::Turn,
             cancel: Some(cancel),
             steering: Steering::default(),
+            counter: None,
+            shared: false,
         });
         prompt(&mut state, &id, "first");
         prompt(&mut state, &id, "second");
@@ -5026,6 +5243,8 @@ mod tests {
             kind: TaskKind::Turn,
             cancel: Some(cancel),
             steering: Steering::default(),
+            counter: None,
+            shared: false,
         });
         // A restart's fresh session, listed before the task reports it as the thread's.
         let restarted = new_id();
@@ -5213,6 +5432,8 @@ mod tests {
             kind: TaskKind::Turn,
             cancel: Some(cancel),
             steering: Steering::default(),
+            counter: None,
+            shared: false,
         });
         state.handle_request(
             0,

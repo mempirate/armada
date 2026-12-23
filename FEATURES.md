@@ -18,8 +18,7 @@
 ### Other
 
 - [x] Usage limits stats
-- [ ] Code changes stats per turn, per thread, per git
-  - [x] Unstaged changes beside the branch
+- [x] Code changes stats per turn, per thread, and unstaged ones beside the branch
 - [ ] Projects and worktrees
   - [x] Show each thread's git branch and worktree
 - [x] Interrupt with ESC

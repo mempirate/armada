@@ -410,6 +410,7 @@ mod tests {
             seen_at: None,
             attachments: Default::default(),
             steers: Default::default(),
+            changes: std::collections::BTreeMap::new(),
             parent: None,
             context_tokens: None,
             used: armada_proto::CallUse::default(),

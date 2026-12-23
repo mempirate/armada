@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
-use armada_proto::{Attachment, CallUse, EffortLevel, HarnessKind};
+use armada_proto::{Attachment, CallUse, EffortLevel, HarnessKind, TurnChanges};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,6 +56,10 @@ pub(crate) struct ThreadEntry {
     /// from prompts.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) steers: BTreeMap<usize, String>,
+    /// What the thread's turns changed (see [`armada_proto::ChatMessage::changes`]), by how
+    /// many user messages came before their end.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) changes: BTreeMap<usize, TurnChanges>,
     /// The thread this one was forked from (see [`armada_proto::ThreadSnapshot::parent`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) parent: Option<String>,
@@ -193,6 +197,7 @@ mod tests {
                     }],
                 )]),
                 steers: BTreeMap::from([(2, "Also check the docs".into())]),
+                changes: BTreeMap::new(),
                 parent: Some("t0".into()),
                 context_tokens: Some(84_000),
                 used: CallUse::default(),

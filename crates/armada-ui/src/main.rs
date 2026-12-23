@@ -1518,6 +1518,16 @@ impl AppState {
                 }
                 true
             }
+            ServerEvent::TurnCounted {
+                thread_id,
+                message_id,
+                changes,
+            } => {
+                let messages = self.thread_mut(&thread_id).map(|t| &mut t.messages);
+                let ended = messages.and_then(|m| m.iter_mut().find(|m| m.id == message_id));
+                let known = ended.map(|message| message.changes = Some(changes));
+                known.is_some()
+            }
             ServerEvent::ContextInspected { thread_id, report } => {
                 self.context_inspected(&thread_id, report)
             }
@@ -2130,6 +2140,7 @@ fn sidebar_view(s: &AppState, cx: &Cx<AppState>, k: &Kit) -> El {
             preview = format!("{} · {preview}", workspace_name(&thread.workspace));
         }
         let git = s.workspace_git_label(&thread.workspace);
+        let changes = thread.changes();
         let renaming = s.renaming.as_deref() == Some(thread.id.as_str());
         // Handlers capture only the id, so a reused row never goes stale.
         let build = || {
@@ -2266,7 +2277,11 @@ fn sidebar_view(s: &AppState, cx: &Cx<AppState>, k: &Kit) -> El {
                             .min_w(0.0),
                     )
             });
-            let sub_text = if git.is_some() && !preview.is_empty() {
+            let changed = (changes.lines != LineChanges::default()).then(|| {
+                let changed = line_changes(changes.lines, k).key("changes");
+                changed.a11y_hidden()
+            });
+            let sub_text = if (git.is_some() || changed.is_some()) && !preview.is_empty() {
                 format!("· {preview}")
             } else {
                 preview.clone()
@@ -2289,6 +2304,7 @@ fn sidebar_view(s: &AppState, cx: &Cx<AppState>, k: &Kit) -> El {
                 .gap(4.0)
                 .center_y()
                 .children(git_el)
+                .children(changed)
                 .children(subtitle);
             let delete = (shelf == Shelf::Archived).then(|| {
                 // Deleting is for the archive: elsewhere a row only archives.
@@ -2376,7 +2392,7 @@ fn sidebar_view(s: &AppState, cx: &Cx<AppState>, k: &Kit) -> El {
                 theme::accent(k).color,
                 k.text_size(1.0).to_bits(),
             ),
-            (when.clone(), git.clone(), preview.clone()),
+            (when.clone(), git.clone(), preview.clone(), changes),
         );
         rune::memo(thread_row_key(&thread.id), version, build)
     };
@@ -4792,6 +4808,44 @@ mod tests {
         let shown = texts_in(&rt, "subagents").join("|");
         assert!(shown.contains("Explore") && !shown.contains("subagents"));
         assert!(shown.contains("the registry only adds titles"));
+    }
+
+    #[test]
+    fn a_turns_line_count_shows_under_it_and_adds_to_the_threads() {
+        let mut rt = headless();
+        let row = thread_row_key("thread-1");
+        let counts = |rt: &Runtime<AppState>, within: &str| -> Vec<String> {
+            let texts = texts_in(rt, within).into_iter();
+            texts.filter(|t| t.starts_with(['+', '−'])).collect()
+        };
+        assert_eq!(counts(&rt, "msg-msg-2"), ["+3", "−3"]);
+        assert_eq!(counts(&rt, &row), ["+3", "−3"]);
+
+        // A second turn's count arrives after the reply.
+        let messages = &mut rt.state.current_thread_mut().unwrap().messages;
+        let mut reply = messages[1].clone();
+        (reply.id, reply.changes) = ("again".into(), None);
+        messages.push(reply);
+        redraw(&mut rt);
+        assert!(counts(&rt, "msg-again").is_empty());
+        let counted = |message_id: &str| ServerEvent::TurnCounted {
+            thread_id: "thread-1".into(),
+            message_id: message_id.into(),
+            changes: armada_proto::TurnChanges {
+                lines: LineChanges {
+                    added: 40,
+                    removed: 0,
+                },
+                shared: true,
+            },
+        };
+        assert!(rt.state.apply_server_event(counted("again")));
+        assert!(!rt.state.apply_server_event(counted("gone")));
+        redraw(&mut rt);
+        assert_eq!(counts(&rt, "msg-again"), ["+40"], "no lines removed");
+        assert_eq!(counts(&rt, &row), ["+43", "−3"]);
+        let shared = |e: rune::ElementInfo| e.help.is_some_and(|h| h.contains("other threads"));
+        assert!(rt.elements().into_iter().any(shared));
     }
 
     #[test]
