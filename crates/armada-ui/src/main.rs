@@ -168,6 +168,44 @@ fn turn_end(messages: &[ChatMessage], at: usize) -> Option<usize> {
     end.filter(|&i| !messages[i].streaming)
 }
 
+/// Last reported geometry of `"transcript-scroll"`, so keyboard scrolling can glide smoothly
+/// via Rune's `Tx::scroll_to_with_hand` and accumulate rapid key repeats mid-glide.
+#[derive(Clone, Copy, Debug, Default)]
+struct TranscriptScroll {
+    offset: f32,
+    max: f32,
+    viewport_h: f32,
+    aim: Option<f32>,
+}
+
+impl TranscriptScroll {
+    fn observe(&mut self, pos: rune::ScrollPos) {
+        let prev = self.offset;
+        self.offset = pos.offset[1];
+        self.max = pos.max[1];
+        self.viewport_h = pos.viewport[1];
+        if let Some(aim) = self.aim {
+            let arrived = (self.offset - aim).abs() < 0.5;
+            let external = pos.source != rune::ScrollSource::Direct;
+            let away = (self.offset - aim).abs() > (prev - aim).abs() + 0.5;
+            if arrived || external || away {
+                self.aim = None;
+            }
+        }
+    }
+
+    fn page_step(&self) -> f32 {
+        (self.viewport_h * 0.9).max(TRANSCRIPT_SCROLL_STEP)
+    }
+
+    fn target(&mut self, delta: f32) -> f32 {
+        let base = self.aim.unwrap_or(self.offset);
+        let next = (base + delta).clamp(0.0, self.max.max(0.0));
+        self.aim = ((next - self.offset).abs() >= 0.5).then_some(next);
+        next
+    }
+}
+
 pub(crate) struct AppState {
     dark: bool,
     /// The accent the user picked ([`AppState::shown_accent`] is the one on screen).
@@ -209,6 +247,7 @@ pub(crate) struct AppState {
     pub(crate) overlay: ActiveOverlay,
     /// The diagram viewer's zoom and pan (see [`diagrams::build_viewer`]).
     pub(crate) diagram_zoom: rune_kit::ZoomPan,
+    transcript_scroll: TranscriptScroll,
     /// Parts the user opened in assistant messages, by message id.
     open_parts: HashMap<String, BTreeSet<usize>>,
     /// The assistant messages of finished turns whose steps the user opened, by id.
@@ -271,6 +310,7 @@ impl AppState {
             pictures: Pictures::default(),
             overlay: ActiveOverlay::None,
             diagram_zoom: rune_kit::ZoomPan::new(),
+            transcript_scroll: TranscriptScroll::default(),
             open_parts: HashMap::new(),
             open_steps: HashSet::new(),
             hidden_steps: HashSet::new(),
@@ -605,6 +645,7 @@ impl AppState {
     pub(crate) fn select_thread(&mut self, id: &str) {
         let before = self.new_thread_workspace();
         id.clone_into(&mut self.selected_thread);
+        self.transcript_scroll.aim = None;
         self.mark_seen();
         self.fetch_pictures();
         if self.new_thread_workspace() != before {
@@ -1160,6 +1201,7 @@ impl AppState {
 
     /// Puts the cursor on message `id` and glides it to the middle of the transcript.
     fn navigate_to(&mut self, id: String, tx: &mut Tx) {
+        self.transcript_scroll.aim = None;
         tx.scroll_center_in("transcript", turn_key(&id));
         self.mode = Mode::Navigate(id);
     }
@@ -1191,13 +1233,11 @@ impl AppState {
             rune::Key::Down => at.saturating_add(1).min(last),
             rune::Key::Up => at.saturating_sub(1),
             rune::Key::PageUp => {
-                tx.scroll_page("transcript-scroll", -1);
-                tx.live_only();
+                self.glide_transcript(-self.transcript_scroll.page_step(), tx);
                 return true;
             }
             rune::Key::PageDown => {
-                tx.scroll_page("transcript-scroll", 1);
-                tx.live_only();
+                self.glide_transcript(self.transcript_scroll.page_step(), tx);
                 return true;
             }
             rune::Key::Text(t) => match t.as_str() {
@@ -3764,6 +3804,10 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .py(20.0)
         .items_center()
         .scroll(ScrollSpec { stick_bottom: true })
+        .on_scroll_offset_state(|s: &mut AppState, pos, tx| {
+            s.transcript_scroll.observe(pos);
+            tx.live_only();
+        })
         .child(transcript_inner);
 
     let transcript =
@@ -3924,7 +3968,7 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                         return true;
                     }
                     s.current_thread().is_some()
-                        && scroll_transcript_key(ev, s.draft.text.is_empty(), false, tx)
+                        && s.scroll_transcript_key(ev, s.draft.text.is_empty(), false, tx)
                 })
                 .build(k)
                 .key("composer-input"),
@@ -4054,39 +4098,45 @@ fn next_zoom(zoom: f32, dir: i32) -> f32 {
     ZOOM_STEPS[next]
 }
 
-/// Distance one Up or Down arrow press scrolls the transcript (points).
-const TRANSCRIPT_SCROLL_STEP: f64 = 64.0;
+/// Distance one Up/Down arrow or `j`/`k` press scrolls the transcript (points).
+const TRANSCRIPT_SCROLL_STEP: f32 = 64.0;
 
-/// Scrolls the transcript on plain PageUp/PageDown, Up/Down (when `allow_arrows`), and
-/// `j`/`k` (when `allow_vim`).
-fn scroll_transcript_key(
-    ev: &KeyEvent,
-    allow_arrows: bool,
-    allow_vim: bool,
-    tx: &mut Tx,
-) -> bool {
-    if ev.mods != rune::Mods::default() {
-        return false;
+impl AppState {
+    fn glide_transcript(&mut self, delta: f32, tx: &mut Tx) {
+        let target = self.transcript_scroll.target(delta);
+        tx.scroll_to_with_hand(
+            "transcript-scroll",
+            0.0,
+            target,
+            rune::WheelCurve::FAST_START_SPRING,
+        );
+        tx.live_only();
     }
-    match &ev.key {
-        rune::Key::PageUp => tx.scroll_page("transcript-scroll", -1),
-        rune::Key::PageDown => tx.scroll_page("transcript-scroll", 1),
-        rune::Key::Up if allow_arrows => {
-            tx.scroll_by_f64("transcript-scroll", None, Some(-TRANSCRIPT_SCROLL_STEP))
+
+    /// Smoothly glides the transcript on plain PageUp/PageDown, Up/Down (when `allow_arrows`),
+    /// and `j`/`k` (when `allow_vim`).
+    fn scroll_transcript_key(
+        &mut self,
+        ev: &KeyEvent,
+        allow_arrows: bool,
+        allow_vim: bool,
+        tx: &mut Tx,
+    ) -> bool {
+        if ev.mods != rune::Mods::default() {
+            return false;
         }
-        rune::Key::Down if allow_arrows => {
-            tx.scroll_by_f64("transcript-scroll", None, Some(TRANSCRIPT_SCROLL_STEP))
-        }
-        rune::Key::Text(t) if allow_vim && t == "k" => {
-            tx.scroll_by_f64("transcript-scroll", None, Some(-TRANSCRIPT_SCROLL_STEP))
-        }
-        rune::Key::Text(t) if allow_vim && t == "j" => {
-            tx.scroll_by_f64("transcript-scroll", None, Some(TRANSCRIPT_SCROLL_STEP))
-        }
-        _ => return false,
+        let delta = match &ev.key {
+            rune::Key::PageUp => -self.transcript_scroll.page_step(),
+            rune::Key::PageDown => self.transcript_scroll.page_step(),
+            rune::Key::Up if allow_arrows => -TRANSCRIPT_SCROLL_STEP,
+            rune::Key::Down if allow_arrows => TRANSCRIPT_SCROLL_STEP,
+            rune::Key::Text(t) if allow_vim && t == "k" => -TRANSCRIPT_SCROLL_STEP,
+            rune::Key::Text(t) if allow_vim && t == "j" => TRANSCRIPT_SCROLL_STEP,
+            _ => return false,
+        };
+        self.glide_transcript(delta, tx);
+        true
     }
-    tx.live_only();
-    true
 }
 
 /// Keys nothing else took: Enter goes to the composer, and arrows / `j` / `k` / Page Up /
@@ -4102,7 +4152,7 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.focus_composer(tx);
         return true;
     }
-    scroll_transcript_key(ev, true, s.mode == Mode::Insert, tx)
+    s.scroll_transcript_key(ev, true, s.mode == Mode::Insert, tx)
 }
 
 fn on_key_capture(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -5654,61 +5704,85 @@ mod tests {
                 .expect("last turn")
                 .rect[1]
         };
+        let settle = |rt: &mut rune::Runtime<AppState>| {
+            for _ in 0..90 {
+                rt.frame(1.0 / 60.0);
+            }
+        };
 
-        // 1. Clicking in the transcript (composer unfocused): Up/Down/PageUp/PageDown scroll.
+        // 1. Clicking in the transcript (composer unfocused): Up/Down/PageUp/PageDown glide smoothly.
         click(&mut rt, "transcript");
         let at_bottom = last_y(&mut rt);
         press(&mut rt, Key::Up);
-        let after_up = last_y(&mut rt);
+        let mid_up = last_y(&mut rt);
         assert!(
-            (after_up - at_bottom - TRANSCRIPT_SCROLL_STEP as f32).abs() < 2.0,
-            "Up should scroll up by one step: {at_bottom} -> {after_up}"
+            mid_up > at_bottom + 1.0 && mid_up < at_bottom + TRANSCRIPT_SCROLL_STEP - 1.0,
+            "Up should glide smoothly instead of jumping in one frame: {at_bottom} -> {mid_up}"
+        );
+        // Pressing Up again mid-glide accumulates both steps smoothly.
+        press(&mut rt, Key::Up);
+        settle(&mut rt);
+        let after_two_up = last_y(&mut rt);
+        assert!(
+            (after_two_up - at_bottom - 2.0 * TRANSCRIPT_SCROLL_STEP).abs() < 2.0,
+            "Two Up presses should accumulate: {at_bottom} -> {after_two_up}"
         );
         press(&mut rt, Key::Down);
+        press(&mut rt, Key::Down);
+        settle(&mut rt);
         assert!(
             (last_y(&mut rt) - at_bottom).abs() < 2.0,
-            "Down should scroll back to the bottom"
+            "Down should glide back to the bottom"
         );
+        let after_up = at_bottom + TRANSCRIPT_SCROLL_STEP;
         press(&mut rt, Key::PageUp);
+        settle(&mut rt);
         let after_pgup = last_y(&mut rt);
         assert!(
             after_pgup > after_up + 100.0,
-            "PageUp should scroll up by a page: {after_up} -> {after_pgup}"
+            "PageUp should glide up by a page: {after_up} -> {after_pgup}"
         );
         press(&mut rt, Key::PageDown);
+        settle(&mut rt);
         assert!(
             (last_y(&mut rt) - at_bottom).abs() < 2.0,
             "PageDown should return to the bottom"
         );
         type_text(&mut rt, "k");
+        settle(&mut rt);
         assert!(
             (last_y(&mut rt) - after_up).abs() < 2.0,
-            "k when unfocused should scroll up"
+            "k when unfocused should glide up"
         );
         type_text(&mut rt, "j");
+        settle(&mut rt);
         assert!(
             (last_y(&mut rt) - at_bottom).abs() < 2.0,
-            "j when unfocused should scroll back down"
+            "j when unfocused should glide back down"
         );
 
-        // 2. Empty focused composer: Up/Down and PageUp/PageDown scroll, j/k type into draft.
+        // 2. Empty focused composer: Up/Down and PageUp/PageDown glide, j/k type into draft.
         click(&mut rt, "composer-input");
         press(&mut rt, Key::Up);
+        settle(&mut rt);
         assert!(
             (last_y(&mut rt) - after_up).abs() < 2.0,
             "Up in empty composer scrolls transcript"
         );
         press(&mut rt, Key::Down);
+        settle(&mut rt);
         assert!(
             (last_y(&mut rt) - at_bottom).abs() < 2.0,
             "Down in empty composer scrolls transcript back"
         );
         press(&mut rt, Key::PageUp);
+        settle(&mut rt);
         assert!(
             (last_y(&mut rt) - after_pgup).abs() < 2.0,
             "PageUp in empty composer scrolls transcript"
         );
         press(&mut rt, Key::PageDown);
+        settle(&mut rt);
         assert!((last_y(&mut rt) - at_bottom).abs() < 2.0);
         type_text(&mut rt, "k");
         type_text(&mut rt, "j");
@@ -5720,16 +5794,19 @@ mod tests {
 
         // 3. Non-empty focused composer: Up/Down stay in the draft, PageUp/PageDown still scroll.
         press(&mut rt, Key::Up);
+        settle(&mut rt);
         assert!(
             (last_y(&mut rt) - at_bottom).abs() < 2.0,
             "Up with draft text must not scroll transcript"
         );
         press(&mut rt, Key::PageUp);
+        settle(&mut rt);
         assert!(
             (last_y(&mut rt) - after_pgup).abs() < 2.0,
             "PageUp with draft text still pages transcript"
         );
         press(&mut rt, Key::PageDown);
+        settle(&mut rt);
         assert!((last_y(&mut rt) - at_bottom).abs() < 2.0);
 
         // 4. Navigate mode: PageUp/PageDown scroll while Up/Down keep moving the cursor.
@@ -5737,11 +5814,13 @@ mod tests {
         assert_eq!(cursor(&rt), Some("long-7"));
         let nav_bottom = last_y(&mut rt);
         press(&mut rt, Key::PageUp);
+        settle(&mut rt);
         assert!(
             last_y(&mut rt) > nav_bottom + 100.0,
             "PageUp in navigate mode scrolls transcript"
         );
         press(&mut rt, Key::PageDown);
+        settle(&mut rt);
         assert!((last_y(&mut rt) - nav_bottom).abs() < 2.0);
         press(&mut rt, Key::Up);
         assert_eq!(cursor(&rt), Some("long-6"));
