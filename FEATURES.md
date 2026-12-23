@@ -19,7 +19,9 @@
 
 - [x] Usage limits stats
 - [x] Code changes stats per turn, per thread, and unstaged ones beside the branch
-- [ ] Projects and worktrees
+- [x] Projects and worktrees
+  - [x] Switch or create branches (`/branch`) and worktrees (`/worktree`)
+  - [ ] Move a thread to another worktree
   - [x] Show each thread's git branch and worktree
 - [x] Interrupt with ESC
 - [x] ESC enters navigation mode (j, k) for going up and down messages

@@ -162,8 +162,10 @@ pub(crate) enum Inbox {
     Request(ClientId, ClientRequest),
     /// A client's `OpenWorkspace` for the path it sent, resolved off the main loop.
     WorkspaceOpened(ClientId, String, std::result::Result<PathBuf, String>),
-    /// The answer to a client's `SearchFiles`, found off the main loop.
-    FilesFound(ClientId, ServerEvent),
+    /// The answer to a client's request, found off the main loop.
+    Answer(ClientId, ServerEvent),
+    /// How a client's `SwitchBranch` of this workspace went.
+    Switched(ClientId, PathBuf, std::result::Result<(), String>),
     /// A workspace's skills and git branch, rescanned.
     WorkspaceScanned(PathBuf, WorkspaceState),
     /// What the turn that ended with this message changed.
@@ -1148,7 +1150,13 @@ impl DaemonState {
                 let answer = ServerEvent::WorkspaceOpened { requested, path };
                 self.clients.send(client, &answer);
             }
-            Inbox::FilesFound(client, found) => self.clients.send(client, &found),
+            Inbox::Answer(client, answer) => self.clients.send(client, &answer),
+            Inbox::Switched(client, path, switched) => {
+                if let Err(message) = switched {
+                    self.reply_error(client, None, message);
+                }
+                self.rescan_workspace(path);
+            }
             Inbox::WorkspaceScanned(path, scanned) => {
                 if let Some(known) = self.workspaces.get_mut(&path)
                     && *known != scanned
@@ -1294,6 +1302,54 @@ impl DaemonState {
                 nanocode_executor::spawn_blocking(move || {
                     let opened = resolve_workspace(&path);
                     let _ = inbox.send(Inbox::WorkspaceOpened(client, path, opened));
+                });
+            }
+            ClientRequest::ListBranches { workspace } => {
+                let inbox = self.inbox.clone();
+                nanocode_executor::spawn_blocking(move || {
+                    let branches = git::branches(Path::new(&workspace)).unwrap_or_default();
+                    let listed = ServerEvent::BranchesListed {
+                        workspace,
+                        branches,
+                    };
+                    let _ = inbox.send(Inbox::Answer(client, listed));
+                });
+            }
+            ClientRequest::SwitchBranch {
+                workspace,
+                branch,
+                create,
+            } => {
+                // One of them may be a folder in the other.
+                let path = PathBuf::from(&workspace);
+                let here = |t: &&ThreadRecord| {
+                    let other = t.workspace();
+                    other.starts_with(&path) || path.starts_with(&other)
+                };
+                if let Some(busy) = self.threads.iter().filter(here).find(|t| t.task.is_some()) {
+                    let message = format!(
+                        "\"{}\" is working in this folder: switch once it's done, or use a worktree",
+                        busy.snapshot.title
+                    );
+                    return self.reply_error(client, None, message);
+                }
+                let inbox = self.inbox.clone();
+                nanocode_executor::spawn_blocking(move || {
+                    let switched = git::switch(&path, &branch, create);
+                    let _ = inbox.send(Inbox::Switched(client, path, switched));
+                });
+            }
+            ClientRequest::AddWorktree {
+                workspace,
+                branch,
+                create,
+            } => {
+                let inbox = self.inbox.clone();
+                nanocode_executor::spawn_blocking(move || {
+                    let worktrees = armada_proto::armada_home().join("worktrees");
+                    let added =
+                        git::add_worktree(Path::new(&workspace), &branch, create, &worktrees);
+                    let _ = inbox.send(Inbox::WorkspaceOpened(client, branch, added));
                 });
             }
             ClientRequest::RefreshWorkspace { path } => {
@@ -1541,7 +1597,7 @@ impl DaemonState {
                         query,
                         files,
                     };
-                    let _ = inbox.send(Inbox::FilesFound(client, found));
+                    let _ = inbox.send(Inbox::Answer(client, found));
                 });
             }
             ClientRequest::FetchImage { thread_id, source } => {
@@ -4413,6 +4469,29 @@ mod tests {
         assert_eq!(shown[7], Some(changes(2, true)));
         assert_eq!(shown.iter().flatten().count(), 2);
         assert_eq!(restarted.threads[0].registry_entry().changes.len(), 2);
+    }
+
+    #[test]
+    fn a_branch_stays_put_under_a_running_turn() {
+        let mut state = daemon(Registry::default(), Vec::new());
+        let events = clients::test_client(&mut state.clients, 1);
+        create(&mut state, None);
+        let (task, ..) = state.turn_task(7, 0);
+        state.threads[0].task = Some(task);
+        while events.try_recv().is_ok() {}
+        let inside = format!("{WORKSPACE}/crates");
+        for workspace in [WORKSPACE, &inside] {
+            state.handle_request(
+                1,
+                ClientRequest::SwitchBranch {
+                    workspace: workspace.into(),
+                    branch: "other".into(),
+                    create: false,
+                },
+            );
+            let refused = events.try_recv().unwrap();
+            assert!(refused.contains("is working in this folder"), "{refused}");
+        }
     }
 
     #[test]

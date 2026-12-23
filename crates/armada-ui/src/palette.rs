@@ -3,7 +3,8 @@
 use std::cmp::Reverse;
 
 use armada_proto::{
-    ContextKind, ContextReport, EffortLevel, HarnessKind, ModelEntry, WorkspaceSummary,
+    Branch, ClientRequest, ContextKind, ContextReport, EffortLevel, HarnessKind, ModelEntry,
+    WorkspaceSummary,
 };
 use rune::{El, Icon, Key, KeyEvent, TextEdit, Tx, col, el, icon, row, text};
 use rune_kit::list_nav::{NavAction, NavPolicy, NavStep};
@@ -78,6 +79,10 @@ pub enum CommandMenuMode {
     Accent,
     /// Open a folder as a workspace, or start a thread in one already open.
     Workspace,
+    /// Put the workspace on another branch, or a new one.
+    Branch,
+    /// Start a thread in a worktree of the repository, or a new one.
+    Worktree,
     /// Compact the thread, with what's typed as instructions for the summary.
     Compact,
 }
@@ -90,6 +95,8 @@ impl CommandMenuMode {
             CommandMenuMode::EffortSelect => "Change effort",
             CommandMenuMode::Accent => "Change accent color",
             CommandMenuMode::Workspace => "Open workspace",
+            CommandMenuMode::Branch => "Switch branch",
+            CommandMenuMode::Worktree => "Open worktree",
             CommandMenuMode::Compact => "Compact conversation",
         }
     }
@@ -145,7 +152,7 @@ pub struct CommandDef {
     pub shortcut: &'static [&'static str],
 }
 
-pub const COMMANDS: [CommandDef; 8] = [
+pub const COMMANDS: [CommandDef; 10] = [
     CommandDef {
         id: "model",
         slash: "/model",
@@ -194,6 +201,20 @@ pub const COMMANDS: [CommandDef; 8] = [
         title: "Open workspace",
         description: "Start a thread in a folder on armadad's machine",
         shortcut: &["⌘", "O"],
+    },
+    CommandDef {
+        id: "branch",
+        slash: "/branch",
+        title: "Switch branch",
+        description: "Pick a branch for this workspace, or name a new one",
+        shortcut: &[],
+    },
+    CommandDef {
+        id: "worktree",
+        slash: "/worktree",
+        title: "Open worktree",
+        description: "Start a thread on a branch in a folder of its own",
+        shortcut: &[],
     },
     CommandDef {
         id: "accent",
@@ -313,6 +334,28 @@ pub fn workspace_choices<'a>(
             choices.len()
         };
         choices.insert(at, WorkspaceChoice::Open(query));
+    }
+    choices
+}
+
+/// The branches matching `query`, by their place in `branches`, and `None` for making a branch
+/// of that name when there's none. For worktrees, those that have one come first.
+pub fn branch_choices(
+    branches: &[Branch],
+    query: &str,
+    worktrees: bool,
+) -> Vec<(Option<usize>, Vec<usize>)> {
+    let query = query.trim();
+    let q = query_chars(query);
+    let mut choices = rank(0..branches.len(), &q, |&at| {
+        first_field(&q, &[(&branches[at].name, 0, true)])
+    });
+    if worktrees && q.is_empty() {
+        choices.sort_by_key(|&(at, _)| branches[at].checkout.is_none());
+    }
+    let mut choices: Vec<_> = choices.into_iter().map(|(at, p)| (Some(at), p)).collect();
+    if !query.is_empty() && branches.iter().all(|b| b.name != query) {
+        choices.push((None, Vec::new()));
     }
     choices
 }
@@ -462,6 +505,18 @@ impl AppState {
         ActiveOverlay::command_menu(CommandMenuMode::Accent, active)
     }
 
+    fn branch_choices(
+        &self,
+        mode: CommandMenuMode,
+        query: &str,
+    ) -> Vec<(Option<usize>, Vec<usize>)> {
+        // Until they're here, a name could be one of them.
+        let branches = self.branches.as_deref().filter(|b| !b.is_empty());
+        branches.map_or_else(Vec::new, |branches| {
+            branch_choices(branches, query, mode == CommandMenuMode::Worktree)
+        })
+    }
+
     /// The accent on screen: the active row's while the accent menu is open, else the picked one.
     pub fn shown_accent(&self) -> AccentColor {
         let ActiveOverlay::CommandMenu {
@@ -588,6 +643,55 @@ impl AppState {
         self.close_overlay(tx);
     }
 
+    /// Opens the branch menu, or the worktree one, and asks armadad for the branches.
+    fn open_branch_menu(&mut self, mode: CommandMenuMode, tx: &mut Tx) {
+        self.branches = None;
+        if let Some(workspace) = self.new_thread_workspace() {
+            self.send(ClientRequest::ListBranches { workspace });
+        }
+        self.overlay = ActiveOverlay::command_menu(mode, 0);
+        tx.focus(COMMAND_MENU_INPUT_KEY, false);
+    }
+
+    /// Goes to the branch listed at `at`, or makes the one typed.
+    fn choose_branch(&mut self, at: Option<usize>, tx: &mut Tx) {
+        let ActiveOverlay::CommandMenu { mode, query, .. } = &self.overlay else {
+            return;
+        };
+        let worktree = *mode == CommandMenuMode::Worktree;
+        let known = at.and_then(|at| self.branches.as_ref()?.get(at));
+        let (branch, checkout) = match known {
+            Some(known) => (known.name.clone(), known.checkout.clone()),
+            None => (query.text.trim().to_owned(), None),
+        };
+        let create = known.is_none();
+        self.close_overlay(tx);
+        let Some(workspace) = self.new_thread_workspace() else {
+            return;
+        };
+        let current = self.workspaces.iter().find(|w| w.path == workspace);
+        let here = current.is_some_and(|w| w.branch.as_ref() == Some(&branch));
+        if let Some(checkout) = checkout {
+            // Git allows a branch in one checkout at a time: go to the one it's in.
+            if worktree || !here {
+                self.open_workspace(&checkout, true);
+            }
+        } else if worktree {
+            self.pending_workspace = Some((branch.clone(), true));
+            self.send(ClientRequest::AddWorktree {
+                workspace,
+                branch,
+                create,
+            });
+        } else {
+            self.send(ClientRequest::SwitchBranch {
+                workspace,
+                branch,
+                create,
+            });
+        }
+    }
+
     pub fn close_overlay(&mut self, tx: &mut Tx) {
         self.overlay = ActiveOverlay::None;
         tx.focus(COMPOSER_INPUT_KEY, false);
@@ -671,6 +775,10 @@ impl AppState {
                     let count = workspace_choices(&self.workspaces, &query_text).len();
                     step.target(Some(current), count, true)
                 }
+                CommandMenuMode::Branch | CommandMenuMode::Worktree => {
+                    let count = self.branch_choices(mode, &query_text).len();
+                    step.target(Some(current), count, true)
+                }
                 CommandMenuMode::Compact => Some(0),
             };
             if let ActiveOverlay::CommandMenu { active, .. } = &mut self.overlay {
@@ -690,6 +798,8 @@ impl AppState {
                     CommandMenuMode::Accent => cmd.id == "accent",
                     CommandMenuMode::Workspace => cmd.id == "workspace",
                     CommandMenuMode::Compact => cmd.id == "compact",
+                    CommandMenuMode::Branch => cmd.id == "branch",
+                    CommandMenuMode::Worktree => cmd.id == "worktree",
                     _ => cmd.id == "model",
                 })
                 .unwrap_or(0);
@@ -753,6 +863,15 @@ impl AppState {
                     }
                     return true;
                 }
+                CommandMenuMode::Branch | CommandMenuMode::Worktree => {
+                    let choices = self.branch_choices(mode, &query_text);
+                    if let Some(&(at, _)) =
+                        choices.get(current.min(choices.len().saturating_sub(1)))
+                    {
+                        self.choose_branch(at, tx);
+                    }
+                    return true;
+                }
                 CommandMenuMode::Compact => {
                     self.compact_from_menu(tx);
                     return true;
@@ -779,6 +898,8 @@ impl AppState {
             }
             "workspace" => self.open_workspace_menu(tx),
             "accent" => self.open_accent_menu(tx),
+            "branch" => self.open_branch_menu(CommandMenuMode::Branch, tx),
+            "worktree" => self.open_branch_menu(CommandMenuMode::Worktree, tx),
             _ => self.close_overlay(tx),
         }
     }
@@ -1018,7 +1139,8 @@ fn build_command_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                             "fork" => muted(glyph::FORK),
                             "compact" => muted(glyph::COMPACT),
                             "rename" => muted(glyph::RENAME),
-                            "workspace" => muted(glyph::FOLDER),
+                            "workspace" | "worktree" => muted(glyph::FOLDER),
+                            "branch" => muted(glyph::BRANCH),
                             "accent" => swatch(s.accent),
                             _ => muted(glyph::MODEL),
                         };
@@ -1150,6 +1272,47 @@ fn build_command_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 let list_h = list_height(s.workspaces.len(), 0, k);
                 (rows, clamped, "Type a folder path to open it", list_h)
             }
+            CommandMenuMode::Branch | CommandMenuMode::Worktree => {
+                let branches = s.branches.as_deref().unwrap_or_default();
+                let here = s.new_thread_workspace();
+                let here = s.workspaces.iter().find(|w| Some(&w.path) == here.as_ref());
+                let here = here.and_then(|w| w.branch.as_ref());
+                let choices = s.branch_choices(mode, query_str);
+                let len = choices.len();
+                let rows = choices
+                    .into_iter()
+                    .map(|(at, positions)| {
+                        let Some(branch) = at.map(|at| &branches[at]) else {
+                            let label = format!("Create {}", query_str.trim());
+                            return PopupItem::new("new", label).leading(muted(glyph::ADD));
+                        };
+                        let current = here == Some(&branch.name);
+                        let note = match (&branch.checkout, mode) {
+                            _ if current => current_mark(k),
+                            (Some(_), _) => row_note("Has a worktree", k),
+                            (None, CommandMenuMode::Worktree) => row_note("New worktree", k),
+                            (None, _) => row(),
+                        };
+                        let key = at.map_or_else(String::new, |at| at.to_string());
+                        PopupItem::new(key, branch.name.clone())
+                            .label_with(highlighted_label(&branch.name, &positions, k))
+                            .leading(muted(glyph::BRANCH))
+                            .trailing(note)
+                            .selected(current)
+                    })
+                    .collect();
+                let clamped = (len > 0).then(|| active.min(len - 1));
+                let empty = match &s.branches {
+                    None => "Asking armadad…",
+                    Some(_) => "No branches: is this a git repository?",
+                };
+                (
+                    rows,
+                    clamped,
+                    empty,
+                    list_height(branches.len().max(3), 0, k),
+                )
+            }
             CommandMenuMode::Compact => {
                 let label = if query_str.trim().is_empty() {
                     "Compact now"
@@ -1167,6 +1330,7 @@ fn build_command_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         CommandMenuMode::EffortSelect => "Reasoning effort",
         CommandMenuMode::Accent => "Search colors or type a hex code",
         CommandMenuMode::Workspace => "Open a folder or search workspaces",
+        CommandMenuMode::Branch | CommandMenuMode::Worktree => "Search branches or name a new one",
         // It gets them as a prompt before it writes the summary.
         CommandMenuMode::Compact
             if s.current_thread()
@@ -1248,6 +1412,9 @@ fn build_command_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 }
             }
             CommandMenuMode::Workspace => s.choose_workspace(id, tx),
+            CommandMenuMode::Branch | CommandMenuMode::Worktree => {
+                s.choose_branch(id.parse().ok(), tx);
+            }
             CommandMenuMode::Compact => s.compact_from_menu(tx),
         })
         .build_list(k);

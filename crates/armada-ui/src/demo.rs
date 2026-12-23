@@ -3,11 +3,11 @@
 //! The live app starts empty and shows only what armadad sends.
 
 use armada_proto::{
-    CallUse, ChatMessage, ContextItem, ContextKind, ContextPart, ContextReport, EffortLevel,
-    FileChange, HarnessKind, LineChanges, MessagePart, MessageRole, ModelEntry, QueuedPrompt,
-    SkillSummary, Subagent, SubagentState, ThreadRef, ThreadSnapshot, ThreadStatus, TokenUse,
-    ToolKind, ToolPart, ToolState, TurnChanges, Unstaged, UsageGroup, UsageLimits, UsageWindow,
-    WorkspaceSummary, unix_now,
+    Branch, CallUse, ChatMessage, ContextItem, ContextKind, ContextPart, ContextReport,
+    EffortLevel, FileChange, HarnessKind, LineChanges, MessagePart, MessageRole, ModelEntry,
+    QueuedPrompt, SkillSummary, Subagent, SubagentState, ThreadRef, ThreadSnapshot, ThreadStatus,
+    TokenUse, ToolKind, ToolPart, ToolState, TurnChanges, Unstaged, UsageGroup, UsageLimits,
+    UsageWindow, WorkspaceSummary, unix_now,
 };
 
 use crate::{ActiveOverlay, AppState, ConnectionState};
@@ -193,8 +193,22 @@ pub(crate) fn state() -> AppState {
     }
 }
 
-/// Subscription usage limits as armadad reports them.
-pub(crate) fn unstaged() -> Unstaged {
+pub(crate) fn branches() -> Vec<Branch> {
+    let branch = |name: &str, checkout: Option<&str>| Branch {
+        name: name.into(),
+        checkout: checkout.map(str::to_owned),
+    };
+    vec![
+        branch("main", Some(WORKSPACE)),
+        branch("feat/git", None),
+        branch(
+            "fix-login",
+            Some("/home/you/.armada/worktrees/armada-fix-login"),
+        ),
+    ]
+}
+
+fn unstaged() -> Unstaged {
     let file = |path: &str, added, removed, new| FileChange {
         path: path.into(),
         lines: LineChanges { added, removed },
@@ -214,6 +228,7 @@ pub(crate) fn unstaged() -> Unstaged {
     }
 }
 
+/// Subscription usage limits as armadad reports them.
 fn usage(now: u64) -> Vec<UsageLimits> {
     const HOUR: u64 = 3_600;
     let group = |name: &str, model: &str| {

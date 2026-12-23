@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use armada_proto::{FileChange, LineChanges, MAX_LISTED_CHANGES, Unstaged};
+use armada_proto::{Branch, FileChange, LineChanges, MAX_LISTED_CHANGES, Unstaged};
 
 /// `git` in `workspace`, whatever repository armadad itself was started in. It takes no locks
 /// just to look, which could get in the way of an agent's own git commands.
@@ -78,6 +78,70 @@ pub(crate) fn unstaged(workspace: &Path) -> Option<Unstaged> {
         }
     }
     (unstaged.count > 0).then_some(unstaged)
+}
+
+/// The local branches of `workspace`'s repository, the latest commit's first.
+pub(crate) fn branches(workspace: &Path) -> Result<Vec<Branch>, String> {
+    let format = "--format=%(refname:short)%00%(worktreepath)";
+    let list = [
+        "for-each-ref",
+        "--sort=-committerdate",
+        format,
+        "refs/heads",
+    ];
+    let listed = run(git(workspace).args(list))?;
+    let branch = |line: &str| {
+        let (name, checkout) = line.split_once('\0')?;
+        Some(Branch {
+            name: name.to_owned(),
+            checkout: Some(checkout.to_owned()).filter(|path| !path.is_empty()),
+        })
+    };
+    Ok(listed.lines().filter_map(branch).collect())
+}
+
+/// Refuses what git wouldn't take for a branch's name, or would take for an option.
+fn check_name(workspace: &Path, branch: &str) -> Result<(), String> {
+    let check = ["check-ref-format", "--branch", branch];
+    match run(git(workspace).args(check)) {
+        Ok(_) if !branch.starts_with(['-', '@']) => Ok(()),
+        _ => Err(format!("\"{branch}\" can't be a branch's name")),
+    }
+}
+
+/// Puts `workspace` on `branch`, a new one from where it is now if `create`.
+pub(crate) fn switch(workspace: &Path, branch: &str, create: bool) -> Result<(), String> {
+    check_name(workspace, branch)?;
+    let create = create.then_some("-c");
+    run(git(workspace)
+        .args(["switch", "-q"])
+        .args(create)
+        .arg(branch))
+    .map(drop)
+}
+
+/// Checks `branch` out in a new folder in `worktrees`, named after the repository and it.
+pub(crate) fn add_worktree(
+    workspace: &Path,
+    branch: &str,
+    create: bool,
+    worktrees: &Path,
+) -> Result<PathBuf, String> {
+    check_name(workspace, branch)?;
+    let common = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+    let common = PathBuf::from(run(git(workspace).args(common))?.trim_end());
+    let repository = common.parent().and_then(Path::file_name);
+    let repository = repository.unwrap_or_default().to_string_lossy();
+    let folder = worktrees.join(format!("{repository}-{}", branch.replace('/', "-")));
+    let mut add = git(workspace);
+    add.args(["worktree", "add", "-q"]);
+    if create {
+        add.args(["-b", branch]).arg(&folder);
+    } else {
+        add.arg(&folder).arg(branch);
+    }
+    run(&mut add)?;
+    folder.canonicalize().map_err(|err| err.to_string())
 }
 
 /// How long listing a workspace's files may take. Past it a turn goes uncounted.
@@ -311,5 +375,43 @@ pub(crate) mod tests {
 
         assert!(Snapshot::take(Path::new("/")).is_none());
         assert_eq!(Counter::start("/nowhere".into()).finish(), None);
+    }
+
+    #[test]
+    fn branches_switch_and_get_worktrees() {
+        let repo = Repo::new();
+        let names = |repo: &Repo| -> Vec<_> {
+            let branches = branches(&repo.0).unwrap().into_iter();
+            branches.map(|b| (b.name, b.checkout.is_some())).collect()
+        };
+        switch(&repo.0, "feat/a", true).unwrap();
+        repo.write("f", "theirs\n");
+        repo.commit();
+        switch(&repo.0, "main", false).unwrap();
+        assert!(names(&repo).contains(&("feat/a".into(), false)));
+        assert!(names(&repo).contains(&("main".into(), true)));
+
+        // Never over what isn't committed.
+        repo.write("f", "mine\n");
+        let refused = switch(&repo.0, "feat/a", false).unwrap_err();
+        assert!(refused.contains("would be overwritten"), "{refused}");
+        assert_eq!(std::fs::read_to_string(repo.0.join("f")).unwrap(), "mine\n");
+        for name in ["-f", "a b", "", "@{-1}"] {
+            assert!(switch(&repo.0, name, true).is_err(), "{name}");
+        }
+
+        let worktrees = repo.0.join("sub/trees");
+        let added = add_worktree(&repo.0, "feat/a", false, &worktrees).unwrap();
+        let folder = repo.0.file_name().unwrap().to_str().unwrap();
+        assert_eq!(added, worktrees.join(format!("{folder}-feat-a")));
+        assert_eq!(
+            std::fs::read_to_string(added.join("f")).unwrap(),
+            "theirs\n"
+        );
+        // From a worktree too, still named after the repository.
+        let another = add_worktree(&added, "b", true, &worktrees).unwrap();
+        assert_eq!(another, worktrees.join(format!("{folder}-b")));
+        assert!(names(&repo).iter().all(|(_, checked_out)| *checked_out));
+        assert!(branches(Path::new("/")).is_err());
     }
 }

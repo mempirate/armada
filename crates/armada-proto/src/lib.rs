@@ -759,6 +759,15 @@ pub struct Unstaged {
 
 pub const MAX_LISTED_CHANGES: usize = 20;
 
+/// A local branch of a repository.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Branch {
+    pub name: String,
+    /// The checkout that is on it: the repository's own, or a linked worktree's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout: Option<String>,
+}
+
 /// A directory the daemon runs threads in.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceSummary {
@@ -880,6 +889,25 @@ pub enum ClientRequest {
     /// `WorkspaceUpdated` tells what changed.
     RefreshWorkspace {
         path: String,
+    },
+    /// Asks for the branches of a workspace's repository. The answer is a `BranchesListed` for
+    /// this client alone.
+    ListBranches {
+        workspace: String,
+    },
+    /// Puts `workspace` on `branch`, which `create` starts from where it is now. None of its
+    /// threads may run a turn, and git refuses to overwrite changes that aren't committed.
+    SwitchBranch {
+        workspace: String,
+        branch: String,
+        create: bool,
+    },
+    /// Checks `branch` out in a new worktree beside `workspace`'s repository and opens that as
+    /// a workspace: answered like an `OpenWorkspace` of `branch`.
+    AddWorktree {
+        workspace: String,
+        branch: String,
+        create: bool,
     },
     /// Starts an empty thread with the client-chosen id (see [`new_id`]), so the client
     /// knows the thread when it arrives. Without a model, the daemon picks its default.
@@ -1095,6 +1123,11 @@ pub enum ServerEvent {
         workspace: String,
         query: String,
         files: Vec<String>,
+    },
+    /// The answer to `ListBranches`: the latest commit's first.
+    BranchesListed {
+        workspace: String,
+        branches: Vec<Branch>,
     },
     /// The answer to `FetchImage`: the image's type and bytes (base64), or why there are none.
     ImageLoaded {

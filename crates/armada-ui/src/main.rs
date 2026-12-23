@@ -234,6 +234,8 @@ pub(crate) struct AppState {
     /// A workspace this client asked armadad to open, and whether to start a thread there
     /// once it's open.
     pending_workspace: Option<(String, bool)>,
+    /// The branches the open branch menu lists, once armadad sent them.
+    pub(crate) branches: Option<Vec<armada_proto::Branch>>,
 }
 
 impl AppState {
@@ -279,6 +281,7 @@ impl AppState {
             cmd_tx: None,
             pending_select: None,
             pending_workspace: None,
+            branches: None,
         }
     }
 
@@ -1527,6 +1530,16 @@ impl AppState {
                 let ended = messages.and_then(|m| m.iter_mut().find(|m| m.id == message_id));
                 let known = ended.map(|message| message.changes = Some(changes));
                 known.is_some()
+            }
+            ServerEvent::BranchesListed {
+                workspace,
+                branches,
+            } => {
+                let shown = self.new_thread_workspace() == Some(workspace);
+                if shown {
+                    self.branches = Some(branches);
+                }
+                shown
             }
             ServerEvent::ContextInspected { thread_id, report } => {
                 self.context_inspected(&thread_id, report)
@@ -4215,6 +4228,11 @@ fn build_app() -> App<AppState> {
                 *s = demo::state();
                 s.overlay = s.effort_menu();
             }),
+            ("branches", |s: &mut AppState| {
+                *s = demo::state();
+                s.branches = Some(demo::branches());
+                s.overlay = ActiveOverlay::command_menu(CommandMenuMode::Worktree, 0);
+            }),
             ("accent", |s: &mut AppState| {
                 *s = demo::state();
                 s.overlay = s.accent_menu();
@@ -6349,6 +6367,63 @@ mod tests {
         assert_eq!(changes, None);
         // Clocks that disagree never show a negative age.
         assert_eq!(activity_label(now + 90, now).0, "now");
+    }
+
+    #[test]
+    fn branches_and_worktrees_are_picked_or_made_from_one_list() {
+        use ClientRequest::{AddWorktree, ListBranches, OpenWorkspace, SwitchBranch};
+        let workspace = || demo::WORKSPACE.to_owned();
+        let elsewhere = "/home/you/.armada/worktrees/armada-fix-login";
+        let switch = |branch: &str, create| SwitchBranch {
+            workspace: workspace(),
+            branch: branch.into(),
+            create,
+        };
+        let add = |branch: &str, create| AddWorktree {
+            workspace: workspace(),
+            branch: branch.into(),
+            create,
+        };
+        let open = |path: &str| OpenWorkspace { path: path.into() };
+        for (command, query, request) in [
+            ("/branch", "feat", Some(switch("feat/git", false))),
+            ("/branch", "main", None),
+            ("/branch", "new-one", Some(switch("new-one", true))),
+            // Git won't have it in two places.
+            ("/branch", "fix-login", Some(open(elsewhere))),
+            ("/worktree", "fix-login", Some(open(elsewhere))),
+            ("/worktree", "feat/git", Some(add("feat/git", false))),
+            ("/worktree", "new-one", Some(add("new-one", true))),
+        ] {
+            let mut rt = headless();
+            let rx = connect(&mut rt);
+            click(&mut rt, "composer-input");
+            type_text(&mut rt, "/");
+            type_text(&mut rt, &command[1..]);
+            press(&mut rt, Key::Enter);
+            let asked: Vec<_> = rx.try_iter().collect();
+            let list = ListBranches {
+                workspace: workspace(),
+            };
+            assert_eq!(asked, [list]);
+            // Nothing to pick, or make, before armadad says what there is.
+            type_text(&mut rt, query);
+            press(&mut rt, Key::Enter);
+            assert!(rx.try_iter().next().is_none());
+            rt.state.apply_server_event(ServerEvent::BranchesListed {
+                workspace: workspace(),
+                branches: demo::branches(),
+            });
+            redraw(&mut rt);
+            press(&mut rt, Key::Enter);
+            assert!(matches!(rt.state.overlay, ActiveOverlay::None));
+            let sent: Vec<_> = rx.try_iter().collect();
+            assert_eq!(
+                sent,
+                request.into_iter().collect::<Vec<_>>(),
+                "{command} {query}"
+            );
+        }
     }
 
     #[test]
