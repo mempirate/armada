@@ -1,4 +1,4 @@
-//! `@` references to files and to the workspace's other threads: the list the composer
+//! `@` references to files and to other threads across workspaces: the list the composer
 //! completes them from, and how they show in prompts. A prompt carries a file as plain text
 //! (`@src/main.rs`) and a thread as a link with its id (see [`armada_proto::links`]), which
 //! the composer shows as a chip.
@@ -9,7 +9,7 @@ use std::path::Path;
 
 use armada_proto::fuzzy::path_name_at;
 use armada_proto::links::{THREAD_SCHEME, thread_link, thread_links};
-use armada_proto::{ClientRequest, ThreadRef};
+use armada_proto::{ClientRequest, ThreadRef, workspace_name};
 use rune::{
     Align, El, Key, KeyEvent, Mark, MarkRange, Mods, PillStyle, Side, Span, TextEdit, icon,
 };
@@ -193,25 +193,35 @@ pub(crate) fn draft_spans(s: &AppState, k: &Kit) -> Vec<Span> {
 }
 
 impl AppState {
-    /// The workspace's other threads whose titles match `query`, the latest active first.
+    /// Other open threads across all workspaces matching `query` (by title or workspace + title),
+    /// with the current workspace's threads first and the latest active first within each group.
     fn matching_threads(&self, query: &[char]) -> Vec<ThreadRef> {
-        let Some(workspace) = self.new_thread_workspace() else {
-            return Vec::new();
-        };
+        let workspace = self.new_thread_workspace();
         let current = self.current_thread().map(|t| t.id.as_str());
         let mut found: Vec<_> = self
             .threads
             .iter()
-            .filter(|t| t.workspace == workspace && !t.archived && Some(t.id.as_str()) != current)
-            .filter(|t| match_title(&t.title, query).is_some())
+            .filter(|t| !t.archived && Some(t.id.as_str()) != current)
+            .filter(|t| {
+                match_title(&t.title, query).is_some()
+                    || match_title(
+                        &format!("{} {}", workspace_name(&t.workspace), t.title),
+                        query,
+                    )
+                    .is_some()
+            })
             .collect();
-        found.sort_by_key(|t| std::cmp::Reverse(t.last_activity()));
+        found.sort_by_key(|t| {
+            let same_workspace = workspace.as_deref() == Some(t.workspace.as_str());
+            std::cmp::Reverse((same_workspace, t.last_activity()))
+        });
         found
             .into_iter()
             .take(MAX_THREADS)
             .map(|t| ThreadRef {
                 id: t.id.clone(),
                 title: t.title.clone(),
+                workspace: Some(t.workspace.clone()),
             })
             .collect()
     }
@@ -381,14 +391,21 @@ pub(crate) fn build_list(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         return;
     };
     let query = query_chars(&mention.query);
+    let current_workspace = s.new_thread_workspace();
     let threads = mention.threads.iter().map(|thread| {
         let matched = match_title(&thread.title, &query).unwrap_or_default();
+        let description = match thread.workspace.as_deref() {
+            Some(ws) if current_workspace.as_deref() != Some(ws) => {
+                format!("Thread · {}", workspace_name(ws))
+            }
+            _ => "Thread".to_owned(),
+        };
         PopupItem::new(
             format!("{THREAD_SCHEME}{}", thread.id),
             thread.title.clone(),
         )
         .label_with(highlighted_label(&thread.title, &matched, k))
-        .description("Thread")
+        .description(description)
         .leading(icon(glyph::INBOX, 14.0).color(k.c.icon_muted).a11y_hidden())
     });
     let files = mention.files.iter().map(|path| {

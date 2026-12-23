@@ -1234,6 +1234,7 @@ mod tests {
         let from = armada_proto::ThreadRef {
             id: "t-1".into(),
             title: "Asker".into(),
+            workspace: Some("/tmp/armada".into()),
         };
         let items = vec![
             TranscriptItem::User("Hello".into()),

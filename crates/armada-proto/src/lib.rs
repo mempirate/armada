@@ -275,6 +275,9 @@ pub struct ThreadRef {
     pub id: String,
     /// Its title at the time.
     pub title: String,
+    /// Its workspace path at the time, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
 }
 
 impl ChatMessage {
@@ -468,7 +471,7 @@ pub enum ToolKind {
     Shell,
     Fetch,
     Subagent,
-    /// Listing, reading or messaging the workspace's other threads. A message's text is
+    /// Listing, reading or messaging other threads across workspaces. A message's text is
     /// the part's output.
     Thread,
     Todo,

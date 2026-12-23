@@ -846,6 +846,7 @@ pub(crate) fn with_threads(s: &mut AppState) {
     let other = ThreadRef {
         id: s.threads[1].id.clone(),
         title: s.threads[1].title.clone(),
+        workspace: Some(REPO.into()),
     };
     s.show_steps.insert("asked".into(), true);
     s.open_parts.insert("asked".into(), [0].into());

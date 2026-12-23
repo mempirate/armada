@@ -2435,8 +2435,13 @@ fn prompt_text(msg: &ChatMessage, reply: &transcript::Reply, k: &Kit) -> El {
 }
 
 /// Who a message from another thread is from; pressing the title opens that thread.
-fn from_thread(from: &ThreadRef, key: String, k: &Kit) -> El {
+fn from_thread(from: &ThreadRef, current_workspace: Option<&str>, key: String, k: &Kit) -> El {
     let id = from.id.clone();
+    let other_workspace = from
+        .workspace
+        .as_deref()
+        .filter(|ws| current_workspace != Some(*ws))
+        .map(workspace_name);
     let title = text(from.title.clone())
         .font(k.ty.small_medium)
         .color(k.c.text_base)
@@ -2447,6 +2452,13 @@ fn from_thread(from: &ThreadRef, key: String, k: &Kit) -> El {
         .min_w(0.0)
         .child(icon(glyph::INBOX, 13.0).color(k.c.icon_muted).a11y_hidden())
         .child(text("From").font(k.ty.small).color(k.c.text_muted))
+        .children(other_workspace.map(|ws| {
+            row()
+                .gap(4.0)
+                .center_y()
+                .child(text(ws.to_owned()).font(k.ty.small).color(k.c.text_muted))
+                .child(text("/").font(k.ty.small).color(k.c.text_faint))
+        }))
         .child(
             row()
                 .key(key)
@@ -2464,6 +2476,7 @@ fn from_thread(from: &ThreadRef, key: String, k: &Kit) -> El {
 
 /// A message another thread's agent sent: on the left and neutral, unlike the user's own.
 fn received_card(msg: &ChatMessage, from: &ThreadRef, reply: &transcript::Reply, k: &Kit) -> El {
+    let current_workspace = reply.workspace.as_deref().and_then(Path::to_str);
     let mut card = col()
         .max_w(USER_BUBBLE_MAX_W)
         .px(14.0)
@@ -2473,7 +2486,12 @@ fn received_card(msg: &ChatMessage, from: &ThreadRef, reply: &transcript::Reply,
         .radius(k.radius.xl)
         .fill(k.c.layer_02)
         .border(1.0, k.c.border_weak)
-        .child(from_thread(from, format!("from-{}", msg.id), k))
+        .child(from_thread(
+            from,
+            current_workspace,
+            format!("from-{}", msg.id),
+            k,
+        ))
         .child(transcript::answer(&msg.content, false, reply, k));
     if let Some(at) = sent_at(msg) {
         card = card.help(at);
@@ -2954,12 +2972,14 @@ fn queued_stack(thread: &ThreadSnapshot, running: bool, k: &Kit) -> Option<El> {
             .gap(8.0)
             .center_y()
             .child(badge.build(k))
-            .children(
-                prompt
-                    .from
-                    .as_ref()
-                    .map(|from| from_thread(from, format!("queued-from-{}", prompt.id), k)),
-            )
+            .children(prompt.from.as_ref().map(|from| {
+                from_thread(
+                    from,
+                    Some(thread.workspace.as_str()),
+                    format!("queued-from-{}", prompt.id),
+                    k,
+                )
+            }))
             .child(
                 text(first_line.trim().to_owned())
                     .font(k.ty.ui)
@@ -5654,6 +5674,7 @@ mod tests {
         let from = ThreadRef {
             id: other.clone(),
             title: "Canvas & ACP Architecture".into(),
+            workspace: Some(demo::WORKSPACE.into()),
         };
         let thread = &mut rt.state.threads[0];
         thread.messages.push(ChatMessage {
@@ -5677,6 +5698,48 @@ mod tests {
         click(&mut rt, "from-got");
         assert_eq!(rt.state.selected_thread, other);
         assert_ne!(first, other);
+
+        // Cross-workspace threads also complete on `@` (by title or workspace name) and switch on click.
+        let cross = rt
+            .state
+            .threads
+            .iter()
+            .find(|t| t.workspace == demo::SCRATCH)
+            .expect("demo has a thread in another workspace")
+            .clone();
+        rt.state.select_thread(&first);
+        redraw(&mut rt);
+        click(&mut rt, "composer-input");
+        type_text(&mut rt, "Check @scratchgpu");
+        redraw(&mut rt);
+        assert!(rt.find("mention-list-content").is_some());
+        press(&mut rt, Key::Enter);
+        assert_eq!(rt.state.draft.text, format!("Check @{} ", cross.title));
+        press(&mut rt, Key::Enter);
+        let cross_link = format!("[@{}](thread:{})", cross.title, cross.id);
+        let sent: Vec<_> = rx.try_iter().collect();
+        assert!(
+            matches!(sent.last(), Some(ClientRequest::SendPrompt { text, .. })
+                if *text == format!("Check {cross_link}")),
+            "{sent:?}"
+        );
+
+        let cross_from = ThreadRef {
+            id: cross.id.clone(),
+            title: cross.title.clone(),
+            workspace: Some(cross.workspace.clone()),
+        };
+        rt.state.threads[0].messages.push(ChatMessage {
+            from: Some(cross_from),
+            ..ChatMessage::new(
+                "from-cross".into(),
+                MessageRole::User,
+                "Hello from scratch".into(),
+            )
+        });
+        redraw(&mut rt);
+        click(&mut rt, "from-from-cross");
+        assert_eq!(rt.state.selected_thread, cross.id);
     }
 
     #[test]

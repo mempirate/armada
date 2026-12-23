@@ -16,6 +16,7 @@ use armada_proto::{
     MAX_SHOWN_IMAGE_BYTES, MessagePart, MessageRole, ModelEntry, QueuedPrompt, ServerEvent,
     SkillSummary, ThreadRef, ThreadSnapshot, ThreadStatus, ToolState, UsageLimits,
     WorkspaceSummary, b64, image_mime, is_id, new_id, normalize_title, prompt_title, unix_now,
+    workspace_name,
 };
 use attachments::AttachmentStore;
 use nanocode::durability::{SessionRecord, SessionSummary};
@@ -1547,7 +1548,7 @@ impl DaemonState {
     }
 
     /// Answers a call the agent of the thread `caller` names (see [`threads::Request`]) made to
-    /// list, read or message the other threads of its workspace.
+    /// list, read or message other threads across workspaces.
     fn thread_call(
         &mut self,
         caller: &str,
@@ -1561,10 +1562,11 @@ impl DaemonState {
         let from = &self.threads[caller].snapshot;
         let (id, call) = match call {
             threads::Call::List => {
-                let others =
-                    self.threads.iter().map(|t| &t.snapshot).filter(|t| {
-                        t.workspace == from.workspace && t.id != from.id && !t.archived
-                    });
+                let others = self
+                    .threads
+                    .iter()
+                    .map(|t| &t.snapshot)
+                    .filter(|t| t.id != from.id && !t.archived);
                 return Ok(threads::list(from, others, unix_now()));
             }
             threads::Call::Read { id, before } => (id, Ok(before)),
@@ -1575,13 +1577,7 @@ impl DaemonState {
         }
         let idx = self
             .thread_index(&id)
-            .filter(|&idx| self.threads[idx].snapshot.workspace == from.workspace)
-            .ok_or_else(|| {
-                format!(
-                    "No thread in this workspace has the id `{id}`: see {}",
-                    threads::LIST
-                )
-            })?;
+            .ok_or_else(|| format!("No thread has the id `{id}`: see {}", threads::LIST))?;
         let text = match call {
             Ok(before) => {
                 let thread = &self.threads[idx];
@@ -1613,6 +1609,7 @@ impl DaemonState {
             from: Some(ThreadRef {
                 id: from.id.clone(),
                 title: from.title.clone(),
+                workspace: Some(from.workspace.clone()),
             }),
         };
         self.unarchive(idx);
@@ -1635,13 +1632,19 @@ impl DaemonState {
         Ok(format!("Delivered to \"{title}\": {how}."))
     }
 
-    /// Puts the titles of the threads `part` names in place of their ids.
-    fn name_thread(&self, part: &mut MessagePart) {
+    /// Puts the titles of the threads `part` names in place of their ids, prefixed with the
+    /// workspace name when the target lives in another workspace.
+    fn name_thread(&self, caller_workspace: &str, part: &mut MessagePart) {
         if let MessagePart::Tool(tool) = part
             && matches!(tool.tool.as_str(), threads::READ | threads::MESSAGE)
             && let Some(idx) = self.thread_index(&tool.subject)
         {
-            tool.subject.clone_from(&self.threads[idx].snapshot.title);
+            let target = &self.threads[idx].snapshot;
+            if target.workspace == caller_workspace {
+                tool.subject.clone_from(&target.title);
+            } else {
+                tool.subject = format!("{} / {}", workspace_name(&target.workspace), target.title);
+            }
         }
     }
 
@@ -2443,8 +2446,9 @@ impl DaemonState {
                         prompt.attachments.clone_from(images);
                     }
                 }
+                let workspace = self.threads[idx].snapshot.workspace.as_str();
                 for part in messages.iter_mut().flat_map(|m| &mut m.parts) {
-                    self.name_thread(part);
+                    self.name_thread(workspace, part);
                 }
                 let thread = &mut self.threads[idx];
                 let points = points.into_iter();
@@ -2739,7 +2743,7 @@ impl DaemonState {
             TaskUpdate::Event(mut event) => {
                 if let TurnEvent::ToolCall(tool) = event {
                     let mut part = MessagePart::Tool(tool);
-                    self.name_thread(&mut part);
+                    self.name_thread(&self.threads[idx].snapshot.workspace, &mut part);
                     let MessagePart::Tool(tool) = part else {
                         return;
                     };
@@ -4473,7 +4477,7 @@ mod tests {
     }
 
     #[test]
-    fn threads_reach_only_the_others_of_their_workspace() {
+    fn threads_reach_other_threads_across_workspaces() {
         let mut state = daemon(Registry::default(), Vec::new());
         let _steers = running(&mut state, "Working");
         let asker = create(&mut state, None);
@@ -4483,10 +4487,18 @@ mod tests {
         state.threads[asker_at].snapshot.title = "Asker".into();
         state.threads[busy_at].snapshot.title = "Busy one".into();
         let busy = state.threads[busy_at].snapshot.id.clone();
+        let asker_workspace = state.threads[asker_at].snapshot.workspace.clone();
 
         let list = state.thread_call("asker", threads::Call::List).unwrap();
         assert!(list.contains(&format!("- {busy} \"Busy one\"")), "{list}");
-        assert!(list.ends_with(&format!("This thread is {asker} \"Asker\".")));
+        assert!(
+            !list.contains("Threads in other workspaces:"),
+            "same-workspace list omits the cross-workspace section: {list}"
+        );
+        assert!(
+            list.contains(&format!("This thread is {asker} \"Asker\"")),
+            "{list}"
+        );
         let read = |id: &str| threads::Call::Read {
             id: id.to_owned(),
             before: None,
@@ -4511,6 +4523,10 @@ mod tests {
         let queued = &state.threads[busy_at].snapshot.queued[0];
         assert_eq!((queued.text.as_str(), queued.steering), ("Done?", true));
         assert_eq!(queued.from.as_ref().unwrap().id, asker);
+        assert_eq!(
+            queued.from.as_ref().unwrap().workspace.as_deref(),
+            Some(asker_workspace.as_str())
+        );
         assert_eq!(state.threads[busy_at].hops, 1);
 
         // Esc drops it, and says so.
@@ -4526,9 +4542,47 @@ mod tests {
         prompt(&mut state, &asker, "Go on");
         state.thread_call("asker", message(&busy)).unwrap();
 
-        state.threads[busy_at].snapshot.workspace = "/elsewhere".into();
-        assert!(state.thread_call("asker", read(&busy)).is_err());
-        assert!(state.thread_call("asker", message(&busy)).is_err());
+        // Moving the target to another workspace keeps list/read/message working and surfaces its workspace.
+        state.threads[busy_at].snapshot.workspace = "/tmp/elsewhere".into();
+        let cross_list = state.thread_call("asker", threads::Call::List).unwrap();
+        assert!(
+            cross_list.contains("Threads in other workspaces:"),
+            "{cross_list}"
+        );
+        assert!(
+            cross_list.contains(&format!(
+                "- {busy} \"Busy one\" [workspace: elsewhere (/tmp/elsewhere)]"
+            )),
+            "{cross_list}"
+        );
+        let cross_read = state.thread_call("asker", read(&busy)).unwrap();
+        assert!(
+            cross_read.contains("Thread \"Busy one\" (workspace: elsewhere (/tmp/elsewhere))"),
+            "{cross_read}"
+        );
+        state.thread_call("asker", message(&busy)).unwrap();
+        let cross_queued = state.threads[busy_at].snapshot.queued.last().unwrap();
+        assert_eq!(
+            cross_queued.from.as_ref().unwrap().workspace.as_deref(),
+            Some(asker_workspace.as_str())
+        );
+
+        let mut part = MessagePart::Tool(armada_proto::ToolPart {
+            call_id: "c".into(),
+            tool: threads::MESSAGE.into(),
+            kind: armada_proto::ToolKind::Thread,
+            title: "Messaged".into(),
+            subject: busy.clone(),
+            state: ToolState::Completed,
+            duration_ms: None,
+            output: None,
+            approval: None,
+        });
+        state.name_thread(&asker_workspace, &mut part);
+        let MessagePart::Tool(tool) = part else {
+            panic!("expected tool part");
+        };
+        assert_eq!(tool.subject, "elsewhere / Busy one");
     }
 
     #[test]

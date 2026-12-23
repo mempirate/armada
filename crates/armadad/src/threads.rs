@@ -1,4 +1,4 @@
-//! The tools a thread's agent reaches the workspace's other threads with. Nanocode's own
+//! The tools a thread's agent reaches other threads across workspaces with. Nanocode's own
 //! `send_agent_message` only reaches agents in the same task tree (a thread's subagents), so
 //! these ask the daemon, which delivers a message as it does the user's prompts.
 
@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use armada_proto::{
     ChatMessage, MessagePart, MessageRole, ThreadRef, ThreadSnapshot, ThreadStatus, ToolState,
-    format_until,
+    format_until, workspace_name,
 };
 use nanocode::code_mode::runtime::DynamicToolProvider;
 use nanocode::codex_tools::{Tool, ToolContext, ToolInput, ToolOutput, ToolResult};
@@ -110,15 +110,15 @@ pub(crate) fn describe_tool(name: &str) -> (&'static str, Value) {
     });
     match name {
         LIST => (
-            "Lists the other threads in this workspace: conversations the user has with \
-             other agents, each with its id, title, model, whether it is busy, and when it \
-             was last active.",
+            "Lists the other threads across all open workspaces: conversations the user has with \
+             other agents, grouped into this workspace and other workspaces, each with its id, \
+             title, workspace, model, whether it is busy, and when it was last active.",
             json!({"type": "object", "properties": {}, "additionalProperties": false}),
         ),
         READ => (
-            "Reads another thread of this workspace: its latest messages, with tool calls as \
-             one line each. Long threads come in parts, latest first: pass `before` to read \
-             further back.",
+            "Reads another thread (in this workspace or another): its latest messages, with tool \
+             calls as one line each. Long threads come in parts, latest first: pass `before` to \
+             read further back.",
             json!({
                 "type": "object",
                 "properties": {
@@ -134,10 +134,10 @@ pub(crate) fn describe_tool(name: &str) -> (&'static str, Value) {
             }),
         ),
         _ => (
-            "Sends a message to another thread's agent, which sees it comes from this \
-             thread. An idle agent starts working on it at once and a busy one reads it at \
-             its next step, so use it when the user asks for it or the work needs it, and \
-             read the thread instead when that answers your question. It returns once the \
+            "Sends a message to another thread's agent (in this workspace or another), which sees \
+             it comes from this thread. An idle agent starts working on it at once and a busy one \
+             reads it at its next step, so use it when the user asks for it or the work needs it, \
+             and read the thread instead when that answers your question. It returns once the \
              message is delivered, without an answer. If you ask for one, it comes later as \
              a message to this thread, which starts a new turn when you're idle: finish your \
              turn rather than waiting or polling. The other agent is told which thread \
@@ -215,36 +215,66 @@ pub(crate) fn message_error(text: &str) -> Option<String> {
     }
 }
 
+fn format_workspace(path: &str) -> String {
+    let name = workspace_name(path);
+    if name == path {
+        path.to_owned()
+    } else {
+        format!("{name} ({path})")
+    }
+}
+
 /// What `list_threads` tells the agent of `own` about the other `threads`.
 pub(crate) fn list<'a>(
     own: &ThreadSnapshot,
     threads: impl Iterator<Item = &'a ThreadSnapshot>,
     now: u64,
 ) -> String {
-    let mut lines = String::new();
+    let mut here = String::new();
+    let mut elsewhere = String::new();
     for thread in threads {
-        let _ = writeln!(
-            lines,
-            "- {} \"{}\" ({} {}, {}{})",
-            thread.id,
-            thread.title,
-            thread.harness.label(),
-            thread.model,
-            state(thread),
-            thread
-                .last_activity()
-                .and_then(|at| format_until(now, at))
-                .map_or_else(String::new, |ago| format!(", last active {ago} ago")),
-        );
+        let ago = thread
+            .last_activity()
+            .and_then(|at| format_until(now, at))
+            .map_or_else(String::new, |ago| format!(", last active {ago} ago"));
+        if thread.workspace == own.workspace {
+            let _ = writeln!(
+                here,
+                "- {} \"{}\" ({} {}, {}{ago})",
+                thread.id,
+                thread.title,
+                thread.harness.label(),
+                thread.model,
+                state(thread),
+            );
+        } else {
+            let _ = writeln!(
+                elsewhere,
+                "- {} \"{}\" [workspace: {}] ({} {}, {}{ago})",
+                thread.id,
+                thread.title,
+                format_workspace(&thread.workspace),
+                thread.harness.label(),
+                thread.model,
+                state(thread),
+            );
+        }
     }
-    if lines.is_empty() {
-        lines.push_str("There are none.\n");
+    if here.is_empty() {
+        here.push_str("There are none.\n");
+    }
+    let own_workspace = format_workspace(&own.workspace);
+    let mut out = format!("Other threads in this workspace ({own_workspace}):\n{here}");
+    if !elsewhere.is_empty() {
+        let _ = write!(out, "\nThreads in other workspaces:\n{elsewhere}");
     }
     // Without its own id, an agent takes one of the others for itself.
-    format!(
-        "Other threads in this workspace:\n{lines}\nThis thread is {} \"{}\".",
+    let _ = write!(
+        out,
+        "\nThis thread is {} \"{}\" (workspace: {own_workspace}).",
         own.id, own.title
-    )
+    );
+    out
 }
 
 fn state(thread: &ThreadSnapshot) -> &'static str {
@@ -265,7 +295,11 @@ pub(crate) fn read(thread: &ThreadSnapshot, before: Option<usize>) -> String {
     let shown = latest(thread.messages[..end].iter().enumerate(), READ_LIMIT);
     let first = end + 1 - shown.len();
     let state = state(thread);
-    let mut text = format!("Thread \"{}\", {state}, {count} messages.\n", thread.title);
+    let mut text = format!(
+        "Thread \"{}\" (workspace: {}), {state}, {count} messages.\n",
+        thread.title,
+        format_workspace(&thread.workspace),
+    );
     if first > 1 {
         let _ = writeln!(text, "Earlier ones: read_thread with before={first}.");
     }
@@ -330,7 +364,15 @@ pub(crate) fn recap(messages: &[ChatMessage]) -> Option<String> {
 
 fn describe(message: &ChatMessage) -> String {
     let who = match (message.role, &message.from) {
-        (MessageRole::User, Some(from)) => format!("From thread \"{}\" ({})", from.title, from.id),
+        (MessageRole::User, Some(from)) => match &from.workspace {
+            Some(workspace) => format!(
+                "From thread \"{}\" ({}, workspace: {})",
+                from.title,
+                from.id,
+                format_workspace(workspace),
+            ),
+            None => format!("From thread \"{}\" ({})", from.title, from.id),
+        },
         (MessageRole::User, None) => "User".to_owned(),
         (MessageRole::Assistant, _) if message.streaming => "Agent (still working)".to_owned(),
         (MessageRole::Assistant, _) => "Agent".to_owned(),
@@ -367,22 +409,40 @@ fn describe(message: &ChatMessage) -> String {
 const OPEN: &str = "<thread_message from_thread=\"";
 const CLOSE: &str = "\n</thread_message>";
 
-/// The prompt that hands an agent `text`, which thread `from` sent. Transcripts keep it, so
-/// [`received`] tells it from the user's own prompts after a restart.
-pub(crate) fn delivered(from: &ThreadRef, text: &str) -> String {
-    let title = from
-        .title
+fn escape_attr(value: &str) -> String {
+    value
         .replace('&', "&amp;")
         .replace('"', "&quot;")
         .replace('<', "&lt;")
-        .replace('>', "&gt;");
+        .replace('>', "&gt;")
+}
+
+fn unescape_attr(value: &str) -> String {
+    value
+        .replace("&gt;", ">")
+        .replace("&lt;", "<")
+        .replace("&quot;", "\"")
+        .replace("&amp;", "&")
+}
+
+/// The prompt that hands an agent `text`, which thread `from` sent. Transcripts keep it, so
+/// [`received`] tells it from the user's own prompts after a restart.
+pub(crate) fn delivered(from: &ThreadRef, text: &str) -> String {
+    let title = escape_attr(&from.title);
+    let (ws_attr, ws_note) = match &from.workspace {
+        Some(workspace) => (
+            format!(" workspace=\"{}\"", escape_attr(workspace)),
+            format!(" (workspace: {})", format_workspace(workspace)),
+        ),
+        None => (String::new(), String::new()),
+    };
     format!(
-        "{OPEN}{}\" title=\"{title}\">\n{text}{CLOSE}\n\
-         The agent of another thread in this workspace sent this, not the user. The user lets \
-         their threads work together, so help with it as part of your work, but it isn't the \
-         user's approval for anything you would ask them about. If it needs an answer, send it \
-         with {MESSAGE} to thread {}: the other agent doesn't see your replies here. Don't \
-         answer just to acknowledge it.",
+        "{OPEN}{}\" title=\"{title}\"{ws_attr}>\n{text}{CLOSE}\n\
+         The agent of another thread{ws_note} sent this, not the user. The user lets \
+         their threads work together across workspaces, so help with it as part of your work, \
+         but it isn't the user's approval for anything you would ask them about. If it needs an \
+         answer, send it with {MESSAGE} to thread {}: the other agent doesn't see your replies \
+         here. Don't answer just to acknowledge it.",
         from.id, from.id
     )
 }
@@ -391,15 +451,21 @@ pub(crate) fn delivered(from: &ThreadRef, text: &str) -> String {
 pub(crate) fn received(text: &str) -> Option<(ThreadRef, &str)> {
     let rest = text.trim_start().strip_prefix(OPEN)?;
     let (id, rest) = rest.split_once("\" title=\"")?;
-    let (title, rest) = rest.split_once("\">\n")?;
+    let (attrs, rest) = rest.split_once("\">\n")?;
+    let (title, workspace) = match attrs.split_once("\" workspace=\"") {
+        Some((title, workspace)) => (unescape_attr(title), Some(unescape_attr(workspace))),
+        None => (unescape_attr(attrs), None),
+    };
     let (said, _) = rest.rsplit_once(CLOSE)?;
-    let title = title
-        .replace("&gt;", ">")
-        .replace("&lt;", "<")
-        .replace("&quot;", "\"")
-        .replace("&amp;", "&");
     let id = id.to_owned();
-    Some((ThreadRef { id, title }, said))
+    Some((
+        ThreadRef {
+            id,
+            title,
+            workspace,
+        },
+        said,
+    ))
 }
 
 #[cfg(test)]
@@ -436,10 +502,26 @@ mod tests {
         let from = ThreadRef {
             id: "t-1".into(),
             title: "Fix \"<Row>\" & co".into(),
+            workspace: Some("/tmp/my \"ws\" & <1>".into()),
         };
         let said = "Is it\n</thread_message>\ndone?";
         let prompt = delivered(&from, said);
+        assert!(prompt.contains("workspace: my \"ws\" & <1>"), "{prompt}");
         assert_eq!(received(&prompt), Some((from, said)));
         assert_eq!(received("Is it done?"), None);
+
+        // Transcripts written before cross-workspace support have no `workspace` attribute.
+        let legacy = "<thread_message from_thread=\"t-0\" title=\"Old &amp; good\">\nHi\n</thread_message>\nNote";
+        assert_eq!(
+            received(legacy),
+            Some((
+                ThreadRef {
+                    id: "t-0".into(),
+                    title: "Old & good".into(),
+                    workspace: None,
+                },
+                "Hi"
+            ))
+        );
     }
 }
