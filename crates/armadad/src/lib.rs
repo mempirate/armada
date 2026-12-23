@@ -35,7 +35,9 @@ use files::FileIndex;
 use forks::{ForkStore, Keep};
 use mcp::ThreadServer;
 use models::{default_model, model_entry, model_name, model_selection};
-use parts::{TurnEvent, apply_event, finish_message, replay_id, replay_steered, tool_mut};
+use parts::{
+    TurnEvent, apply_event, distinct_ids, finish_message, replay_id, replay_steered, tool_mut,
+};
 use registry::{Registry, RegistryWriter, ThreadEntry, ThreadSettings};
 use sessions::{SessionCatalog, StoredSession, antigravity_threads, group_threads, new_items};
 
@@ -2437,6 +2439,7 @@ impl DaemonState {
                 let items = if let Some(kept) = kept {
                     // Everything the thread showed, over what its other sessions tell.
                     messages = kept.messages;
+                    distinct_ids(&mut messages, &session.id);
                     items.into_iter().skip(kept.covers).collect()
                 } else {
                     let shown: Vec<&str> = messages
@@ -2454,17 +2457,13 @@ impl DaemonState {
                     ));
                 }
                 let start = messages.len();
-                let shown = messages
-                    .iter()
-                    .filter(|m| m.role == MessageRole::User)
-                    .count();
                 messages.extend(replay_steered(
                     items,
                     session.harness,
                     &session.model,
                     &session.id,
                     &steers,
-                    shown,
+                    &messages,
                 ));
                 // A transcript has no times. Its last reply ended about when the session last
                 // changed, which dates the thread's latest activity and its unread reply.

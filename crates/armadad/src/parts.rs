@@ -512,6 +512,19 @@ pub(crate) fn replay_id(session_id: &str, n: usize) -> String {
         .to_string()
 }
 
+/// Gives each message that repeats an earlier one's id its own. armadad used to number a
+/// session's replayed messages from 1 again after a compaction, and may have kept those.
+pub(crate) fn distinct_ids(messages: &mut [ChatMessage], session_id: &str) {
+    let mut seen = HashSet::new();
+    for (at, message) in messages.iter_mut().enumerate() {
+        if !seen.insert(message.id.clone()) {
+            // No message before it has a number this high (see [`replay_steered`]).
+            message.id = replay_id(session_id, at + 1);
+            seen.insert(message.id.clone());
+        }
+    }
+}
+
 /// Whether a transcript's user item is a prompt someone typed, rather than a note
 /// Nanocode injected (a cancelled turn, or background tasks or subagents finishing).
 pub(crate) fn is_prompt(text: &str) -> bool {
@@ -528,15 +541,17 @@ pub(crate) fn replay_transcript(
     model: &str,
     session_id: &str,
 ) -> Vec<ChatMessage> {
-    replay_steered(items, harness, model, session_id, &BTreeMap::new(), 0)
+    replay_steered(items, harness, model, session_id, &BTreeMap::new(), &[])
 }
 
 /// Rebuilds a thread's messages from one of its stored sessions' transcripts, like the
 /// CLI's session replay: each prompt starts a turn, and everything up to the next prompt
 /// becomes that turn's assistant message, built with the same part rules as a live turn.
 /// The transcript keeps no times or durations, so neither do the messages. `steers` are
-/// the thread's (see [`ThreadEntry::steers`]), whose earlier sessions showed `shown` user
-/// messages before this one.
+/// the thread's (see [`ThreadEntry::steers`]), and `before` what it showed before these.
+///
+/// A message's id comes from its place in the thread: part of a session may be in `before`
+/// already, with ids of its own, when it was compacted.
 ///
 /// [`ThreadEntry::steers`]: crate::registry::ThreadEntry::steers
 pub(crate) fn replay_steered(
@@ -545,9 +560,9 @@ pub(crate) fn replay_steered(
     model: &str,
     session_id: &str,
     steers: &BTreeMap<usize, String>,
-    shown: usize,
+    before: &[ChatMessage],
 ) -> Vec<ChatMessage> {
-    let mut n = 0;
+    let mut n = before.len();
     let mut next_id = || {
         n += 1;
         replay_id(session_id, n)
@@ -555,7 +570,10 @@ pub(crate) fn replay_steered(
     let mut messages = Vec::new();
     let mut turn: Option<ChatMessage> = None;
     // User messages so far in the thread, to tell its steers by their place.
-    let mut prompts = shown;
+    let mut prompts = before
+        .iter()
+        .filter(|m| m.role == MessageRole::User)
+        .count();
     let finish = |turn: &mut Option<ChatMessage>, messages: &mut Vec<ChatMessage>| {
         if let Some(mut msg) = turn.take() {
             finish_message(&mut msg, Ok(String::new()), None);
@@ -751,7 +769,7 @@ mod tests {
             TranscriptItem::User("What is <subagent_completion agent_id=?".into()),
         ];
         let steers = BTreeMap::from([(1, "What is <subagent_completion agent_id=?".to_owned())]);
-        let messages = replay_steered(items, HarnessKind::Claude, "m", "s", &steers, 0);
+        let messages = replay_steered(items, HarnessKind::Claude, "m", "s", &steers, &[]);
         let shown: Vec<_> = messages
             .iter()
             .map(|m| (m.role, m.content.as_str()))
@@ -1272,7 +1290,7 @@ mod tests {
             },
         ];
         let steers = BTreeMap::from([(1, "Done?".to_owned())]);
-        let messages = replay_steered(items, HarnessKind::Claude, "m", "s", &steers, 0);
+        let messages = replay_steered(items, HarnessKind::Claude, "m", "s", &steers, &[]);
         assert_eq!(messages[0].from, None);
         let received = &messages[1];
         assert_eq!(received.from.as_ref(), Some(&from));
@@ -1288,6 +1306,51 @@ mod tests {
             (ToolKind::Thread, "t-1")
         );
         assert_eq!(sent.output.as_deref(), Some("Yes,\nall done"));
+    }
+
+    #[test]
+    fn messages_from_before_and_after_a_compaction_have_ids_of_their_own() {
+        let session = armada_proto::new_id();
+        let turns = |texts: &[&str]| -> Vec<_> {
+            let turn = |text: &&str| {
+                let answer = TranscriptItem::Assistant(format!("{text}, done"));
+                [TranscriptItem::User((*text).to_owned()), answer]
+            };
+            texts.iter().flat_map(turn).collect()
+        };
+        let replay = |texts: &[&str], before: &[ChatMessage]| {
+            let none = BTreeMap::new();
+            replay_steered(
+                turns(texts),
+                HarnessKind::Claude,
+                "m",
+                &session,
+                &none,
+                before,
+            )
+        };
+        let ids = |messages: &[ChatMessage]| -> Vec<String> {
+            messages.iter().map(|m| m.id.clone()).collect()
+        };
+        let distinct = |ids: &[String]| ids.iter().collect::<HashSet<_>>().len() == ids.len();
+
+        // Replayed after a restart, kept by a compaction, then restarted again.
+        let kept = replay(&["one", "two"], &[]);
+        let mut shown = kept.clone();
+        shown.extend(replay(&["three", "four", "five"], &kept));
+        assert!(distinct(&ids(&shown)));
+        assert!(ids(&shown).is_sorted());
+        let mut again = kept.clone();
+        again.extend(replay(&["three", "four", "five"], &kept));
+        assert_eq!(ids(&again), ids(&shown), "the same after another restart");
+
+        // What armadad kept while it numbered them from 1 again.
+        let mut mixed = kept.clone();
+        mixed.extend(replay(&["three", "four", "five"], &[]));
+        assert!(!distinct(&ids(&mixed)));
+        distinct_ids(&mut mixed, &session);
+        assert!(distinct(&ids(&mixed)));
+        assert_eq!(ids(&mixed[..4]), ids(&kept), "the first ones keep theirs");
     }
 
     #[test]
@@ -1308,11 +1371,19 @@ mod tests {
         ];
         // Earlier sessions showed three user messages; notices don't count as any.
         let steers = BTreeMap::from([(4, "Also say hi".to_owned()), (5, "And bye".to_owned())]);
-        let prompts: Vec<_> = replay_steered(items, HarnessKind::Claude, "m", "s", &steers, 3)
-            .into_iter()
-            .filter(|m| m.role == MessageRole::User)
-            .map(|m| (m.content, m.steered))
-            .collect();
+        let before = [
+            MessageRole::User,
+            MessageRole::User,
+            MessageRole::System,
+            MessageRole::User,
+        ]
+        .map(|role| ChatMessage::new(armada_proto::new_id(), role, "earlier".into()));
+        let prompts: Vec<_> =
+            replay_steered(items, HarnessKind::Claude, "m", "s", &steers, &before)
+                .into_iter()
+                .filter(|m| m.role == MessageRole::User)
+                .map(|m| (m.content, m.steered))
+                .collect();
         let prompt = |text: &str, steered| (text.to_owned(), steered);
         assert_eq!(
             prompts,
