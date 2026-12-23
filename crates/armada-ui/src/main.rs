@@ -1985,7 +1985,10 @@ fn shelf_header(
     header = header
         .child(
             text(title.to_owned())
-                .font(k.ty.ui)
+                .font(rune::TextStyle {
+                    size: k.text_size(15.0),
+                    ..k.ty.ui
+                })
                 .color(c.text_muted)
                 .truncate()
                 .shrink()
