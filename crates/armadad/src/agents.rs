@@ -301,14 +301,16 @@ impl RuntimeHandle {
     }
 }
 
-/// What every agent learns about where its replies show, after its harness's own system
-/// prompt (Claude Code's says "in a terminal"). Nanocode adds it to Claude's system prompt
-/// and sends it to Codex as a developer message; reopened sessions get it as it is now.
-/// `shown` is where images that don't belong to a project last.
+/// How [`surface_instructions`] start.
+pub(crate) const SURFACE_PREFIX: &str = "# Where your replies show\n";
+
+/// What every agent learns about where its replies show, besides its harness's own system
+/// prompt (Claude Code's says "in a terminal"): Codex as more developer instructions (see
+/// [`harnesses`]), Claude in a notice (see [`brief`]). `shown` is where images that don't
+/// belong to a project last.
 pub(crate) fn surface_instructions(shown: &Path) -> String {
     format!(
-        "\
-# Where your replies show
+        "{SURFACE_PREFIX}\
 Your replies show in Armada, a desktop app, not a terminal. It renders GitHub-flavored Markdown.
 - `@path` in the user's message names a file, or a folder when it ends in `/`, relative to your \
 working directory (`@\"a path\"` if it has spaces). Its contents aren't included: read it when the \
@@ -331,6 +333,58 @@ one diagram for each part that needs detail, each with a sentence on what it sho
     )
 }
 
+/// The harnesses as Armada runs them. Their system prompts stay their own: the runtime's
+/// `instructions` would replace them, so `instructions` only go to Codex here, which can add
+/// to its own. Claude can't, and is told by [`brief`].
+pub(crate) fn harnesses<F>(
+    openai: OpenAi<F>,
+    claude: ClaudeClient,
+    instructions: &Arc<str>,
+) -> (CodexHarness, ClaudeHarness)
+where
+    CodexHarness: From<OpenAi<F>>,
+{
+    let instructions = Arc::clone(instructions);
+    // Native tools rather than code mode: the models call their harness's own tools
+    // directly, in parallel, instead of wrapping each call in an `exec` script. Direct
+    // mode drops the subagent tools unless they're asked for. See plans/NATIVE-TOOLS.md.
+    let codex = CodexHarness::from(openai)
+        .configure(move |codex| Ok(codex.additional_instructions(Arc::clone(&instructions))))
+        .direct_tools_for(|_| true)
+        .direct_subagents(true);
+    let claude = ClaudeHarness::from(claude)
+        .direct_tools_for(|_| true)
+        .direct_subagents(true);
+    (codex, claude)
+}
+
+/// Tells `agent`, before its next prompt, what its harness's system prompt can't: once, and
+/// again when it changed or a compaction dropped it.
+pub(crate) async fn brief(
+    agent: &Agent,
+    harness: HarnessKind,
+    instructions: &str,
+) -> Result<(), String> {
+    if harness == HarnessKind::Claude {
+        notice(agent, instructions, SURFACE_PREFIX).await?;
+    }
+    Ok(())
+}
+
+/// Appends `text` to what `agent` reads, unless that's what the last notice starting with
+/// `prefix` said.
+async fn notice(agent: &Agent, text: &str, prefix: &str) -> Result<(), String> {
+    let agent = agent.downgrade();
+    match agent
+        .append_developer_notice(text, Some(prefix.to_owned()))
+        .await
+    {
+        Some(Err(err)) => Err(err.to_string()),
+        // `None`: the agent stopped, which the prompt will tell.
+        _ => Ok(()),
+    }
+}
+
 async fn build_runtime(
     workspace: &Path,
     gate_store: &gates::SharedGates,
@@ -340,29 +394,18 @@ async fn build_runtime(
 ) -> crate::Result<Nanocode> {
     let (store, logs) = gates::gate_sessions(Arc::clone(gate_store), AnyExtract::shared());
     let store = nanocode::session_store(store)?;
-    // Native tools rather than code mode: the models call their harness's own tools
-    // directly, in parallel, instead of wrapping each call in an `exec` script. Direct
-    // mode drops the subagent tools unless they're asked for. See plans/NATIVE-TOOLS.md.
-    //
     // Nanocode leaves its web search out of Codex's direct mode, so Armada adds its own (see
     // `web_search.rs`).
     let openai = OpenAi::default();
     let codex_tools = nanocode::Tools::builder()
         .tool(WebSearch::new(&openai))
         .build()?;
+    let claude = ClaudeClient::default().with_http_layer(requests);
+    let (codex, claude) = harnesses(openai, claude, instructions);
     Ok(Nanocode::builder()
         .workspace(workspace)
-        .openai(
-            CodexHarness::from(openai)
-                .tools(codex_tools)
-                .direct_tools_for(|_| true)
-                .direct_subagents(true),
-        )
-        .claude(
-            ClaudeHarness::from(ClaudeClient::default().with_http_layer(requests))
-                .direct_tools_for(|_| true)
-                .direct_subagents(true),
-        )
+        .openai(codex.tools(codex_tools))
+        .claude(claude)
         // Added to each harness's own tools, which `.tools(…)` would replace on Claude.
         .tool_provider(thread_tools)
         .without_cua()
@@ -370,7 +413,6 @@ async fn build_runtime(
         .durability(store)
         .gate_turns(Arc::clone(logs.facts()))
         .thinking(Thinking::Low)
-        .instructions(Arc::clone(instructions))
         .build_async()
         .await?)
 }
@@ -642,6 +684,13 @@ impl TurnJob {
         {
             let err = format!("Could not pass the conversation on: {err}");
             return finish(Some(bound), Err(err));
+        }
+
+        // The turn goes on without it.
+        if let Err(err) = brief(&bound.agent, bound.harness, &handle.instructions).await {
+            send(TaskUpdate::Notice(format!(
+                "Could not tell the agent about Armada: {err}"
+            )));
         }
 
         // A request id and an acknowledged prompt, as the Nanocode CLI sends them: with them,

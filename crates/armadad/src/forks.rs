@@ -197,11 +197,11 @@ async fn resume(runtime: &Nanocode, checkpoint: &str) -> Result<(Agent, AgentEve
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use armada_proto::{ContextKind, new_id};
+    use armada_proto::{ContextKind, HarnessKind, new_id};
     use nanocode::claude::transport::{
         HttpError, HttpFuture, HttpRequest, HttpResponse, HttpTransport,
     };
@@ -211,18 +211,23 @@ mod tests {
     };
     use nanocode::codex::{OpenAiAuth, ResponsesTransport};
     use nanocode::{
-        Claude, ClaudeClient, ClaudeHarness, ClaudeModel, Codex, CodexHarness, ForkRequest, Model,
-        OpenAi, PromptRequest, Thinking, gates,
+        Claude, ClaudeClient, ClaudeModel, Codex, ForkRequest, Model, OpenAi, PromptRequest,
+        Thinking, gates,
     };
     use nanocode_http::types::{HeaderMap, StatusCode};
 
+    use crate::agents::{brief, harnesses};
     use crate::context::Requests;
     use crate::extract::AnyExtract;
     use crate::parts::{TurnEvent, decode_event};
 
-    struct FakeClaude(AtomicUsize);
+    /// What the stand-ins were sent, oldest first.
+    type Sent = Arc<Mutex<Vec<String>>>;
+
+    struct FakeClaude(AtomicUsize, Sent);
     impl HttpTransport for FakeClaude {
-        fn post(&self, _req: HttpRequest) -> HttpFuture<'_, Result<HttpResponse, HttpError>> {
+        fn post(&self, req: HttpRequest) -> HttpFuture<'_, Result<HttpResponse, HttpError>> {
+            self.1.lock().unwrap().push(req.body);
             let n = self.0.fetch_add(1, Ordering::SeqCst) + 1;
             let sse = format!(
                 concat!(
@@ -258,7 +263,7 @@ mod tests {
         }
     }
 
-    struct FakeCodex(AtomicUsize);
+    struct FakeCodex(AtomicUsize, Sent);
     impl HostTransport for FakeCodex {
         fn connect<'a>(
             &'a self,
@@ -269,8 +274,9 @@ mod tests {
         fn http<'a>(
             &'a self,
             _request: HostConnectRequest<'a>,
-            _body: &'a str,
+            body: &'a str,
         ) -> HostFuture<'a, Result<HostHttpResponse, HostError>> {
+            self.1.lock().unwrap().push(body.to_owned());
             let n = self.0.fetch_add(1, Ordering::SeqCst) + 1;
             let sse = format!(
                 concat!(
@@ -303,6 +309,7 @@ mod tests {
         dir: &std::path::Path,
         gate_store: gates::SharedGates,
         requests: Requests,
+        sent: Sent,
     ) -> (
         Nanocode,
         nanocode::durability::SessionStore,
@@ -311,18 +318,19 @@ mod tests {
         let (store, logs) = gates::gate_sessions(gate_store, AnyExtract::shared());
         let store = nanocode::session_store(store).unwrap();
         let claude = ClaudeClient::with_api_key("https://example.invalid/v1/messages", "sk-test")
-            .with_transport(FakeClaude(AtomicUsize::new(0)))
+            .with_transport(FakeClaude(AtomicUsize::new(0), Arc::clone(&sent)))
             .with_http_layer(requests);
         let openai = OpenAi::builder(OpenAiAuth::api_key("sk-test"))
             .api_base_url("https://example.invalid/v1")
             .transport(ResponsesTransport::Https)
-            .host_transport(FakeCodex(AtomicUsize::new(0)))
+            .host_transport(FakeCodex(AtomicUsize::new(0), sent))
             .build()
             .unwrap();
+        let (codex, claude) = harnesses(openai, claude, &SURFACE.into());
         let runtime = Nanocode::builder()
             .workspace(dir)
-            .claude(ClaudeHarness::from(claude).direct_tools_for(|_| true))
-            .openai(CodexHarness::from(openai).direct_tools_for(|_| true))
+            .claude(claude)
+            .openai(codex)
             .without_cua()
             .runner_management(false)
             .durability(store.clone())
@@ -332,6 +340,51 @@ mod tests {
             .await
             .unwrap();
         (runtime, store, logs)
+    }
+
+    const SURFACE: &str = "# Where your replies show\nIn Armada.";
+
+    #[test]
+    fn agents_keep_their_own_system_prompt_and_learn_about_armada_once() {
+        let exec = nanocode_executor::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        exec.block_on(async {
+            for harness in [HarnessKind::Claude, HarnessKind::Codex] {
+                let name = harness.id();
+                let dir =
+                    std::env::temp_dir().join(format!("armada-brief-test-{name}-{}", new_id()));
+                std::fs::create_dir_all(&dir).unwrap();
+                let gate_store = gates::home_gates(&dir).await.unwrap();
+                let sent = Sent::default();
+                let runtime = test_runtime(&dir, gate_store, Requests::default(), sent.clone());
+                let (rt, _store, _logs) = runtime.await;
+                let (agent, _events) = if harness == HarnessKind::Claude {
+                    let spawn = rt.spawn().backend::<Claude>();
+                    spawn.model(ClaudeModel::Sonnet55).build().await.unwrap()
+                } else {
+                    let spawn = rt.spawn().backend::<Codex>();
+                    spawn.model(Model::Luna).build().await.unwrap()
+                };
+                for prompt in ["first", "second"] {
+                    brief(&agent, harness, SURFACE).await.unwrap();
+                    let turn = agent.prompt(PromptRequest::new(prompt)).await.unwrap();
+                    turn.result().await.unwrap();
+                }
+                let sent = sent.lock().unwrap().clone();
+                let last = sent.last().expect("a request");
+                assert!(last.contains("second"), "{name}");
+                assert_eq!(last.matches("Where your replies show").count(), 1, "{name}");
+                let own = match harness {
+                    HarnessKind::Claude => "You are an agent working with the user",
+                    _ => "You are Codex",
+                };
+                assert!(last.contains(own), "{name} keeps its own prompt");
+                rt.shutdown().await.unwrap();
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        });
     }
 
     #[test]
@@ -345,7 +398,8 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             let gate_store = gates::home_gates(&dir).await.unwrap();
             let requests = Requests::default();
-            let (rt, _store, _logs) = test_runtime(&dir, gate_store, requests.clone()).await;
+            let (rt, _store, _logs) =
+                test_runtime(&dir, gate_store, requests.clone(), Sent::default()).await;
             let (agent, mut events) = rt
                 .spawn()
                 .backend::<Claude>()
@@ -402,8 +456,13 @@ mod tests {
                 let gate_store = gates::home_gates(&dir).await.unwrap();
 
                 // 1) A forked agent stores its own turns directly without close+resume.
-                let (rt, store, logs) =
-                    test_runtime(&dir, Arc::clone(&gate_store), Requests::default()).await;
+                let (rt, store, logs) = test_runtime(
+                    &dir,
+                    Arc::clone(&gate_store),
+                    Requests::default(),
+                    Sent::default(),
+                )
+                .await;
                 let (parent, _ev) = if is_claude {
                     rt.spawn()
                         .backend::<Claude>()
@@ -453,8 +512,13 @@ mod tests {
                 rt.shutdown().await.unwrap();
                 drop((rt, store, logs));
 
-                let (rt2, store2, _logs2) =
-                    test_runtime(&dir, Arc::clone(&gate_store), Requests::default()).await;
+                let (rt2, store2, _logs2) = test_runtime(
+                    &dir,
+                    Arc::clone(&gate_store),
+                    Requests::default(),
+                    Sent::default(),
+                )
+                .await;
                 let listed = store2.list().await.unwrap();
                 assert!(listed.iter().any(|s| s.record.session_id == fork_id));
                 assert!(!listed.iter().any(|s| s.record.session_id == unstarted_id));
@@ -483,8 +547,13 @@ mod tests {
                 drop((rt2, store2));
 
                 // After that turn, the resumed unstarted fork is stored and opens normally.
-                let (rt3, store3, _logs3) =
-                    test_runtime(&dir, Arc::clone(&gate_store), Requests::default()).await;
+                let (rt3, store3, _logs3) = test_runtime(
+                    &dir,
+                    Arc::clone(&gate_store),
+                    Requests::default(),
+                    Sent::default(),
+                )
+                .await;
                 assert!(
                     store3
                         .list()

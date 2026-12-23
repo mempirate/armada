@@ -11,6 +11,8 @@ use armada_proto::{
 use nanocode::http::{BoxFuture, Error, Event, EventHook, Layer, Next, Request, RequestBody};
 use serde_json::Value;
 
+use crate::agents::SURFACE_PREFIX;
+
 /// How many weighed requests wait for their call to finish: subagents' and titles' never do.
 const MAX_WAITING: usize = 64;
 /// About what an image takes, in bytes of text: some 1,500 tokens, whatever its file's size.
@@ -60,8 +62,11 @@ impl Weights {
         let (kind, name) = match role {
             "assistant" => (ContextKind::Replies, "Text"),
             "system" => system_part(text),
-            _ if text.trim_start().starts_with("<system-reminder>") => {
-                (ContextKind::System, "Reminders")
+            _ if let Some(notice) = text.trim_start().strip_prefix("<system-reminder>") => {
+                match system_part(notice) {
+                    (kind, "Harness") => (kind, "Reminders"),
+                    part => part,
+                }
             }
             // How Claude's harness starts what a compaction left.
             _ if text.starts_with("This session is being continued from a previous") => {
@@ -201,7 +206,7 @@ fn system_part(text: &str) -> (ContextKind, &'static str) {
     let text = text.trim_start();
     if text.starts_with("# AGENTS.md instructions") {
         (ContextKind::Instructions, "AGENTS.md")
-    } else if text.starts_with("# Where your replies show") {
+    } else if text.starts_with(SURFACE_PREFIX) {
         (ContextKind::System, "Armada")
     } else if text.starts_with("# Environment") {
         (ContextKind::System, "Environment")
@@ -338,7 +343,6 @@ mod tests {
         json!({
             "system": [
                 {"type": "text", "text": "You are a Claude agent."},
-                {"type": "text", "text": "# Where your replies show\nIn Armada."},
                 {"type": "text", "text": "# AGENTS.md instructions for /src\nBe kind."},
             ],
             "tools": [
@@ -349,6 +353,7 @@ mod tests {
             "messages": [
                 {"role": "user", "content": [
                     {"type": "text", "text": "<system-reminder>git</system-reminder>"},
+                    {"type": "text", "text": "<system-reminder>\n# Where your replies show\nIn Armada.\n</system-reminder>"},
                     {"type": "text", "text": "Read it"},
                     {"type": "image", "source": {"data": "A".repeat(90_000)}},
                 ]},
