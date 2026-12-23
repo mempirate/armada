@@ -523,6 +523,60 @@ pub(crate) fn streaming_turn() -> [ChatMessage; 2] {
     [prompt, answer]
 }
 
+/// The `thinking` scenes: a turn that thinks between its tool calls and read a steer.
+pub(crate) fn with_thinking(s: &mut AppState) {
+    *s = state();
+    let [prompt, mut first] = streaming_turn();
+    first.parts = vec![
+        reasoning(
+            "I'll run the whole workspace's tests and read any failures. `AGENTS.md` may name \
+             the command to use, so that comes first.\n\nFailures come with a lot of compiler \
+             output, so I'll look at the summary of each crate and only then at single tests.",
+        ),
+        tool(ToolKind::Read, READ, "AGENTS.md", OK, Some(8), ""),
+        tool(
+            ToolKind::Shell,
+            SHELL,
+            "cargo test --workspace",
+            OK,
+            Some(41_000),
+            "test result: FAILED. 211 passed; 1 failed",
+        ),
+    ];
+    first.streaming = false;
+    let steer = ChatMessage {
+        sent_at: Some(unix_now()),
+        steered: true,
+        ..ChatMessage::new(
+            "msg-5".into(),
+            MessageRole::User,
+            "Keep the old flag working too".into(),
+        )
+    };
+    let parts = vec![
+        reasoning(
+            "One test fails, in `cli`: it still passes `--port`, which the last change renamed. \
+             The user wants the old flag kept, so an alias fixes both.",
+        ),
+        text("One failure: the CLI test still uses `--port`. I'll keep it as an alias."),
+        tool(
+            ToolKind::Shell,
+            SHELL,
+            "cargo test cli",
+            ToolState::Running,
+            None,
+            "   Compiling armadad v0.1.0",
+        ),
+    ];
+    let rest = ChatMessage {
+        sent_at: Some(unix_now() - 14),
+        ..assistant("msg-6", parts, true, None)
+    };
+    let thread = &mut s.threads[0];
+    thread.messages.extend([prompt, first, steer, rest]);
+    thread.status = ThreadStatus::Busy;
+}
+
 /// The `approval` scene: a turn that waits for the user to allow a command.
 pub(crate) fn with_approval(s: &mut AppState) {
     *s = state();
@@ -853,7 +907,7 @@ pub(crate) fn with_threads(s: &mut AppState) {
         title: s.threads[1].title.clone(),
         workspace: Some(REPO.into()),
     };
-    s.show_steps.insert("asked".into(), true);
+    s.open_steps.insert("asked".into());
     s.open_parts.insert("asked".into(), [0].into());
     s.threads[1].workspace = REPO.into();
     s.threads[2].workspace = REPO.into();
@@ -911,7 +965,7 @@ pub(crate) fn with_threads(s: &mut AppState) {
 /// The `thread-mention` scene: a draft referencing one thread and completing a second.
 pub(crate) fn with_thread_mention(s: &mut AppState) {
     with_threads(s);
-    s.show_steps.clear();
+    s.open_steps.clear();
     let other = &s.threads[1];
     let link = armada_proto::links::thread_link(&other.id, &other.title);
     let query = s.threads[2].title.chars().take(2).collect::<String>();

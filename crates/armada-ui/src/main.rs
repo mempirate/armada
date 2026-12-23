@@ -196,11 +196,13 @@ pub(crate) struct AppState {
     pub(crate) overlay: ActiveOverlay,
     /// The diagram viewer's zoom and pan (see [`diagrams::build_viewer`]).
     pub(crate) diagram_zoom: rune_kit::ZoomPan,
-    /// Parts the user opened in assistant messages, by message id.
+    /// Parts the user opened in assistant messages (or folded, for thoughts), by message id.
     open_parts: HashMap<String, BTreeSet<usize>>,
-    /// Whether a turn's steps block shows open or folded, by message id, where the user
-    /// chose other than the default (see [`transcript::View::show_steps`]).
-    show_steps: HashMap<String, bool>,
+    /// The assistant messages of finished turns whose steps the user opened, by id.
+    open_steps: HashSet<String>,
+    /// The running turns whose tool calls the user hid, by the id of their first message (see
+    /// [`running_turn`]).
+    hidden_tools: HashSet<String>,
     /// Whether the lines of subagents at work are folded into their summary.
     fold_working_subagents: bool,
     /// Whether finished subagents show a line each, rather than only their summary.
@@ -252,7 +254,8 @@ impl AppState {
             overlay: ActiveOverlay::None,
             diagram_zoom: rune_kit::ZoomPan::new(),
             open_parts: HashMap::new(),
-            show_steps: HashMap::new(),
+            open_steps: HashSet::new(),
+            hidden_tools: HashSet::new(),
             fold_working_subagents: false,
             show_finished_subagents: false,
             now: unix_now(),
@@ -1325,8 +1328,8 @@ impl AppState {
         }
     }
 
-    /// Opens or folds the latest turn's steps block (Ctrl+O), leaving earlier turns alone so
-    /// the transcript above doesn't move.
+    /// Hides or shows the running turn's tool calls (Ctrl+O). With no turn running, opens or
+    /// folds the latest one's steps. Earlier turns stay, so the transcript above doesn't move.
     fn toggle_latest_steps(&mut self) {
         let latest = self.current_thread().and_then(|t| {
             t.messages
@@ -1339,22 +1342,20 @@ impl AppState {
         }
     }
 
-    /// Opens or folds an assistant message's steps block. A choice that differs from the
-    /// default is kept, so steps folded while their turn runs stay folded once it settles.
+    /// Opens or folds an assistant message's steps, or hides or shows its turn's tool calls
+    /// while that runs.
     fn toggle_steps(&mut self, message_id: &str) {
-        let streaming = self
-            .current_thread()
-            .and_then(|t| t.messages.iter().find(|m| m.id == message_id))
-            .is_some_and(|m| m.streaming);
-        let open = !self
-            .show_steps
-            .get(message_id)
-            .copied()
-            .unwrap_or(streaming);
-        if open == streaming {
-            self.show_steps.remove(message_id);
-        } else {
-            self.show_steps.insert(message_id.to_owned(), open);
+        let running = self.current_thread().and_then(|t| {
+            let turn = &t.messages[running_turn(&t.messages)?..];
+            let of_turn = turn.iter().any(|m| m.id == message_id);
+            of_turn.then(|| turn[0].id.clone())
+        });
+        let (chosen, id) = match running {
+            Some(turn) => (&mut self.hidden_tools, turn),
+            None => (&mut self.open_steps, message_id.to_owned()),
+        };
+        if !chosen.remove(&id) {
+            chosen.insert(id);
         }
     }
 
@@ -1377,7 +1378,7 @@ impl AppState {
         self.turn_running() && self.stop_armed.is_some_and(|at| at.elapsed() < STOP_WINDOW)
     }
 
-    /// Opens or closes a part of an assistant message.
+    /// Opens or folds a part of an assistant message.
     fn toggle_part(&mut self, message_id: &str, index: usize) {
         if index == transcript::STEPS {
             return self.toggle_steps(message_id);
@@ -1572,6 +1573,27 @@ impl AppState {
             }
         }
     }
+}
+
+/// Where in `messages` the turn that runs now starts: at its prompt, or at its first reply when
+/// it has none. Steers and notices the agent read since split its reply, so it may span several
+/// messages.
+fn running_turn(messages: &[ChatMessage]) -> Option<usize> {
+    let mut start = messages.len().checked_sub(1)?;
+    let reply = &messages[start];
+    if !reply.streaming || reply.role != MessageRole::Assistant {
+        return None;
+    }
+    for (i, msg) in messages.iter().enumerate().rev().skip(1) {
+        match msg.role {
+            MessageRole::User if !msg.steered => return Some(i),
+            // An earlier turn's last reply: this one started without a prompt.
+            MessageRole::Assistant if msg.rewind_point || msg.interrupted => break,
+            MessageRole::Assistant => start = i,
+            _ => {}
+        }
+    }
+    Some(start)
 }
 
 /// How many tokens the thread's context holds with the draft added, out of `max_tokens`:
@@ -3418,7 +3440,14 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                 workspace: Some(Rc::from(Path::new(&thread.workspace))),
                 room,
             };
-            for msg in &thread.messages {
+            let running = running_turn(&thread.messages);
+            let turn = running.map_or(&[][..], |start| &thread.messages[start..]);
+            let hide_tools = turn.first().is_some_and(|m| s.hidden_tools.contains(&m.id));
+            let is_tool = |part: &&armada_proto::MessagePart| {
+                matches!(part, armada_proto::MessagePart::Tool(_))
+            };
+            let tools = turn.iter().flat_map(|m| &m.parts).filter(is_tool).count();
+            for (i, msg) in thread.messages.iter().enumerate() {
                 let header = msg.role == MessageRole::Assistant && {
                     let harness = msg.harness.unwrap_or(HarnessKind::Claude);
                     let changed = last_harness.is_some_and(|h| h != harness);
@@ -3428,7 +3457,14 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                 let open = s.open_parts.get(&msg.id);
                 let model = message_model(s, msg);
                 let view = transcript::View {
-                    show_steps: s.show_steps.get(&msg.id).copied(),
+                    steps: if running.is_some_and(|start| i >= start) {
+                        // Only the status line says how many.
+                        let tools = if msg.streaming { tools } else { 0 };
+                        transcript::Steps::Live { tools, hide_tools }
+                    } else {
+                        let open = s.open_steps.contains(&msg.id);
+                        transcript::Steps::Settled { open }
+                    },
                     // Only a running turn shows the clock, so only it rebuilds as it ticks.
                     now: if msg.streaming { s.now } else { 0 },
                 };
@@ -3747,7 +3783,8 @@ const TRANSCRIPT_PAD_X: f32 = 24.0;
 /// Space each side of an assistant reply in the reading column.
 const REPLY_PAD_X: f32 = 4.0;
 
-/// Ctrl+O, the literal Control key (not ⌘): opens or folds the latest turn's steps.
+/// Ctrl+O, the literal Control key (not ⌘): hides or shows the running turn's tool calls, or
+/// opens or folds the latest turn's steps.
 static TOGGLE_STEPS: LazyLock<Chord> =
     LazyLock::new(|| Chord::parse("ctrl+o").expect("a valid chord"));
 
@@ -4002,6 +4039,11 @@ fn build_app() -> App<AppState> {
                     .chain(demo::queued())
                     .collect();
             }),
+            ("thinking", demo::with_thinking),
+            ("thinking-only", |s: &mut AppState| {
+                demo::with_thinking(s);
+                s.toggle_latest_steps();
+            }),
             ("approval", demo::with_approval),
             ("approval-edit", |s: &mut AppState| {
                 demo::with_approval(s);
@@ -4052,7 +4094,6 @@ fn build_app() -> App<AppState> {
             ("expanded", |s: &mut AppState| {
                 *s = demo::state();
                 s.toggle_steps("msg-2");
-                s.toggle_part("msg-2", 0);
                 s.toggle_part("msg-2", 8);
             }),
             ("notice", |s: &mut AppState| {
@@ -4580,68 +4621,119 @@ mod tests {
         }));
     }
 
-    #[test]
-    fn ctrl_o_folds_and_opens_only_the_running_turns_steps() {
-        let mut rt = headless();
-        let thread = rt.state.current_thread_mut().expect("demo thread");
-        thread.messages.extend(demo::streaming_turn());
-        redraw(&mut rt);
-        let ctrl_o = KeyEvent {
+    /// The Control key and `o`, not ⌘O.
+    fn ctrl_o(rt: &mut Runtime<AppState>) {
+        rt.key(KeyEvent {
             key: Key::Text("o".into()),
             mods: Mods {
                 ctrl: true,
                 ..Mods::default()
             },
-        };
-        // The running shell call, shown while the running turn's steps are open.
-        let running = "msg-4-part-2";
-        let settled = "msg-2-part-0";
-        assert!(rt.find(running).is_some() && rt.find(settled).is_none());
-        rt.key(ctrl_o.clone());
+        });
         rt.frame(1.0 / 60.0);
-        assert!(rt.find(running).is_none() && rt.find(settled).is_none());
-        rt.key(ctrl_o.clone());
-        rt.frame(1.0 / 60.0);
-        assert!(rt.find(running).is_some() && rt.find(settled).is_none());
-        // Steps folded while the turn runs don't spring open when it settles.
-        rt.key(ctrl_o);
-        rt.frame(1.0 / 60.0);
-        assert!(rt.find(running).is_none());
-        let thread = rt.state.current_thread_mut().unwrap();
-        thread.messages.last_mut().unwrap().streaming = false;
+    }
+
+    /// Whether the transcript shows a text that contains `needle`.
+    fn reads(rt: &Runtime<AppState>, needle: &str) -> bool {
+        let shown = texts_in(rt, "transcript");
+        shown.iter().any(|text| text.contains(needle))
+    }
+
+    const FIRST_THOUGHT: &str = "tests and read any failures";
+    const SECOND_THOUGHT: &str = "wants the old flag kept";
+
+    #[test]
+    fn a_running_turn_shows_its_thoughts_and_ctrl_o_hides_only_its_tool_calls() {
+        let mut rt = headless();
+        demo::with_thinking(&mut rt.state);
         redraw(&mut rt);
-        assert!(rt.find(running).is_none() && rt.find(settled).is_none());
+        // The turn's calls before and after the steer it read, and one of an earlier turn.
+        let (before, after, earlier) = ("cargo test --workspace", "cargo test cli", "cargo check");
+        let thoughts =
+            |rt: &Runtime<AppState>| reads(rt, FIRST_THOUGHT) && reads(rt, SECOND_THOUGHT);
+        assert!(thoughts(&rt) && reads(&rt, before) && reads(&rt, after));
+        assert!(!reads(&rt, earlier));
+
+        ctrl_o(&mut rt);
+        assert!(thoughts(&rt), "the thoughts stay");
+        assert!(!reads(&rt, before) && !reads(&rt, after) && !reads(&rt, earlier));
+        assert!(reads(&rt, "Show 3 tools"));
+        for _ in 0..120 {
+            rt.frame(1.0 / 60.0);
+        }
+        click(&mut rt, "toggle-tools");
+        assert!(thoughts(&rt) && reads(&rt, before) && reads(&rt, after));
+
+        // Once it's over, only the answer is left, also where the calls were hidden.
+        ctrl_o(&mut rt);
+        let thread = rt.state.current_thread_mut().unwrap();
+        let reply = thread.messages.last_mut().unwrap();
+        reply.push_text("Everything passes.");
+        reply.streaming = false;
+        redraw(&mut rt);
+        assert!(reads(&rt, "Everything passes."));
+        assert!(!reads(&rt, FIRST_THOUGHT) && !reads(&rt, SECOND_THOUGHT) && !reads(&rt, after));
+        // Then Ctrl+O opens the steps, with the tool calls.
+        ctrl_o(&mut rt);
+        assert!(reads(&rt, SECOND_THOUGHT) && reads(&rt, after) && !reads(&rt, earlier));
+    }
+
+    #[test]
+    fn a_thought_folds_to_its_first_line() {
+        let mut rt = headless();
+        demo::with_thinking(&mut rt.state);
+        redraw(&mut rt);
+        let rest = "Failures come with";
+        assert!(reads(&rt, rest));
+        click_in(&mut rt, "msg-4-part-0", "fold");
+        assert!(reads(&rt, FIRST_THOUGHT) && !reads(&rt, rest));
+        click_in(&mut rt, "msg-4-part-0", "fold");
+        assert!(reads(&rt, rest));
+    }
+
+    #[test]
+    fn a_running_turn_spans_its_steers_but_not_the_turn_before() {
+        let message = |id: &str, role| ChatMessage::new(id.into(), role, "x".into());
+        let (user, agent) = (MessageRole::User, MessageRole::Assistant);
+        let mut messages = vec![message("1", user), message("2", agent)];
+        assert_eq!(running_turn(&[]), None);
+        assert_eq!(running_turn(&messages), None);
+        messages[1].rewind_point = true;
+        messages.extend([
+            message("3", user),
+            message("4", agent),
+            message("notice", MessageRole::System),
+            message("5", agent),
+            message("steer", user),
+            message("6", agent),
+        ]);
+        messages[6].steered = true;
+        messages[7].streaming = true;
+        assert_eq!(running_turn(&messages), Some(2));
+        // A turn that background work started has no prompt.
+        messages.remove(2);
+        assert_eq!(running_turn(&messages), Some(2));
+        assert_eq!(messages[2].id, "4");
     }
 
     #[test]
     fn ctrl_o_opens_and_folds_the_latest_turns_steps() {
         let mut rt = headless();
-        let ctrl_o = KeyEvent {
-            key: Key::Text("o".into()),
-            mods: Mods {
-                ctrl: true,
-                ..Mods::default()
-            },
-        };
         // A step with output inside the demo's settled turn, hidden while its steps fold.
         let step = "msg-2-part-0";
         assert!(rt.find(step).is_none());
-        rt.key(ctrl_o.clone());
-        rt.frame(1.0 / 60.0);
+        ctrl_o(&mut rt);
         assert!(rt.find(step).is_some());
         assert!(matches!(rt.state.overlay, ActiveOverlay::None), "not ⌘O");
-        rt.key(ctrl_o.clone());
-        rt.frame(1.0 / 60.0);
+        ctrl_o(&mut rt);
         assert!(rt.find(step).is_none());
         // Ctrl+O flips what the turn shows: opened by hand, the next one folds it.
         rt.state.toggle_part("msg-2", transcript::STEPS);
         redraw(&mut rt);
         assert!(rt.find(step).is_some());
-        rt.key(ctrl_o.clone());
-        rt.frame(1.0 / 60.0);
+        ctrl_o(&mut rt);
         assert!(rt.find(step).is_none());
-        rt.key(ctrl_o);
-        rt.frame(1.0 / 60.0);
+        ctrl_o(&mut rt);
         assert!(rt.find(step).is_some());
     }
 
@@ -5061,7 +5153,7 @@ mod tests {
         press(&mut rt, Key::Escape);
         assert_eq!(cursor(&rt), Some("msg-2"));
         press(&mut rt, Key::Enter);
-        assert_eq!(rt.state.show_steps.get("msg-2"), Some(&true));
+        assert!(rt.state.open_steps.contains("msg-2"));
 
         click(&mut rt, "composer-input");
         assert_eq!(rt.state.mode, Mode::Insert);

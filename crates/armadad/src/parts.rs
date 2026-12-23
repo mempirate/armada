@@ -27,7 +27,11 @@ const SHORT_ARG: usize = 60;
 #[derive(Debug)]
 pub(crate) enum TurnEvent {
     Text(String),
-    Reasoning(String),
+    Reasoning {
+        text: String,
+        /// It starts a thought of its own, rather than going on with the one before.
+        new: bool,
+    },
     ToolCall(ToolPart),
     /// This call, which may be new, waits for the user's approval.
     Asked(ToolPart),
@@ -83,7 +87,8 @@ fn item_key(item_id: Option<&str>, model_call_index: u32) -> Cow<'_, str> {
 }
 
 /// Decodes the events a transcript shows; other kinds are skipped without decoding.
-/// `streamed_items` keeps complete assistant messages from repeating streamed deltas.
+/// `streamed_items` keeps complete assistant messages from repeating streamed deltas, and
+/// tells thoughts apart.
 pub(crate) fn decode_event(
     event: &AgentEvent,
     streamed_items: &mut HashSet<String>,
@@ -109,7 +114,18 @@ pub(crate) fn decode_event(
         }
         AgentEventKind::ReasoningSummaryDelta => {
             let delta = event.text_delta()?.ok()?;
-            (!delta.text.is_empty()).then(|| TurnEvent::Reasoning(delta.text.into_owned()))
+            if delta.text.is_empty() {
+                return None;
+            }
+            // Only Claude names its thoughts; the others' go by model call.
+            let key = match &delta.item_id {
+                Some(id) => id.clone().into_owned(),
+                None => format!("thoughts-{}", delta.model_call_index),
+            };
+            Some(TurnEvent::Reasoning {
+                text: delta.text.into_owned(),
+                new: streamed_items.insert(key),
+            })
         }
         AgentEventKind::ToolCall => {
             let call = event.decode_payload::<ToolCall>().ok()?;
@@ -176,7 +192,11 @@ pub(crate) fn apply_event(
                 text,
             });
         }
-        TurnEvent::Reasoning(text) => {
+        TurnEvent::Reasoning { mut text, new } => {
+            // Thoughts in a row share a part, as paragraphs.
+            if new && matches!(msg.parts.last(), Some(MessagePart::Reasoning { .. })) {
+                text.insert_str(0, "\n\n");
+            }
             msg.push_reasoning(&text);
             return Some(ServerEvent::ReasoningDelta {
                 thread_id,
@@ -574,7 +594,7 @@ pub(crate) fn replay_steered(
                 TranscriptItem::Assistant(text) if text.is_empty() => continue,
                 TranscriptItem::Assistant(text) => TurnEvent::Text(text),
                 TranscriptItem::Reasoning(text) if text.trim().is_empty() => continue,
-                TranscriptItem::Reasoning(text) => TurnEvent::Reasoning(text),
+                TranscriptItem::Reasoning(text) => TurnEvent::Reasoning { text, new: true },
                 TranscriptItem::Tool {
                     call_id,
                     name,
@@ -1303,6 +1323,40 @@ mod tests {
                 prompt("Also say hi", false),
             ]
         );
+    }
+
+    #[test]
+    fn thoughts_in_a_row_stay_apart() {
+        let delta = |n, id: &str, text: &str| {
+            let payload = json!({"model_call_index": 1, "item_id": id, "text": text});
+            event(n, "reasoning.summary.delta", payload)
+        };
+        let events = [
+            delta(1, "m:thinking:0", "One"),
+            delta(2, "m:thinking:0", " thought."),
+            delta(3, "m:thinking:1", "Another."),
+        ];
+        let (mut msg, mut mirror) = (message(), message());
+        let mut streamed = HashSet::new();
+        for event in &events {
+            let update = decode_event(event, &mut streamed).unwrap();
+            match apply_event(&mut msg, "t", update) {
+                Some(ServerEvent::ReasoningDelta { text, .. }) => mirror.push_reasoning(&text),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert_eq!(msg, mirror);
+        let expected = [MessagePart::Reasoning {
+            text: "One thought.\n\nAnother.".into(),
+        }];
+        assert_eq!(msg.parts, expected);
+
+        let stored = vec![
+            TranscriptItem::Reasoning("One thought.".into()),
+            TranscriptItem::Reasoning("Another.".into()),
+        ];
+        let replayed = replay_transcript(stored, HarnessKind::Claude, "claude-opus-5-5", "s");
+        assert_eq!(replayed[0].parts, expected);
     }
 
     #[test]

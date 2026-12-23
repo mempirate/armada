@@ -516,14 +516,16 @@ impl Feed {
 
     fn event(&mut self, update: &Value) -> Option<TurnEvent> {
         let text = || Some(str_at(update, "/content/text").to_owned()).filter(|t| !t.is_empty());
+        let mut new = false;
         if let Some(id) = update.get("messageId").and_then(Value::as_str) {
+            new = self.last.as_deref() != Some(id);
             self.last = Some(id.to_owned());
         }
         let kind = str_at(update, "/sessionUpdate");
         self.speaking |= matches!(kind, "agent_message_chunk" | "agent_thought_chunk");
         Some(match kind {
             "agent_message_chunk" => TurnEvent::Text(text()?),
-            "agent_thought_chunk" => TurnEvent::Reasoning(text()?),
+            "agent_thought_chunk" => TurnEvent::Reasoning { text: text()?, new },
             "usage_update" => {
                 self.calls += 1;
                 self.speaking = false;

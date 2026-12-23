@@ -1,5 +1,6 @@
 //! Assistant turns rendered from their structured parts, in the order they happened: text as
-//! Markdown, each tool call as a compact row, reasoning as a "Thought" row, and failures as cards.
+//! Markdown, thoughts as muted Markdown, each tool call as a compact row, and failures as cards.
+//! While its turn runs a message shows them all; afterwards its steps fold, leaving the answer.
 //! One lane at the end is the live status line while streaming and the footer afterwards.
 
 use std::collections::BTreeSet;
@@ -57,28 +58,56 @@ pub(crate) fn fingerprint(msg: &ChatMessage) -> u64 {
 /// How the transcript shows turns, beyond each message's own opened parts.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct View {
-    /// Whether the user opened or folded the message's steps block; `None` shows it open
-    /// while the turn runs and folded once it settles.
-    pub(crate) show_steps: Option<bool>,
+    pub(crate) steps: Steps,
     /// The time now, in Unix seconds, for a running turn's duration.
     pub(crate) now: u64,
 }
 
-/// The body under an assistant message's header: `open` holds the indices of opened parts and
-/// `model` labels the footer.
+/// How a message shows its steps: its thoughts, tool calls and the text between them.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Steps {
+    /// The turn runs: they show in full, unless the user hid its tool calls. `tools` counts
+    /// the calls of the whole turn, which a steer splits over several messages.
+    Live { tools: usize, hide_tools: bool },
+    /// The turn is over: they fold into one line, which the user may open.
+    Settled { open: bool },
+}
+
+/// The body under an assistant message's header: `toggled` holds the indices of the parts the
+/// user opened, or for thoughts, which start open, folded. `model` labels the footer.
 pub(crate) fn assistant_body(
     msg: &ChatMessage,
-    open: Option<&BTreeSet<usize>>,
+    toggled: Option<&BTreeSet<usize>>,
     model: &str,
     view: View,
     reply: &Reply,
     k: &Kit,
 ) -> El {
-    let is_open = |i: usize| open.is_some_and(|o| o.contains(&i));
+    let is_open = |i: usize| {
+        let toggled = toggled.is_some_and(|t| t.contains(&i));
+        toggled != matches!(msg.parts.get(i), Some(MessagePart::Reasoning { .. }))
+    };
     let mut body = col().w_full().gap(4.0);
     if msg.parts.is_empty() && !msg.content.is_empty() {
         body = body.child(answer(&msg.content, msg.streaming, reply, k));
     }
+    let open = match view.steps {
+        Steps::Live { tools, hide_tools } => {
+            for (i, part) in msg.parts.iter().enumerate() {
+                if !(hide_tools && matches!(part, MessagePart::Tool(_))) {
+                    body = body.children(part_view(msg, i, part, is_open(i), reply, k));
+                }
+            }
+            body = body.children(msg.waiting().map(|call| approval_card(msg, call, k)));
+            // A steer ended this part of the turn, which goes on in a later message.
+            if !msg.streaming {
+                return body;
+            }
+            let elapsed = msg.sent_at.map(|at| view.now.saturating_sub(at));
+            return body.child(status_line(msg, elapsed, tools, hide_tools, k));
+        }
+        Steps::Settled { open } => open,
+    };
     // Everything up to the last reasoning or tool part is intermediate work; the text after it
     // is the answer. Turn-level errors always stay outside the steps block.
     let answer_from = msg
@@ -98,7 +127,6 @@ pub(crate) fn assistant_body(
                 rail = rail.children(part_view(msg, i, part, is_open(i), reply, k));
             }
         }
-        let open = view.show_steps.unwrap_or(msg.streaming);
         let title = steps_label(steps, step_count, k);
         let mut block = disclosure(&msg.id, STEPS, open, "Steps".into(), title, k);
         if open {
@@ -121,13 +149,7 @@ pub(crate) fn assistant_body(
     for (i, part) in errors.chain(answer) {
         body = body.children(part_view(msg, i, part, is_open(i), reply, k));
     }
-    body = body.children(msg.waiting().map(|call| approval_card(msg, call, k)));
-    body.child(if msg.streaming {
-        let elapsed = msg.sent_at.map(|at| view.now.saturating_sub(at));
-        status_line(msg, elapsed, k)
-    } else {
-        footer(msg, model, k)
-    })
+    body.child(footer(msg, model, k))
 }
 
 /// Asks the user to allow or decline tool call `call`, showing all of what it would do.
@@ -226,22 +248,56 @@ fn part_view(
     Some(match part {
         MessagePart::Text { text } if text.trim().is_empty() => return None,
         MessagePart::Text { text } => answer(text, msg.streaming && last, reply, k),
+        MessagePart::Reasoning { text } if text.trim().is_empty() => return None,
         MessagePart::Reasoning { text } => {
-            let mark = if msg.streaming && last {
-                Spinner::new().size(12.0).build(k)
-            } else {
-                icon(glyph::THOUGHT, 14.0).color(k.c.icon_faint)
-            };
-            let title = marked_with(Some(mark), label("Thought", "", false, None, k));
-            let mut row = disclosure(&msg.id, i, open, "Thought".into(), title, k);
-            if open {
-                row = row.child(muted_markdown(text, k).pl(22.0).pb(8.0));
-            }
-            row.build(k)
+            let streaming = msg.streaming && last;
+            // A running turn redraws with every delta: its earlier thoughts don't have to.
+            rune::memo(
+                format!("{}-part-{i}", msg.id),
+                (text.len(), open, streaming, k.dark),
+                || thought(&msg.id, i, text, open, streaming, k),
+            )
         }
         MessagePart::Tool(t) => tool_row(&msg.id, i, t, open, k),
         MessagePart::Error { message } => error_card("Error", "", message, k),
     })
+}
+
+/// Thought `i` of message `msg_id`, beside a mark that folds it to its first line.
+fn thought(msg_id: &str, i: usize, src: &str, open: bool, streaming: bool, k: &Kit) -> El {
+    let id = msg_id.to_owned();
+    let toggle = |e: El| {
+        k.interactive(e)
+            .key("fold")
+            .role("button")
+            .label("Thought")
+            .expanded(open)
+            .radius(k.radius.sm)
+            .on_press(move |s: &mut AppState| s.toggle_part(&id, i))
+    };
+    let mark = icon(glyph::THOUGHT, 14.0).color(k.c.icon_faint);
+    if !open {
+        let first = src.lines().map(|line| line.trim_matches(['*', '#', ' ']));
+        let first = first.into_iter().find(|line| !line.is_empty());
+        let line = text(first.unwrap_or_default().to_owned())
+            .font(k.ty.ui)
+            .color(k.c.text_faint)
+            .truncate_fade();
+        let line = marked_with(Some(mark), line);
+        let line = row().w_full().h(ROW_H).center_y().child(line);
+        return row().w_full().child(toggle(line));
+    }
+    row()
+        .w_full()
+        .gap(8.0)
+        .py(4.0)
+        .child(toggle(row().size(14.0, 20.0).center().child(mark)))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .child(muted_markdown(src, streaming, k)),
+        )
 }
 
 /// What a reply's Markdown needs from its thread: the pictures it shows, and the workspace
@@ -311,7 +367,7 @@ pub(crate) fn answer(src: &str, streaming: bool, reply: &Reply, k: &Kit) -> El {
     md.selectable(true).streaming(streaming).build(k).py(4.0)
 }
 
-fn muted_markdown(src: &str, k: &Kit) -> El {
+fn muted_markdown(src: &str, streaming: bool, k: &Kit) -> El {
     let accent = crate::theme::accent(k.dark);
     let look = link_look(k);
     Markdown::new(src)
@@ -325,6 +381,7 @@ fn muted_markdown(src: &str, k: &Kit) -> El {
         .link_style(move |_| Some(look.clone()))
         .on_link_tx(open_link)
         .selectable(true)
+        .streaming(streaming)
         .build(k)
 }
 
@@ -449,7 +506,7 @@ fn tool_row(msg_id: &str, i: usize, t: &ToolPart, open: bool, k: &Kit) -> El {
     if open {
         row = row.child(match t.kind {
             ToolKind::Shell => console(&t.subject, output, k),
-            ToolKind::Thread => output_frame(muted_markdown(output, k), k),
+            ToolKind::Thread => output_frame(muted_markdown(output, false, k), k),
             _ => output_block(output, k),
         });
     }
@@ -554,8 +611,8 @@ pub(crate) fn activity(reply: Option<&ChatMessage>) -> &'static str {
 }
 
 /// The live status line: what the turn that writes `msg` is doing now, and how long it has
-/// run (`elapsed`, in seconds).
-fn status_line(msg: &ChatMessage, elapsed: Option<u64>, k: &Kit) -> El {
+/// run (`elapsed`, in seconds). It ends in what shows or hides the turn's `tools` calls.
+fn status_line(msg: &ChatMessage, elapsed: Option<u64>, tools: usize, hidden: bool, k: &Kit) -> El {
     let status = activity(Some(msg));
     let waits = msg.waiting().next().is_some();
     let mark = if waits {
@@ -570,6 +627,18 @@ fn status_line(msg: &ChatMessage, elapsed: Option<u64>, k: &Kit) -> El {
         .child(mark)
         .child(text(status).font(k.ty.ui).color(k.c.text_weak))
         .children(elapsed.map(|secs| faint(format_elapsed(secs), k)))
+        .children((tools > 0).then(|| {
+            let noun = if tools == 1 { "tool" } else { "tools" };
+            let what = if hidden { "Show" } else { "Hide" };
+            let what = format!("{what} {tools} {noun}");
+            k.interactive(row().h(20.0).px(6.0).center_y().child(faint(&what, k)))
+                .key("toggle-tools")
+                .role("button")
+                .label(what)
+                .help("Ctrl+O")
+                .radius(k.radius.sm)
+                .on_press(|s: &mut AppState| s.toggle_latest_steps())
+        }))
 }
 
 /// The settled lane: copy the answer, then a faint "Model · 12s" ("· Interrupted" when the
