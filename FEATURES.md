@@ -1,5 +1,7 @@
 ## Features
 - [x] Skills, from the workspace and the home folder
+  - [x] Claude and Codex are told which ones there are
+  - [ ] So are their subagents
 - [ ] MCP and other context additions such as code mode
 - [x] Web search
 - [x] Cross-model, cross-harness: a thread can move between Claude, Codex and Antigravity

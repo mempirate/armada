@@ -345,7 +345,7 @@ mod tests {
     const SURFACE: &str = "# Where your replies show\nIn Armada.";
 
     #[test]
-    fn agents_keep_their_own_system_prompt_and_learn_about_armada_once() {
+    fn agents_keep_their_own_system_prompt_and_learn_the_rest_once() {
         let exec = nanocode_executor::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -367,14 +367,29 @@ mod tests {
                     let spawn = rt.spawn().backend::<Codex>();
                     spawn.model(Model::Luna).build().await.unwrap()
                 };
-                for prompt in ["first", "second"] {
-                    brief(&agent, harness, SURFACE).await.unwrap();
+                let old = "## Skills\n- old";
+                for (prompt, skills) in [
+                    ("prompt-1", Some(old)),
+                    ("prompt-2", Some(old)),
+                    ("prompt-3", Some("## Skills\n- new")),
+                    ("prompt-4", None),
+                ] {
+                    brief(&agent, harness, SURFACE, skills).await.unwrap();
                     let turn = agent.prompt(PromptRequest::new(prompt)).await.unwrap();
                     turn.result().await.unwrap();
                 }
                 let sent = sent.lock().unwrap().clone();
                 let last = sent.last().expect("a request");
-                assert!(last.contains("second"), "{name}");
+                assert!(last.contains("prompt-4"), "{name}");
+                // Each list once, where it was news: what came before stays as it was sent.
+                let at = |text: &str| {
+                    assert_eq!(last.matches(text).count(), 1, "{name}: {text}");
+                    last.find(text)
+                };
+                assert!(
+                    at("- old") < at("prompt-2") && at("prompt-2") < at("- new"),
+                    "{name}"
+                );
                 assert_eq!(last.matches("Where your replies show").count(), 1, "{name}");
                 let own = match harness {
                     HarnessKind::Claude => "You are an agent working with the user",

@@ -12,6 +12,7 @@ use nanocode::http::{BoxFuture, Error, Event, EventHook, Layer, Next, Request, R
 use serde_json::Value;
 
 use crate::agents::SURFACE_PREFIX;
+use crate::skills;
 
 /// How many weighed requests wait for their call to finish: subagents' and titles' never do.
 const MAX_WAITING: usize = 64;
@@ -208,6 +209,8 @@ fn system_part(text: &str) -> (ContextKind, &'static str) {
         (ContextKind::Instructions, "AGENTS.md")
     } else if text.starts_with(SURFACE_PREFIX) {
         (ContextKind::System, "Armada")
+    } else if text.starts_with(skills::PREFIX) {
+        (ContextKind::System, "Skills list")
     } else if text.starts_with("# Environment") {
         (ContextKind::System, "Environment")
     } else {

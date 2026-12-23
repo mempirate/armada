@@ -21,7 +21,6 @@ use armada_proto::{
 use attachments::AttachmentStore;
 use nanocode::durability::{SessionRecord, SessionSummary};
 use nanocode::{Agent, ForkRequest, SessionTitle, gates};
-use nanocode_home::{AgentHome, Scope};
 use nanocode_sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use nanocode_sync::oneshot;
 
@@ -59,6 +58,7 @@ mod models;
 mod parts;
 mod registry;
 mod sessions;
+mod skills;
 mod subagents;
 mod threads;
 mod usage;
@@ -66,6 +66,7 @@ mod web_search;
 
 pub use mcp::serve_thread_tools;
 pub use models::build_model_catalog;
+pub use skills::discover_skills;
 
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 pub type Result<T> = std::result::Result<T, BoxError>;
@@ -74,25 +75,6 @@ pub type Result<T> = std::result::Result<T, BoxError>;
 /// (`gates.sqlite`) and Armada's thread registry (`threads.json`).
 pub fn default_home() -> PathBuf {
     armada_proto::armada_home()
-}
-
-pub fn discover_skills(workspace: &Path) -> Vec<SkillSummary> {
-    let Ok(home) = AgentHome::from_env() else {
-        return Vec::new();
-    };
-    let project = home.project(workspace);
-    home.skills_for(&project)
-        .skills
-        .into_iter()
-        .map(|entry| SkillSummary {
-            name: entry.name,
-            scope: match entry.root.scope {
-                Scope::Project => "project".into(),
-                Scope::User => "user".into(),
-            },
-            path: entry.skill_md.display().to_string(),
-        })
-        .collect()
 }
 
 /// The linked git worktree name (omitted for the main checkout) and current git branch

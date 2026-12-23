@@ -22,6 +22,7 @@ use crate::forks::ForkStore;
 use crate::models::{effort_from_thinking, thinking_from_effort};
 use crate::parts::{TurnEvent, background_notices, decode_event};
 use crate::sessions::{SessionCatalog, harness_of};
+use crate::skills;
 use crate::subagents;
 use crate::threads::{self, ThreadTools};
 use crate::web_search::WebSearch;
@@ -358,15 +359,20 @@ where
     (codex, claude)
 }
 
-/// Tells `agent`, before its next prompt, what its harness's system prompt can't: once, and
-/// again when it changed or a compaction dropped it.
+/// Tells `agent`, before its next prompt, what its harness's system prompt can't, and its
+/// `skills` (see [`skills::listing`]): once, and again when it changed or a compaction
+/// dropped it. As they come after the conversation so far, that stays cached.
 pub(crate) async fn brief(
     agent: &Agent,
     harness: HarnessKind,
     instructions: &str,
+    skills: Option<&str>,
 ) -> Result<(), String> {
     if harness == HarnessKind::Claude {
         notice(agent, instructions, SURFACE_PREFIX).await?;
+    }
+    if let Some(skills) = skills {
+        notice(agent, skills, skills::PREFIX).await?;
     }
     Ok(())
 }
@@ -687,9 +693,18 @@ impl TurnJob {
         }
 
         // The turn goes on without it.
-        if let Err(err) = brief(&bound.agent, bound.harness, &handle.instructions).await {
+        let workspace = handle.workspace.clone();
+        let skills = nanocode_executor::spawn_blocking(move || skills::listing(&workspace)).await;
+        let skills = skills.ok().flatten();
+        let told = brief(
+            &bound.agent,
+            bound.harness,
+            &handle.instructions,
+            skills.as_deref(),
+        );
+        if let Err(err) = told.await {
             send(TaskUpdate::Notice(format!(
-                "Could not tell the agent about Armada: {err}"
+                "Could not tell the agent about Armada and its skills: {err}"
             )));
         }
 
