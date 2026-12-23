@@ -694,6 +694,41 @@ pub struct SkillSummary {
     pub path: String,
 }
 
+/// Lines added and removed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LineChanges {
+    pub added: u64,
+    pub removed: u64,
+}
+
+impl std::ops::AddAssign for LineChanges {
+    fn add_assign(&mut self, more: Self) {
+        self.added += more.added;
+        self.removed += more.removed;
+    }
+}
+
+/// A changed file, by its path in the repository.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileChange {
+    pub path: String,
+    pub lines: LineChanges,
+    /// Git doesn't track it yet, so its lines aren't counted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub new: bool,
+}
+
+/// The changes in a repository that aren't staged.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unstaged {
+    pub lines: LineChanges,
+    pub count: usize,
+    /// The first [`MAX_LISTED_CHANGES`] of the `count` files.
+    pub files: Vec<FileChange>,
+}
+
+pub const MAX_LISTED_CHANGES: usize = 20;
+
 /// A directory the daemon runs threads in.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceSummary {
@@ -706,6 +741,9 @@ pub struct WorkspaceSummary {
     /// The workspace's current git branch, when checked out on one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
+    /// `None` without any, or outside a repository.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unstaged: Option<Unstaged>,
 }
 
 impl WorkspaceSummary {
@@ -806,6 +844,11 @@ pub enum ClientRequest {
     ListState,
     /// Adds a directory to the daemon's workspaces (it is remembered across restarts).
     OpenWorkspace {
+        path: String,
+    },
+    /// Looks at a workspace's skills and git state again, as its user came back to it. A
+    /// `WorkspaceUpdated` tells what changed.
+    RefreshWorkspace {
         path: String,
     },
     /// Starts an empty thread with the client-chosen id (see [`new_id`]), so the client

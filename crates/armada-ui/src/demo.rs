@@ -4,9 +4,10 @@
 
 use armada_proto::{
     CallUse, ChatMessage, ContextItem, ContextKind, ContextPart, ContextReport, EffortLevel,
-    HarnessKind, MessagePart, MessageRole, ModelEntry, QueuedPrompt, SkillSummary, Subagent,
-    SubagentState, ThreadRef, ThreadSnapshot, ThreadStatus, TokenUse, ToolKind, ToolPart,
-    ToolState, UsageGroup, UsageLimits, UsageWindow, WorkspaceSummary, unix_now,
+    FileChange, HarnessKind, LineChanges, MessagePart, MessageRole, ModelEntry, QueuedPrompt,
+    SkillSummary, Subagent, SubagentState, ThreadRef, ThreadSnapshot, ThreadStatus, TokenUse,
+    ToolKind, ToolPart, ToolState, Unstaged, UsageGroup, UsageLimits, UsageWindow,
+    WorkspaceSummary, unix_now,
 };
 
 use crate::{ActiveOverlay, AppState, ConnectionState};
@@ -176,12 +177,14 @@ pub(crate) fn state() -> AppState {
                 skills: vec![skill("rune-ui"), skill("nanocode-sdk")],
                 worktree: None,
                 branch: Some("main".into()),
+                unstaged: Some(unstaged()),
             },
             WorkspaceSummary {
                 path: SCRATCH.into(),
                 skills: Vec::new(),
                 worktree: None,
                 branch: None,
+                unstaged: None,
             },
         ],
         active_workspace: Some(WORKSPACE.into()),
@@ -191,7 +194,27 @@ pub(crate) fn state() -> AppState {
 }
 
 /// Subscription usage limits as armadad reports them.
-pub(crate) fn usage(now: u64) -> Vec<UsageLimits> {
+pub(crate) fn unstaged() -> Unstaged {
+    let file = |path: &str, added, removed, new| FileChange {
+        path: path.into(),
+        lines: LineChanges { added, removed },
+        new,
+    };
+    Unstaged {
+        lines: LineChanges {
+            added: 41,
+            removed: 6,
+        },
+        count: 3,
+        files: vec![
+            file("README.md", 3, 3, false),
+            file("crates/armadad/src/lib.rs", 38, 3, false),
+            file("crates/armadad/src/git.rs", 0, 0, true),
+        ],
+    }
+}
+
+fn usage(now: u64) -> Vec<UsageLimits> {
     const HOUR: u64 = 3_600;
     let group = |name: &str, model: &str| {
         Some(UsageGroup {

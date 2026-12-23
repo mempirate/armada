@@ -14,7 +14,7 @@ use antigravity::{AntigravityCompact, AntigravityFork, AntigravityTurn, Conversa
 use armada_proto::{
     Attachment, ChatMessage, ClientRequest, EffortLevel, HarnessKind, ImageSource,
     MAX_SHOWN_IMAGE_BYTES, MessagePart, MessageRole, ModelEntry, QueuedPrompt, ServerEvent,
-    SkillSummary, ThreadRef, ThreadSnapshot, ThreadStatus, ToolState, UsageLimits,
+    SkillSummary, ThreadRef, ThreadSnapshot, ThreadStatus, ToolState, Unstaged, UsageLimits,
     WorkspaceSummary, b64, image_mime, is_id, new_id, normalize_title, prompt_title, unix_now,
     workspace_name,
 };
@@ -51,6 +51,7 @@ mod context;
 mod extract;
 mod files;
 mod forks;
+mod git;
 mod mcp;
 #[cfg(test)]
 mod mock_agy;
@@ -205,6 +206,9 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
 const USAGE_INTERVAL: Duration = Duration::from_secs(5 * 60);
 /// The least time between two fetches of one harness's usage limits.
 const USAGE_MIN_AGE: Duration = Duration::from_secs(20);
+
+/// The least time between two looks at workspaces' files while turns run.
+const TOOL_RESCAN: Duration = Duration::from_secs(2);
 
 /// The least time between two fetches of Antigravity's models, checked as clients connect.
 const MODELS_MIN_AGE: Duration = Duration::from_secs(60 * 60);
@@ -736,6 +740,7 @@ pub(crate) struct WorkspaceState {
     skills: Vec<SkillSummary>,
     worktree: Option<String>,
     branch: Option<String>,
+    unstaged: Option<Unstaged>,
 }
 
 struct DaemonState {
@@ -744,6 +749,8 @@ struct DaemonState {
     workspaces: BTreeMap<PathBuf, WorkspaceState>,
     /// The files of the workspace searched last: only one is kept, to bound the memory.
     files: Option<(PathBuf, std::sync::Arc<FileIndex>)>,
+    /// When a workspace was last rescanned for a tool call.
+    scanned: Instant,
     runtimes: std::result::Result<Runtimes, String>,
     /// Reads threads back from Nanocode's session store.
     catalog: Option<SessionCatalog>,
@@ -791,6 +798,7 @@ impl DaemonState {
             models: build_model_catalog(),
             workspaces: BTreeMap::new(),
             files: None,
+            scanned: Instant::now(),
             runtimes: backend.runtimes,
             catalog: backend.catalog,
             antigravity: backend.antigravity,
@@ -1055,7 +1063,7 @@ impl DaemonState {
         });
     }
 
-    /// Adds a workspace (if new), announces it, and rescans its skills and git branch off
+    /// Adds a workspace (if new), announces it, and rescans its skills and git state off
     /// the main loop.
     fn add_workspace(&mut self, path: PathBuf) {
         let state = self.workspaces.entry(path.clone()).or_default().clone();
@@ -1073,6 +1081,7 @@ impl DaemonState {
                 skills: discover_skills(&path),
                 worktree,
                 branch,
+                unstaged: git::unstaged(&path),
             };
             let _ = inbox.send(Inbox::WorkspaceScanned(path, state));
         });
@@ -1248,6 +1257,12 @@ impl DaemonState {
                     let opened = resolve_workspace(&path);
                     let _ = inbox.send(Inbox::WorkspaceOpened(client, path, opened));
                 });
+            }
+            ClientRequest::RefreshWorkspace { path } => {
+                let path = PathBuf::from(path);
+                if self.workspaces.contains_key(&path) {
+                    self.rescan_workspace(path);
+                }
             }
             ClientRequest::CreateThread {
                 id,
@@ -2815,6 +2830,13 @@ impl DaemonState {
                 self.record_context(idx, call.input + call.output);
             }
             TaskUpdate::Event(mut event) => {
+                // It may have changed files: the last one's rescan waits for the turn's end.
+                if matches!(event, TurnEvent::ToolResult { .. })
+                    && self.scanned.elapsed() > TOOL_RESCAN
+                {
+                    self.scanned = Instant::now();
+                    self.rescan_workspace(self.threads[idx].workspace());
+                }
                 if let TurnEvent::ToolCall(tool) = event {
                     let mut part = MessagePart::Tool(tool);
                     self.name_thread(&self.threads[idx].snapshot.workspace, &mut part);
@@ -3181,6 +3203,7 @@ fn workspace_summary(path: &Path, state: &WorkspaceState) -> WorkspaceSummary {
         skills: state.skills.clone(),
         worktree: state.worktree.clone(),
         branch: state.branch.clone(),
+        unstaged: state.unstaged.clone(),
     }
 }
 

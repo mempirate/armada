@@ -25,8 +25,9 @@ use accent::AccentColor;
 use armada_proto::links::{THREAD_SCHEME, plain_thread_links};
 use armada_proto::{
     ChatMessage, ClientRequest, DEFAULT_DAEMON_ADDR, EffortLevel, HarnessKind, ImageSource,
-    MessageRole, ModelEntry, ServerEvent, ThreadRef, ThreadSnapshot, ThreadStatus, UsageLimits,
-    UsageWindow, WorkspaceSummary, format_until, new_id, normalize_title, unix_now, workspace_name,
+    LineChanges, MessageRole, ModelEntry, ServerEvent, ThreadRef, ThreadSnapshot, ThreadStatus,
+    Unstaged, UsageLimits, UsageWindow, WorkspaceSummary, format_until, new_id, normalize_title,
+    unix_now, workspace_name,
 };
 use images::{DraftImage, Pictures, attachment_key, picture_key};
 use palette::{ActiveOverlay, COMPOSER_INPUT_KEY, CommandMenuMode, build_overlays, effort_icon};
@@ -582,9 +583,22 @@ impl AppState {
 
     /// Shows thread `id`, which reads its replies.
     pub(crate) fn select_thread(&mut self, id: &str) {
+        let before = self.new_thread_workspace();
         id.clone_into(&mut self.selected_thread);
         self.mark_seen();
         self.fetch_pictures();
+        if self.new_thread_workspace() != before {
+            self.refresh_workspace();
+        }
+    }
+
+    /// Asks armadad to look at the shown workspace's files again.
+    fn refresh_workspace(&mut self) {
+        if self.connection == ConnectionState::Connected
+            && let Some(path) = self.new_thread_workspace()
+        {
+            self.send(ClientRequest::RefreshWorkspace { path });
+        }
     }
 
     /// Asks armadad for the images the shown thread shows that the UI doesn't have yet:
@@ -3419,6 +3433,47 @@ fn mode_bar(s: &AppState, k: &Kit) -> Option<El> {
     )
 }
 
+/// "+12 −3", in green and red; a side without lines is left out.
+pub(crate) fn line_changes(lines: LineChanges, k: &Kit) -> El {
+    let side = |sign, n: u64, color| {
+        (n > 0).then(|| text(format!("{sign}{n}")).font(k.ty.small).color(color))
+    };
+    row()
+        .gap(4.0)
+        .center_y()
+        .children(side('+', lines.added, k.c.success.fg))
+        .children(side('−', lines.removed, k.c.danger.fg))
+}
+
+/// What isn't staged in the shown workspace: "3 files +41 −6", and which in the tooltip.
+fn unstaged_view(unstaged: &Unstaged, k: &Kit) -> El {
+    let noun = if unstaged.count == 1 { "file" } else { "files" };
+    let mut listed = vec!["Not staged:".to_owned()];
+    listed.extend(unstaged.files.iter().map(|file| {
+        let LineChanges { added, removed } = file.lines;
+        match file.new {
+            true => format!("{} (new)", file.path),
+            false => format!("{} +{added} −{removed}", file.path),
+        }
+    }));
+    let more = unstaged.count.saturating_sub(unstaged.files.len());
+    if more > 0 {
+        listed.push(format!("and {more} more"));
+    }
+    row()
+        .key("unstaged")
+        .pl(4.0)
+        .gap(6.0)
+        .center_y()
+        .help(listed.join("\n"))
+        .child(
+            text(format!("{} {noun}", unstaged.count))
+                .font(k.ty.small)
+                .color(k.c.text_faint),
+        )
+        .child(line_changes(unstaged.lines, k))
+}
+
 fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     cx.zoom(s.zoom);
     let shown_accent = s.shown_accent();
@@ -3456,6 +3511,10 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let git_label = workspace_path
         .as_deref()
         .and_then(|path| s.workspace_git_label(path));
+    let workspace = workspace_path
+        .as_deref()
+        .and_then(|path| s.workspaces.iter().find(|w| w.path == path));
+    let unstaged = workspace.and_then(|w| w.unstaged.as_ref());
     let git_context = git_label.map(|label| {
         row()
             .key("workspace-git")
@@ -3464,6 +3523,7 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             .center_y()
             .child(icon(glyph::BRANCH, 13.0).color(c.icon_muted).a11y_hidden())
             .child(text(label).font(k.ty.small).color(c.text_muted))
+            .children(unstaged.map(|unstaged| unstaged_view(unstaged, k)))
     });
     let breadcrumb = row()
         .key("breadcrumb")
@@ -3854,7 +3914,12 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         layer.push(region.toast(toast).build(k));
     }
 
-    rune_kit::root(body, layer)
+    // Files may have changed while the user was elsewhere.
+    rune_kit::root(body, layer).on_window_focus(|s: &mut AppState, focused, _: &mut Tx| {
+        if focused {
+            s.refresh_workspace();
+        }
+    })
 }
 
 /// Space between the transcript pane's sides and what it shows.
@@ -4890,6 +4955,7 @@ mod tests {
                 skills: Vec::new(),
                 worktree: None,
                 branch: None,
+                unstaged: None,
             },
         };
         rt.state.apply_server_event(opened("/work/website"));
@@ -5701,6 +5767,29 @@ mod tests {
                 .weight
         };
         assert_eq!([unread, asks, idle].map(weight), [650.0, 650.0, 400.0]);
+    }
+
+    #[test]
+    fn coming_back_to_a_workspace_looks_at_its_files_again() {
+        let mut rt = headless();
+        let rx = connect(&mut rt);
+        let refreshed = |rx: &mpsc::Receiver<ClientRequest>| -> Vec<String> {
+            let path = |req| match req {
+                ClientRequest::RefreshWorkspace { path } => Some(path),
+                _ => None,
+            };
+            rx.try_iter().filter_map(path).collect()
+        };
+        rt.window_focus(false);
+        rt.frame(1.0 / 60.0);
+        assert!(refreshed(&rx).is_empty());
+        rt.window_focus(true);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(refreshed(&rx), [demo::WORKSPACE]);
+        rt.state.select_thread("thread-3");
+        assert!(refreshed(&rx).is_empty(), "the same workspace");
+        rt.state.select_thread("thread-6");
+        assert_eq!(refreshed(&rx), [demo::SCRATCH]);
     }
 
     /// Clicks the element keyed `key` inside the one keyed `within`.
@@ -6950,8 +7039,26 @@ mod tests {
         // and under the thread title in the sidebar with timestamp on the title line.
         assert_eq!(
             texts_in(&rt, "breadcrumb"),
-            vec!["armada", "/", "Armada Prototype", "main"]
+            vec![
+                "armada",
+                "/",
+                "Armada Prototype",
+                "main",
+                "3 files",
+                "+41",
+                "−6"
+            ]
         );
+        let unstaged = rt.elements().into_iter();
+        let unstaged = unstaged
+            .filter_map(|e| e.help)
+            .find(|h| h.contains("git.rs"));
+        let listed = "Not staged:\nREADME.md +3 −3\ncrates/armadad/src/lib.rs +38 −3\n\
+                      crates/armadad/src/git.rs (new)";
+        assert_eq!(unstaged.as_deref(), Some(listed));
+        // Without any, only the branch is left.
+        rt.state.workspaces[0].unstaged = None;
+        redraw(&mut rt);
         assert_eq!(texts_in(&rt, "workspace-git"), vec!["main"]);
         let row_texts = texts_in(&rt, &thread_row_key("thread-1"));
         assert!(
