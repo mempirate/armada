@@ -493,6 +493,15 @@ pub enum ToolState {
     Declined,
 }
 
+/// Where Armada keeps its state: `$ARMADA_HOME`, or `~/.armada`.
+pub fn armada_home() -> std::path::PathBuf {
+    use std::env::var_os;
+    var_os("ARMADA_HOME")
+        .map(Into::into)
+        .or_else(|| var_os("HOME").map(|home| std::path::Path::new(&home).join(".armada")))
+        .unwrap_or_else(|| ".armada".into())
+}
+
 /// The current time in Unix seconds, for [`ChatMessage::sent_at`].
 pub fn unix_now() -> u64 {
     std::time::SystemTime::now()

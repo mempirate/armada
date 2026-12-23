@@ -83,6 +83,7 @@ Sign in to the agents you want first. Claude and Codex use Nanocode's saved logi
   - [ ] Thinking from Codex (waits for [nanocode#1626](https://github.com/nanocodexyz/nanocode/issues/1626))
 - [ ] ⌘+num for thread focusing
 - [ ] shift tab to rotate between threads
+- [x] Accent color: 20 presets or any hex code (`/accent`)
 - [x] Zooming in and out ⌘+ and ⌘-
 - [ ] Copy button for code blocks
 - [ ] Display nice code blocks for important diffs (like AmpCode)

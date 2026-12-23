@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod accent;
 mod demo;
 mod diagrams;
 mod fuzzy;
@@ -18,6 +19,7 @@ use std::rc::Rc;
 use std::sync::{Arc, LazyLock, mpsc};
 use std::time::{Duration, Instant};
 
+use accent::AccentColor;
 use armada_proto::links::{THREAD_SCHEME, plain_thread_links};
 use armada_proto::{
     ChatMessage, ClientRequest, DEFAULT_DAEMON_ADDR, EffortLevel, HarnessKind, ImageSource,
@@ -161,6 +163,10 @@ fn turn_end(messages: &[ChatMessage], at: usize) -> Option<usize> {
 
 pub(crate) struct AppState {
     dark: bool,
+    /// The accent the user picked ([`AppState::shown_accent`] is the one on screen).
+    pub(crate) accent: AccentColor,
+    /// Saves a picked accent; `None` in demo scenes and tests.
+    pub(crate) save_accent: Option<mpsc::Sender<AccentColor>>,
     pub(crate) mode: Mode,
     /// The earlier prompt the composer is editing, if any.
     pub(crate) editing: Option<Editing>,
@@ -231,6 +237,8 @@ impl AppState {
     pub(crate) fn new() -> Self {
         Self {
             dark: false,
+            accent: AccentColor::default(),
+            save_accent: None,
             mode: Mode::Insert,
             editing: None,
             confirm_rollback: None,
@@ -2285,7 +2293,12 @@ fn sidebar_view(s: &AppState, cx: &Cx<AppState>, k: &Kit) -> El {
         let version = (
             (&thread.title, thread.harness, model_name),
             (thread.status as u8, unread, asks, shelf as u8, depth),
-            (selected, s.dark, k.text_size(1.0).to_bits()),
+            (
+                selected,
+                s.dark,
+                theme::accent(k).color,
+                k.text_size(1.0).to_bits(),
+            ),
             (when.clone(), git.clone(), preview.clone()),
         );
         rune::memo(thread_row_key(&thread.id), version, build)
@@ -2731,7 +2744,7 @@ fn message_card(
     match msg.role {
         // Right-aligned in the accent, as in OpenCode; the time shows on hover.
         MessageRole::User => {
-            let accent = theme::accent(k.dark);
+            let accent = theme::accent(k);
             let mut bubble = col()
                 .max_w(USER_BUBBLE_MAX_W)
                 .px(14.0)
@@ -3345,7 +3358,9 @@ fn mode_bar(s: &AppState, k: &Kit) -> Option<El> {
 
 fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     cx.zoom(s.zoom);
-    let k = kit(s.dark);
+    let shown_accent = s.shown_accent();
+    let kit = kit(s.dark, shown_accent);
+    let k = &*kit;
     let c = &k.c;
     let mut layer = Vec::new();
 
@@ -3433,7 +3448,7 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                 Mode::Navigate(id) => Some(id.as_str()),
                 Mode::Insert => None,
             };
-            let accent = theme::accent(k.dark);
+            let accent = theme::accent(k);
             let cursor_color = accent.border.mix(accent.ink, 0.35);
             let reply = transcript::Reply {
                 images: s.pictures.shown_in(&thread.id),
@@ -3480,7 +3495,7 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                         &model,
                         header,
                         view,
-                        s.dark,
+                        (s.dark, shown_accent),
                         shows_images.then_some(s.pictures.rev),
                         shows_diagrams.then_some(room),
                     ),
@@ -3538,7 +3553,7 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             .min_h(0.0);
 
     let has_draft = !s.draft.text.trim().is_empty() || !s.draft_images.is_empty();
-    let accent = theme::accent(k.dark);
+    let accent = theme::accent(k);
     // Grey and quiet while empty, the accent's ink once there's something to send.
     let (send_fill, send_hover, send_arrow) = if has_draft {
         (accent.solid, accent.solid_hover, accent.on_solid)
@@ -4028,6 +4043,15 @@ fn build_app() -> App<AppState> {
                 *s = demo::state();
                 s.overlay = s.effort_menu();
             }),
+            ("accent", |s: &mut AppState| {
+                *s = demo::state();
+                s.overlay = s.accent_menu();
+            }),
+            ("accent-dark", |s: &mut AppState| {
+                *s = demo::state();
+                s.dark = true;
+                s.overlay = s.accent_menu();
+            }),
             ("streaming", |s: &mut AppState| {
                 *s = demo::state();
                 let thread = s.current_thread_mut().expect("demo thread");
@@ -4154,7 +4178,16 @@ fn main() {
     let waker: rune::Waker = Arc::new(move || {
         decoded.update_if(|s: &mut AppState, _| s.pictures.settle());
     });
-    handle.update(move |s, _| s.pictures.set_cache(rune::ImageCache::new(waker)));
+    // Demo scenes look the same whatever the user picked, and save nothing.
+    let stored = (!std::env::args().any(|arg| arg.starts_with("--scene")))
+        .then(|| accent::stored(handle.clone()));
+    handle.update(move |s, _| {
+        s.pictures.set_cache(rune::ImageCache::new(waker));
+        if let Some((color, save)) = stored {
+            s.accent = color;
+            s.save_accent = Some(save);
+        }
+    });
 
     app.on_ready(move |_| {
         start_daemon_bridge(addr.clone(), workspace.clone(), handle.clone());
@@ -5716,7 +5749,7 @@ mod tests {
     }
 
     #[test]
-    fn links_render_in_primary_ink_with_yellow_accent_underline() {
+    fn links_render_in_primary_ink_with_accent_underline() {
         let close = |a: [f32; 4], b: [f32; 4]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 0.02);
         let has_underline = |rt: &Runtime<AppState>, rect: [f32; 4], color: rune::Color| {
             let want = color.premul_srgb(1.0);
@@ -5755,8 +5788,8 @@ mod tests {
         )];
         redraw(&mut rt);
 
-        let k = theme::kit(false);
-        let accent = theme::accent(false);
+        let k = theme::kit(false, AccentColor::default());
+        let accent = theme::accent(&k);
         let link = rt
             .elements()
             .into_iter()
@@ -5776,7 +5809,7 @@ mod tests {
         );
         assert!(
             has_underline(&rt, px_rect, accent.underline),
-            "resting link has yellow accent underline"
+            "resting link has the accent underline"
         );
 
         let [x, y, w, h] = link.rect;
@@ -5784,7 +5817,7 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert!(
             has_underline(&rt, px_rect, accent.underline_hover),
-            "hovered link switches to hover yellow underline"
+            "hovered link switches to the hover underline"
         );
     }
 
@@ -5960,6 +5993,58 @@ mod tests {
         assert_eq!(changes, None);
         // Clocks that disagree never show a negative age.
         assert_eq!(activity_label(now + 90, now).0, "now");
+    }
+
+    #[test]
+    fn the_accent_menu_previews_keeps_and_saves_the_pick() {
+        let mut rt = headless();
+        let (tx, saved) = mpsc::channel();
+        rt.state.save_accent = Some(tx);
+        let bubble = |rt: &Runtime<AppState>| {
+            let k = theme::kit(false, rt.state.shown_accent());
+            theme::accent(&k).subtle
+        };
+        let apricot = bubble(&rt);
+        let menu = |rt: &mut Runtime<AppState>| {
+            rt.key(cmd_key('k'));
+            rt.frame(1.0 / 60.0);
+            type_text(rt, "accent");
+            press(rt, Key::Enter);
+        };
+
+        // Moving through the list shows each colour; Escape puts the picked one back.
+        menu(&mut rt);
+        assert_eq!(rt.state.shown_accent(), rt.state.accent);
+        press(&mut rt, Key::Down);
+        assert_eq!(rt.state.shown_accent().name(), "Tangerine");
+        assert_ne!(bubble(&rt), apricot);
+        press(&mut rt, Key::Escape);
+        assert!(matches!(rt.state.overlay, ActiveOverlay::None));
+        assert_eq!(bubble(&rt), apricot);
+        assert!(saved.try_recv().is_err(), "nothing picked, nothing saved");
+
+        // By family, then by hex code.
+        menu(&mut rt);
+        type_text(&mut rt, "blue");
+        assert_eq!(rt.state.shown_accent().family(), "Blue");
+        press(&mut rt, Key::Enter);
+        assert_eq!(rt.state.accent.name(), "Aqua");
+        assert_eq!(saved.try_recv(), Ok(rt.state.accent));
+
+        menu(&mut rt);
+        type_text(&mut rt, "#aabbc");
+        assert_eq!(rt.state.shown_accent(), rt.state.accent, "not a colour yet");
+        type_text(&mut rt, "c");
+        press(&mut rt, Key::Enter);
+        assert_eq!(rt.state.accent, AccentColor::Custom(0xaabbcc));
+        assert_eq!(saved.try_recv(), Ok(rt.state.accent));
+
+        // The hex code in use leads the list, checked.
+        menu(&mut rt);
+        assert_eq!(rt.state.shown_accent(), rt.state.accent);
+        rt.find("command-menu-input").expect("the menu shows");
+        press(&mut rt, Key::Down);
+        assert_eq!(rt.state.shown_accent(), AccentColor::default());
     }
 
     #[test]
@@ -6320,7 +6405,14 @@ mod tests {
         assert_eq!(on("Gemini Neon"), [3, 13]);
         assert_eq!(on("Claude Opus 5.5"), [91]);
         let antigravity = rt.state.usage_for(HarnessKind::Antigravity).unwrap();
-        let shown = |model| usage_meters(antigravity, model, UsageRoom::All, kit(false));
+        let shown = |model| {
+            usage_meters(
+                antigravity,
+                model,
+                UsageRoom::All,
+                &kit(false, AccentColor::default()),
+            )
+        };
         assert_eq!(shown("Gemini Neon").unwrap().children.len(), 2);
         assert!(shown("Another").is_none());
 
@@ -6337,9 +6429,23 @@ mod tests {
 
         // A narrower composer keeps only the tightest window, then none.
         assert_eq!(UsageRoom::for_footer(520.0), UsageRoom::Tightest);
-        let tightest = usage_meters(&usage, "", UsageRoom::Tightest, kit(false)).unwrap();
+        let tightest = usage_meters(
+            &usage,
+            "",
+            UsageRoom::Tightest,
+            &kit(false, AccentColor::default()),
+        )
+        .unwrap();
         assert_eq!(tightest.children.len(), 1);
-        assert!(usage_meters(&usage, "", UsageRoom::None, kit(false)).is_none());
+        assert!(
+            usage_meters(
+                &usage,
+                "",
+                UsageRoom::None,
+                &kit(false, AccentColor::default())
+            )
+            .is_none()
+        );
 
         // A window past its reset time has started over.
         usage.windows[0].resets_at = Some(unix_now() - 1);

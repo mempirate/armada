@@ -3,11 +3,12 @@
 use std::cmp::Reverse;
 
 use armada_proto::{EffortLevel, HarnessKind, ModelEntry, WorkspaceSummary};
-use rune::{El, Icon, Key, KeyEvent, TextEdit, Tx, col, icon, row, text};
+use rune::{El, Icon, Key, KeyEvent, TextEdit, Tx, col, el, icon, row, text};
 use rune_kit::list_nav::{NavAction, NavPolicy, NavStep};
 use rune_kit::{Dialog, Keybind, Kit, PopupItem, PopupList, TextInput};
 
 use crate::AppState;
+use crate::accent::{AccentColor, PRESETS};
 use crate::fuzzy::{fuzzy_match, fuzzy_scan, highlighted_label, query_chars};
 use crate::theme::{glyph, harness_avatar, provider_icon};
 
@@ -70,6 +71,8 @@ pub enum CommandMenuMode {
     Root,
     ModelSelect,
     EffortSelect,
+    /// Pick the accent; the app shows the active row's while the menu is open.
+    Accent,
     /// Open a folder as a workspace, or start a thread in one already open.
     Workspace,
     /// Compact the thread, with what's typed as instructions for the summary.
@@ -82,6 +85,7 @@ impl CommandMenuMode {
             CommandMenuMode::Root => "Commands",
             CommandMenuMode::ModelSelect => "Select model",
             CommandMenuMode::EffortSelect => "Change effort",
+            CommandMenuMode::Accent => "Change accent color",
             CommandMenuMode::Workspace => "Open workspace",
             CommandMenuMode::Compact => "Compact conversation",
         }
@@ -131,7 +135,7 @@ pub struct CommandDef {
     pub shortcut: &'static [&'static str],
 }
 
-pub const COMMANDS: [CommandDef; 6] = [
+pub const COMMANDS: [CommandDef; 7] = [
     CommandDef {
         id: "model",
         slash: "/model",
@@ -173,6 +177,13 @@ pub const COMMANDS: [CommandDef; 6] = [
         title: "Open workspace",
         description: "Start a thread in a folder on armadad's machine",
         shortcut: &["⌘", "O"],
+    },
+    CommandDef {
+        id: "accent",
+        slash: "/accent",
+        title: "Change accent color",
+        description: "Pick a preset or type a hex code",
+        shortcut: &[],
     },
 ];
 
@@ -299,6 +310,30 @@ pub fn filtered_efforts(efforts: &[EffortLevel], query: &str) -> Vec<(EffortLeve
     })
 }
 
+/// The accents matching `query`, by name or family. A hex code offers that colour; an empty
+/// query lists every preset, after `current` when that's a hex code.
+pub fn accent_choices(current: AccentColor, query: &str) -> Vec<(AccentColor, Vec<usize>)> {
+    let query = query.trim();
+    let custom = match current {
+        AccentColor::Custom(_) if query.is_empty() => Some(current),
+        _ => AccentColor::from_hex(query),
+    };
+    let q = query_chars(query);
+    let presets = rank(0..PRESETS.len(), &q, |&at| {
+        let p = &PRESETS[at];
+        first_field(&q, &[(p.name, 8, true), (p.family, 0, false)])
+    });
+    custom
+        .map(|color| (color, Vec::new()))
+        .into_iter()
+        .chain(
+            presets
+                .into_iter()
+                .map(|(at, positions)| (AccentColor::Preset(at), positions)),
+        )
+        .collect()
+}
+
 pub fn model_list_rows<'a>(models: &'a [ModelEntry], query: &str) -> Vec<ModelListRow<'a>> {
     let q = query_chars(query);
     if q.is_empty() {
@@ -398,6 +433,30 @@ impl AppState {
         ActiveOverlay::command_menu(CommandMenuMode::EffortSelect, active)
     }
 
+    pub fn accent_menu(&self) -> ActiveOverlay {
+        let active = accent_choices(self.accent, "")
+            .iter()
+            .position(|&(color, _)| color == self.accent)
+            .unwrap_or(0);
+        ActiveOverlay::command_menu(CommandMenuMode::Accent, active)
+    }
+
+    /// The accent on screen: the active row's while the accent menu is open, else the picked one.
+    pub fn shown_accent(&self) -> AccentColor {
+        let ActiveOverlay::CommandMenu {
+            mode: CommandMenuMode::Accent,
+            query,
+            active,
+        } = &self.overlay
+        else {
+            return self.accent;
+        };
+        let choices = accent_choices(self.accent, &query.text);
+        choices
+            .get((*active).min(choices.len().saturating_sub(1)))
+            .map_or(self.accent, |&(color, _)| color)
+    }
+
     /// Whether there's a thread whose model or effort to change; says so when there isn't.
     fn has_thread(&mut self) -> bool {
         let has = self.current_thread().is_some();
@@ -465,6 +524,21 @@ impl AppState {
         }
         self.overlay = self.effort_menu();
         tx.focus(COMMAND_MENU_INPUT_KEY, false);
+    }
+
+    pub fn open_accent_menu(&mut self, tx: &mut Tx) {
+        self.overlay = self.accent_menu();
+        tx.focus(COMMAND_MENU_INPUT_KEY, false);
+    }
+
+    /// Picks `color` and keeps it for next time.
+    pub fn choose_accent(&mut self, color: AccentColor, tx: &mut Tx) {
+        self.accent = color;
+        if let Some(save) = &self.save_accent {
+            // The saver outlives the window.
+            let _ = save.send(color);
+        }
+        self.close_overlay(tx);
     }
 
     pub fn open_workspace_menu(&mut self, tx: &mut Tx) {
@@ -568,6 +642,10 @@ impl AppState {
                         filtered_efforts(self.current_supported_efforts(), &query_text).len();
                     step.target(Some(current), count, true)
                 }
+                CommandMenuMode::Accent => {
+                    let count = accent_choices(self.accent, &query_text).len();
+                    step.target(Some(current), count, true)
+                }
                 CommandMenuMode::Workspace => {
                     let count = workspace_choices(&self.workspaces, &query_text).len();
                     step.target(Some(current), count, true)
@@ -588,6 +666,7 @@ impl AppState {
                 .iter()
                 .position(|cmd| match mode {
                     CommandMenuMode::EffortSelect => cmd.id == "effort",
+                    CommandMenuMode::Accent => cmd.id == "accent",
                     CommandMenuMode::Workspace => cmd.id == "workspace",
                     CommandMenuMode::Compact => cmd.id == "compact",
                     _ => cmd.id == "model",
@@ -635,6 +714,15 @@ impl AppState {
                     }
                     return true;
                 }
+                CommandMenuMode::Accent => {
+                    let choices = accent_choices(self.accent, &query_text);
+                    if let Some(&(color, _)) =
+                        choices.get(current.min(choices.len().saturating_sub(1)))
+                    {
+                        self.choose_accent(color, tx);
+                    }
+                    return true;
+                }
                 CommandMenuMode::Workspace => {
                     let choices = workspace_choices(&self.workspaces, &query_text);
                     if let Some(choice) = choices.get(current.min(choices.len().saturating_sub(1)))
@@ -668,6 +756,7 @@ impl AppState {
                 self.start_rename(&id);
             }
             "workspace" => self.open_workspace_menu(tx),
+            "accent" => self.open_accent_menu(tx),
             _ => self.close_overlay(tx),
         }
     }
@@ -772,6 +861,16 @@ fn search_dialog(
 fn current_mark(k: &Kit) -> El {
     icon(glyph::CURRENT, 16.0)
         .color(k.c.icon_base)
+        .a11y_hidden()
+}
+
+/// A dot of `color`, as the user's bubble has it in light mode.
+fn swatch(color: AccentColor) -> El {
+    let shades = color.shades(false);
+    el().size(14.0, 14.0)
+        .radius(7.0)
+        .fill(shades.subtle)
+        .border(1.0, shades.border)
         .a11y_hidden()
 }
 
@@ -898,6 +997,7 @@ fn build_command_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                             "compact" => muted(glyph::COMPACT),
                             "rename" => muted(glyph::RENAME),
                             "workspace" => muted(glyph::FOLDER),
+                            "accent" => swatch(s.accent),
                             _ => muted(glyph::MODEL),
                         };
                         let mut item = PopupItem::new(cmd.id, cmd.title)
@@ -980,6 +1080,29 @@ fn build_command_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 let list_h = list_height(supported.len(), 0, k);
                 (rows, clamped, "No matching effort levels", list_h)
             }
+            CommandMenuMode::Accent => {
+                let choices = accent_choices(s.accent, query_str);
+                let len = choices.len();
+                let rows = choices
+                    .into_iter()
+                    .map(|(color, positions)| {
+                        let is_current = color == s.accent;
+                        let trailing = row()
+                            .gap(8.0)
+                            .center_y()
+                            .child(row_note(color.family(), k))
+                            .children(is_current.then(|| current_mark(k)));
+                        PopupItem::new(color.id(), color.name())
+                            .label_with(highlighted_label(&color.name(), &positions, k))
+                            .leading(swatch(color))
+                            .trailing(trailing)
+                            .selected(is_current)
+                    })
+                    .collect();
+                let clamped = (len > 0).then(|| active.min(len - 1));
+                let list_h = list_height(PRESETS.len(), 0, k);
+                (rows, clamped, "No matching colors", list_h)
+            }
             CommandMenuMode::Workspace => {
                 let choices = workspace_choices(&s.workspaces, query_str);
                 let len = choices.len();
@@ -1020,6 +1143,7 @@ fn build_command_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         CommandMenuMode::Root => "Search commands",
         CommandMenuMode::ModelSelect => "Search models",
         CommandMenuMode::EffortSelect => "Reasoning effort",
+        CommandMenuMode::Accent => "Search colors or type a hex code",
         CommandMenuMode::Workspace => "Open a folder or search workspaces",
         // It gets them as a prompt before it writes the summary.
         CommandMenuMode::Compact
@@ -1096,10 +1220,22 @@ fn build_command_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                     s.select_effort_from_menu(effort, tx);
                 }
             }
+            CommandMenuMode::Accent => {
+                if let Some(color) = AccentColor::from_id(id) {
+                    s.choose_accent(color, tx);
+                }
+            }
             CommandMenuMode::Workspace => s.choose_workspace(id, tx),
             CommandMenuMode::Compact => s.compact_from_menu(tx),
         })
         .build_list(k);
 
+    // The accent menu previews its colours in the app, so it doesn't dim it.
+    let undimmed = (mode == CommandMenuMode::Accent).then(|| {
+        let mut k = k.clone();
+        k.c.scrim = k.c.scrim.alpha(0.0);
+        k
+    });
+    let k = undimmed.as_ref().unwrap_or(k);
     search_dialog("command-menu", mode.title(), field, list, list_h, k, layer);
 }

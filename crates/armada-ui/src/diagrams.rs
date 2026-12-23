@@ -71,7 +71,7 @@ impl DiagramRoom {
 /// `k`'s Markdown style with Armada's link styling and diagrams laid out for `room`'s full width,
 /// shrunk as far as it takes to fit, never cropped.
 pub(crate) fn markdown_style(k: &Kit, room: DiagramRoom) -> MarkdownStyle {
-    let accent = crate::theme::accent(k.dark);
+    let accent = crate::theme::accent(k);
     MarkdownStyle::from_kit(k)
         .link(k.c.text_base)
         .link_underline(accent.underline)
@@ -82,29 +82,18 @@ pub(crate) fn markdown_style(k: &Kit, room: DiagramRoom) -> MarkdownStyle {
 
 /// `md` with its diagrams framed for `room`: each card as wide as its drawing wants (from the
 /// reading column up to the pane), centred on the column, with a button that opens the viewer.
-pub(crate) fn framed(
-    md: Markdown,
-    room: DiagramRoom,
-    style: &MarkdownStyle,
-    dark: bool,
-) -> Markdown {
-    let style = style.clone();
-    md.diagram_frame(move |card, d| frame(card, d, room, &style, dark))
-        .diagram_frame_key((room, dark))
+pub(crate) fn framed(md: Markdown, room: DiagramRoom, style: &MarkdownStyle, k: &Kit) -> Markdown {
+    let key = (room, k.dark, crate::theme::accent(k).color);
+    let (style, k) = (style.clone(), k.clone());
+    md.diagram_frame(move |card, d| frame(card, d, room, &style, &k))
+        .diagram_frame_key(key)
 }
 
-fn frame(
-    card: El,
-    d: &DiagramFrame<'_>,
-    room: DiagramRoom,
-    style: &MarkdownStyle,
-    dark: bool,
-) -> El {
-    let k = crate::theme::kit(dark);
+fn frame(card: El, d: &DiagramFrame<'_>, room: DiagramRoom, style: &MarkdownStyle, k: &Kit) -> El {
     // While a fence streams in, its card takes the whole room rather than laying the diagram
     // out a second time per line to measure it; it settles to its own width once it closes.
     let natural = (!d.open)
-        .then(|| natural_width(d.source, style, room.wide, dark))
+        .then(|| natural_width(d.source, style, room.wide, k.dark))
         .flatten();
     let width = natural.map_or(room.wide, |w| {
         (w + CARD_CHROME).clamp(room.column, room.wide)

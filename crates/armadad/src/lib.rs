@@ -69,10 +69,7 @@ pub type Result<T> = std::result::Result<T, BoxError>;
 /// Where the daemon keeps its state, `$ARMADA_HOME` or `~/.armada`: Nanocode's gate store
 /// (`gates.sqlite`) and Armada's thread registry (`threads.json`).
 pub fn default_home() -> PathBuf {
-    std::env::var_os("ARMADA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".armada")))
-        .unwrap_or_else(|| PathBuf::from(".armada"))
+    armada_proto::armada_home()
 }
 
 pub fn discover_skills(workspace: &Path) -> Vec<SkillSummary> {

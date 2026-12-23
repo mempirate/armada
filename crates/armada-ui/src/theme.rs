@@ -1,11 +1,14 @@
-//! Armada's look on top of the opencode kit: its warm palette and butter-yellow accent, harness marks in muted brand hues, and the icons it uses.
+//! Armada's look on top of the opencode kit: its warm palette, harness marks in muted brand hues, and the icons it uses.
 
-use std::sync::{LazyLock, OnceLock};
+use std::cell::RefCell;
+use std::rc::Rc;
 
 use armada_proto::HarnessKind;
 use rune::{Color, El, Icon, icon, row, text};
 use rune_kit::{DialogMetrics, Kit, PopupRowMetrics};
 use rune_theme_opencode::icons;
+
+use crate::accent::{Accent, AccentColor};
 
 /// OpenCode's icons, by what Armada uses them for.
 pub mod glyph {
@@ -52,7 +55,7 @@ pub mod glyph {
 }
 
 /// The light palette, sampled from the reference screenshot (`image_1.png`): yellow-tinted warm
-/// surfaces and cool near-black ink. The butter-yellow accent for what the user did is our own.
+/// surfaces and cool near-black ink. The accent is the user's choice: see [`crate::accent`].
 mod light {
     /// The window around the panel, and the sidebar.
     pub const SHELL: u32 = 0xf7f7f2;
@@ -69,17 +72,6 @@ mod light {
     pub const TEXT: u32 = 0x0a0d12;
     pub const TEXT_MUTED: u32 = 0x4f5057;
     pub const TEXT_FAINT: u32 = 0x838386;
-    /// The selected sidebar row.
-    pub const SELECTION: u32 = 0xf7edbf;
-    /// The user's bubble: fill, edge and text.
-    pub const ACCENT: u32 = 0xfbeeb2;
-    pub const ACCENT_BORDER: u32 = 0xe4cf84;
-    pub const ACCENT_INK: u32 = 0x232c20;
-    /// The send button with a draft: the bubble's ink, with a butter arrow.
-    pub const ACCENT_SOLID_HOVER: u32 = 0x3a4634;
-    /// Link underlines: the warm yellow accent, deepened enough to read cleanly on `PANEL`.
-    pub const ACCENT_UNDERLINE: u32 = 0xd4b122;
-    pub const ACCENT_UNDERLINE_HOVER: u32 = 0xb08e00;
     /// Harness marks: each brand's hue, muted to sit in the palette (clay, sage, slate, ochre).
     pub const MARK_CLAUDE: u32 = 0xc15f3c;
     pub const MARK_CODEX: u32 = 0x4f7d5a;
@@ -98,13 +90,6 @@ mod dark {
     pub const TEXT: u32 = 0xf3f2ec;
     pub const TEXT_MUTED: u32 = 0xaaa9a2;
     pub const TEXT_FAINT: u32 = 0x7f7f79;
-    pub const SELECTION: u32 = 0x332e19;
-    pub const ACCENT: u32 = 0x3e3718;
-    pub const ACCENT_BORDER: u32 = 0x635826;
-    pub const ACCENT_INK: u32 = 0xf3e9b9;
-    pub const ACCENT_SOLID_HOVER: u32 = 0xfbf3cc;
-    pub const ACCENT_UNDERLINE: u32 = 0xd8bd51;
-    pub const ACCENT_UNDERLINE_HOVER: u32 = 0xecd469;
     pub const MARK_CLAUDE: u32 = 0xe08a68;
     pub const MARK_CODEX: u32 = 0x86b08c;
     pub const MARK_ANTIGRAVITY: u32 = 0x8aa3cc;
@@ -112,9 +97,9 @@ mod dark {
 }
 
 /// The opencode kit in Armada's colours, with OpenCode's 36 point search-list rows and its
-/// 12 point dialog corners.
-pub fn kit(dark: bool) -> &'static Kit {
-    fn build(dark: bool) -> Kit {
+/// 12 point dialog corners, carrying the accent `color`. The last one built is kept.
+pub fn kit(dark: bool, color: AccentColor) -> Rc<Kit> {
+    fn build(dark: bool, color: AccentColor) -> Kit {
         let mut k = rune_theme_opencode::kit(dark).clone();
         let hex = Color::srgb;
         let c = &mut k.c;
@@ -137,8 +122,6 @@ pub fn kit(dark: bool) -> &'static Kit {
                 c.text_faint = hex($p::TEXT_FAINT);
                 c.icon_base = hex($p::TEXT_MUTED);
                 c.icon_muted = hex($p::TEXT_FAINT);
-                // The sidebar paints its selected row in `pressed`.
-                c.pressed = hex($p::SELECTION);
             }};
         }
         if dark {
@@ -146,6 +129,10 @@ pub fn kit(dark: bool) -> &'static Kit {
         } else {
             paint!(light);
         }
+        let accent = color.shades(dark);
+        // The sidebar paints its selected row in `pressed`.
+        k.c.pressed = accent.selection;
+        k.set_ext(accent);
         k.roles.link = Some(k.c.text_base);
         k.metrics.dialog = Some(DialogMetrics {
             radius: 12.0,
@@ -158,55 +145,22 @@ pub fn kit(dark: bool) -> &'static Kit {
         });
         k
     }
-    static LIGHT: LazyLock<Kit> = LazyLock::new(|| build(false));
-    static DARK: LazyLock<Kit> = LazyLock::new(|| build(true));
-    if dark { &DARK } else { &LIGHT }
-}
-
-/// The secondary accent: marks what the user did (their messages, the send button), apart
-/// from the kit's cobalt `text_accent`, which marks interaction (matches, focus, progress).
-#[derive(Clone, Copy, Debug)]
-pub struct Accent {
-    /// A tinted surface, e.g. the user's message bubble.
-    pub subtle: Color,
-    /// The border around `subtle`.
-    pub border: Color,
-    /// Text on `subtle`.
-    pub ink: Color,
-    /// A solid fill, e.g. the send button: the ink, so it pairs with the bubble.
-    pub solid: Color,
-    /// `solid` under the pointer.
-    pub solid_hover: Color,
-    /// Text or an icon on `solid`: the bubble's fill.
-    pub on_solid: Color,
-    /// Link underline in the warm yellow accent.
-    pub underline: Color,
-    /// Link underline under the pointer.
-    pub underline_hover: Color,
-}
-
-/// The secondary accent for one appearance.
-pub fn accent(dark: bool) -> &'static Accent {
-    fn build(dark: bool) -> Accent {
-        let hex = Color::srgb;
-        macro_rules! accent {
-            ($p:ident) => {
-                Accent {
-                    subtle: hex($p::ACCENT),
-                    border: hex($p::ACCENT_BORDER),
-                    ink: hex($p::ACCENT_INK),
-                    solid: hex($p::ACCENT_INK),
-                    solid_hover: hex($p::ACCENT_SOLID_HOVER),
-                    on_solid: hex($p::ACCENT),
-                    underline: hex($p::ACCENT_UNDERLINE),
-                    underline_hover: hex($p::ACCENT_UNDERLINE_HOVER),
-                }
-            };
-        }
-        if dark { accent!(dark) } else { accent!(light) }
+    thread_local! {
+        static LAST: RefCell<Option<(bool, AccentColor, Rc<Kit>)>> = const { RefCell::new(None) };
     }
-    static ACCENTS: [OnceLock<Accent>; 2] = [OnceLock::new(), OnceLock::new()];
-    ACCENTS[dark as usize].get_or_init(|| build(dark))
+    LAST.with_borrow_mut(|last| match last {
+        Some((d, c, k)) if (*d, *c) == (dark, color) => Rc::clone(k),
+        _ => {
+            let k = Rc::new(build(dark, color));
+            *last = Some((dark, color, Rc::clone(&k)));
+            k
+        }
+    })
+}
+
+/// The accent `k` carries.
+pub fn accent(k: &Kit) -> Accent {
+    *k.ext::<Accent>()
 }
 
 /// The colour of a harness's mark: its brand's hue, muted to sit in Armada's palette.
@@ -253,28 +207,13 @@ pub fn harness_avatar(harness: HarnessKind, size: f32, k: &Kit) -> El {
 #[cfg(test)]
 mod tests {
     use super::{accent, kit};
-
-    #[test]
-    fn both_appearances_resolve_with_legible_solid() {
-        for dark in [false, true] {
-            let a = accent(dark);
-            let gap = (a.solid.luminance() - a.on_solid.luminance()).abs();
-            assert!(
-                gap > 0.5,
-                "send arrow stands out on the solid (dark {dark}): {a:?}"
-            );
-            let gap = (a.subtle.luminance() - a.ink.luminance()).abs();
-            assert!(
-                gap > 0.5,
-                "bubble text reads on the bubble (dark {dark}): {a:?}"
-            );
-        }
-    }
+    use crate::accent::AccentColor;
 
     #[test]
     fn surfaces_are_warm_and_the_shell_sits_behind_the_panel() {
         for dark in [false, true] {
-            let c = &kit(dark).c;
+            let k = kit(dark, AccentColor::default());
+            let c = &k.c;
             assert!(
                 c.bg_base.r >= c.bg_base.b,
                 "warm grey leans red (dark {dark})"
@@ -288,15 +227,15 @@ mod tests {
     }
 
     #[test]
-    fn links_use_primary_ink_and_yellow_accent_underline() {
+    fn links_use_primary_ink_and_warm_accent_underline() {
         for dark in [false, true] {
-            let k = kit(dark);
+            let k = kit(dark, AccentColor::default());
             assert_eq!(k.role_color(rune_kit::TextRole::Link), k.c.text_base);
-            let a = accent(dark);
+            let a = accent(&k);
             for line in [a.underline, a.underline_hover] {
                 assert!(
                     line.r > line.g && line.g > line.b,
-                    "link underline is warm yellow (dark {dark}): {line:?}"
+                    "link underline is warm (dark {dark}): {line:?}"
                 );
             }
         }

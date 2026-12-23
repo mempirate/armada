@@ -292,9 +292,9 @@ pub(crate) fn has_diagram(msg: &ChatMessage) -> bool {
     answer_texts(msg).any(|text| text.contains("```mermaid") || text.contains("~~~mermaid"))
 }
 
-/// How Markdown links look in Armada: bold primary text with a yellow accent underline.
+/// How Markdown links look in Armada: bold primary text with an accent underline.
 fn link_look(k: &Kit) -> (rune::Span, rune::LinkPaint) {
-    let accent = crate::theme::accent(k.dark);
+    let accent = crate::theme::accent(k);
     let resting = rune::Span::new(0, 0)
         .color(k.c.text_base)
         .weight(600.0)
@@ -329,13 +329,13 @@ pub(crate) fn answer(src: &str, streaming: bool, reply: &Reply, k: &Kit) -> El {
             });
     }
     if src.contains("mermaid") {
-        md = diagrams::framed(md, reply.room, &style, k.dark);
+        md = diagrams::framed(md, reply.room, &style, k);
     }
     md.selectable(true).streaming(streaming).build(k).py(4.0)
 }
 
 fn muted_markdown(src: &str, streaming: bool, k: &Kit) -> El {
-    let accent = crate::theme::accent(k.dark);
+    let accent = crate::theme::accent(k);
     let look = link_look(k);
     Markdown::new(src)
         .style(
