@@ -1,12 +1,13 @@
 //! What git says about a workspace, asked of the `git` command. Everything here blocks, so it
 //! runs off the main loop.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use armada_proto::{Branch, FileChange, LineChanges, MAX_LISTED_CHANGES, Unstaged};
+use armada_proto::{Branch, BranchUpstream, FileChange, LineChanges, MAX_LISTED_CHANGES, Unstaged};
 
 /// `git` in `workspace`, whatever repository armadad itself was started in. It takes no locks
 /// just to look, which could get in the way of an agent's own git commands.
@@ -80,9 +81,89 @@ pub(crate) fn unstaged(workspace: &Path) -> Option<Unstaged> {
     (unstaged.count > 0).then_some(unstaged)
 }
 
+/// How long a background fetch after switching branches may take.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// How long an explicit `git pull` may take.
+const PULL_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Like [`run`], for network git commands: disables interactive prompts/editors and bounds runtime.
+fn run_bounded(command: &mut Command, timeout: Duration) -> Result<String, String> {
+    command
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_EDITOR", "true")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .map_err(|err| format!("Could not run git: {err}"))?;
+    fn drain_pipe<R: Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            buf
+        })
+    }
+    let out = drain_pipe(child.stdout.take());
+    let err = drain_pipe(child.stderr.take());
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() > timeout => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("git timed out waiting for the remote".to_owned());
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(err) => return Err(format!("Could not wait for git: {err}")),
+        }
+    };
+    let stdout = out.join().unwrap_or_default();
+    let stderr = err.join().unwrap_or_default();
+    if status.success() {
+        Ok(String::from_utf8_lossy(&stdout).into_owned())
+    } else {
+        let msg = String::from_utf8_lossy(&stderr).trim().to_owned();
+        Err(if msg.is_empty() {
+            "git failed".to_owned()
+        } else {
+            msg
+        })
+    }
+}
+
+fn parse_upstream(upstream: &str, track: &str) -> Option<BranchUpstream> {
+    if upstream.is_empty() {
+        return None;
+    }
+    let mut ahead = 0;
+    let mut behind = 0;
+    let mut gone = false;
+    for part in track.split(',') {
+        let part = part.trim();
+        if part == "gone" {
+            gone = true;
+        } else if let Some(n) = part.strip_prefix("ahead ") {
+            ahead = n.parse().unwrap_or(0);
+        } else if let Some(n) = part.strip_prefix("behind ") {
+            behind = n.parse().unwrap_or(0);
+        }
+    }
+    Some(BranchUpstream {
+        name: upstream.to_owned(),
+        ahead,
+        behind,
+        gone,
+    })
+}
+
 /// The local branches of `workspace`'s repository, the latest commit's first.
 pub(crate) fn branches(workspace: &Path) -> Result<Vec<Branch>, String> {
-    let format = "--format=%(refname:short)%00%(worktreepath)";
+    let format =
+        "--format=%(refname:short)%00%(worktreepath)%00%(upstream:short)%00%(upstream:track,nobracket)";
     let list = [
         "for-each-ref",
         "--sort=-committerdate",
@@ -91,13 +172,122 @@ pub(crate) fn branches(workspace: &Path) -> Result<Vec<Branch>, String> {
     ];
     let listed = run(git(workspace).args(list))?;
     let branch = |line: &str| {
-        let (name, checkout) = line.split_once('\0')?;
+        let mut fields = line.splitn(4, '\0');
+        let name = fields.next()?;
+        let checkout = fields.next()?;
+        let upstream = fields.next().unwrap_or("");
+        let track = fields.next().unwrap_or("");
         Some(Branch {
             name: name.to_owned(),
             checkout: Some(checkout.to_owned()).filter(|path| !path.is_empty()),
+            upstream: parse_upstream(upstream, track),
         })
     };
     Ok(listed.lines().filter_map(branch).collect())
+}
+
+fn branch_upstream(workspace: &Path, branch: &str) -> Option<BranchUpstream> {
+    let format = "--format=%(upstream:short)%00%(upstream:track,nobracket)";
+    let target = format!("refs/heads/{branch}");
+    let out = run(git(workspace).args(["for-each-ref", format, &target])).ok()?;
+    let line = out.lines().next()?;
+    let (upstream, track) = line.split_once('\0')?;
+    parse_upstream(upstream, track)
+}
+
+fn commits_phrase(n: u32) -> String {
+    format!("{n} commit{}", if n == 1 { "" } else { "s" })
+}
+
+/// Checks whether `branch` is up to date with its remote after switching to it, fetching its
+/// upstream ref first when one is configured.
+pub(crate) fn switch_status(workspace: &Path, branch: &str, create: bool) -> String {
+    if create {
+        return format!("Switched to new branch {branch}");
+    }
+    let Some(local) = branch_upstream(workspace, branch) else {
+        return format!("Switched to {branch} — no remote tracking branch");
+    };
+    let remote = run(git(workspace).args(["config", "--get", &format!("branch.{branch}.remote")]))
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let merge = run(git(workspace).args(["config", "--get", &format!("branch.{branch}.merge")]))
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let mut fetched = true;
+    let mut remote_gone = false;
+    if let (Some(remote), Some(merge)) = (remote, merge) {
+        let remote_branch = merge.strip_prefix("refs/heads/").unwrap_or(&merge);
+        match run_bounded(
+            git(workspace).args(["fetch", "--no-tags", "-q", &remote, remote_branch]),
+            FETCH_TIMEOUT,
+        ) {
+            Ok(_) => {}
+            Err(err) if err.contains("couldn't find remote ref") => {
+                remote_gone = true;
+            }
+            Err(_) => {
+                fetched = false;
+            }
+        }
+    }
+    let mut status = branch_upstream(workspace, branch).unwrap_or(local);
+    if remote_gone {
+        status.gone = true;
+    }
+    let suffix = if fetched { "" } else { " (remote unreachable)" };
+    if status.gone {
+        format!("Switched to {branch} — upstream {} is gone", status.name)
+    } else if status.ahead == 0 && status.behind == 0 {
+        format!("Switched to {branch} — up to date with {}{suffix}", status.name)
+    } else if status.ahead == 0 {
+        format!(
+            "Switched to {branch} — behind {} by {} (use /pull){suffix}",
+            status.name,
+            commits_phrase(status.behind)
+        )
+    } else if status.behind == 0 {
+        format!(
+            "Switched to {branch} — ahead of {} by {}{suffix}",
+            status.name,
+            commits_phrase(status.ahead)
+        )
+    } else {
+        format!(
+            "Switched to {branch} — {} ahead, {} behind {} (use /pull){suffix}",
+            status.ahead, status.behind, status.name
+        )
+    }
+}
+
+/// Pulls `workspace`'s current branch from its configured remote, returning a short summary.
+pub(crate) fn pull(workspace: &Path) -> Result<String, String> {
+    let branch = crate::discover_git_info(workspace).1;
+    let before = run(git(workspace).args(["rev-parse", "--verify", "HEAD"]))
+        .ok()
+        .map(|s| s.trim().to_owned());
+    run_bounded(git(workspace).args(["pull", "--no-edit"]), PULL_TIMEOUT)?;
+    let after = run(git(workspace).args(["rev-parse", "--verify", "HEAD"]))
+        .ok()
+        .map(|s| s.trim().to_owned());
+    let pulled = match (before.as_deref(), after.as_deref()) {
+        (Some(before), Some(after)) if before != after => {
+            let range = format!("{before}..{after}");
+            run(git(workspace).args(["rev-list", "--count", &range]))
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                .unwrap_or(1)
+        }
+        _ => 0,
+    };
+    Ok(match (pulled, branch) {
+        (0, Some(branch)) => format!("{branch} is already up to date"),
+        (0, None) => "Already up to date".to_owned(),
+        (n, Some(branch)) => format!("Pulled {} on {branch}", commits_phrase(n)),
+        (n, None) => format!("Pulled {}", commits_phrase(n)),
+    })
 }
 
 /// Refuses what git wouldn't take for a branch's name, or would take for an option.
@@ -413,5 +603,100 @@ pub(crate) mod tests {
         assert_eq!(another, worktrees.join(format!("{folder}-b")));
         assert!(names(&repo).iter().all(|(_, checked_out)| *checked_out));
         assert!(branches(Path::new("/")).is_err());
+    }
+
+    #[test]
+    fn switch_status_and_pull_track_remote_updates() {
+        let root = std::env::temp_dir().join(format!("armada-remote-{}", armada_proto::new_id()));
+        let bare = root.join("origin.git");
+        let work = root.join("work");
+        let peer = root.join("peer");
+        std::fs::create_dir_all(&bare).unwrap();
+        let me = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+        let run_in = |dir: &Path, args: &[&str]| run(git(dir).args(me).args(args)).unwrap();
+
+        run_in(&bare, &["init", "-q", "--bare", "-b", "main"]);
+        run(Command::new("git").args([
+            "clone",
+            "-q",
+            bare.to_str().unwrap(),
+            work.to_str().unwrap(),
+        ]))
+        .unwrap();
+        std::fs::write(work.join("f"), "one\n").unwrap();
+        run_in(&work, &["add", "-A"]);
+        run_in(&work, &["commit", "-q", "--no-gpg-sign", "-m", "init"]);
+        run_in(&work, &["push", "-q", "-u", "origin", "main"]);
+
+        // Up to date right after pushing.
+        let listed = branches(&work).unwrap();
+        let main = listed.iter().find(|b| b.name == "main").unwrap();
+        let upstream = main.upstream.as_ref().unwrap();
+        assert_eq!(upstream.name, "origin/main");
+        assert!(upstream.is_up_to_date());
+        assert_eq!(
+            switch_status(&work, "main", false),
+            "Switched to main — up to date with origin/main"
+        );
+        assert_eq!(pull(&work).unwrap(), "main is already up to date");
+
+        // Another clone pushes a commit: switch_status fetches and reports behind.
+        run(Command::new("git").args([
+            "clone",
+            "-q",
+            bare.to_str().unwrap(),
+            peer.to_str().unwrap(),
+        ]))
+        .unwrap();
+        std::fs::write(peer.join("f"), "two\n").unwrap();
+        run_in(&peer, &["add", "-A"]);
+        run_in(&peer, &["commit", "-q", "--no-gpg-sign", "-m", "remote"]);
+        run_in(&peer, &["push", "-q", "origin", "main"]);
+
+        let behind = switch_status(&work, "main", false);
+        assert_eq!(
+            behind,
+            "Switched to main — behind origin/main by 1 commit (use /pull)"
+        );
+        let listed = branches(&work).unwrap();
+        let upstream = listed
+            .iter()
+            .find(|b| b.name == "main")
+            .unwrap()
+            .upstream
+            .as_ref()
+            .unwrap();
+        assert_eq!((upstream.ahead, upstream.behind), (0, 1));
+        assert_eq!(upstream.short_status(), "1 behind");
+
+        // Pull brings main up to date.
+        assert_eq!(pull(&work).unwrap(), "Pulled 1 commit on main");
+        assert_eq!(std::fs::read_to_string(work.join("f")).unwrap(), "two\n");
+        assert_eq!(
+            switch_status(&work, "main", false),
+            "Switched to main — up to date with origin/main"
+        );
+
+        // Local commit ahead of remote.
+        std::fs::write(work.join("f"), "three\n").unwrap();
+        run_in(&work, &["add", "-A"]);
+        run_in(&work, &["commit", "-q", "--no-gpg-sign", "-m", "local"]);
+        assert_eq!(
+            switch_status(&work, "main", false),
+            "Switched to main — ahead of origin/main by 1 commit"
+        );
+
+        // Local branch without an upstream.
+        switch(&work, "local-only", true).unwrap();
+        assert_eq!(
+            switch_status(&work, "local-only", true),
+            "Switched to new branch local-only"
+        );
+        assert_eq!(
+            switch_status(&work, "local-only", false),
+            "Switched to local-only — no remote tracking branch"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

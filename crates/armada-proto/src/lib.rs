@@ -759,6 +759,42 @@ pub struct Unstaged {
 
 pub const MAX_LISTED_CHANGES: usize = 20;
 
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+/// How a local branch compares to its upstream tracking branch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BranchUpstream {
+    /// Upstream ref name, e.g. `origin/main`.
+    pub name: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub ahead: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub behind: u32,
+    /// The upstream branch was deleted on the remote.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gone: bool,
+}
+
+impl BranchUpstream {
+    pub fn is_up_to_date(&self) -> bool {
+        !self.gone && self.ahead == 0 && self.behind == 0
+    }
+
+    pub fn short_status(&self) -> String {
+        if self.gone {
+            return "upstream gone".to_owned();
+        }
+        match (self.ahead, self.behind) {
+            (0, 0) => "up to date".to_owned(),
+            (a, 0) => format!("{a} ahead"),
+            (0, b) => format!("{b} behind"),
+            (a, b) => format!("{a} ahead, {b} behind"),
+        }
+    }
+}
+
 /// A local branch of a repository.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Branch {
@@ -766,6 +802,9 @@ pub struct Branch {
     /// The checkout that is on it: the repository's own, or a linked worktree's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkout: Option<String>,
+    /// Upstream tracking status, when the branch tracks a remote branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream: Option<BranchUpstream>,
 }
 
 /// A directory the daemon runs threads in.
@@ -906,6 +945,10 @@ pub enum ClientRequest {
         workspace: String,
         branch: String,
         create: bool,
+    },
+    /// Pulls `workspace`'s current branch from its remote. None of its threads may run a turn.
+    PullBranch {
+        workspace: String,
     },
     /// Checks `branch` out in a new worktree beside `workspace`'s repository and opens that as
     /// a workspace: answered like an `OpenWorkspace` of `branch`.

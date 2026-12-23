@@ -152,7 +152,7 @@ pub struct CommandDef {
     pub shortcut: &'static [&'static str],
 }
 
-pub const COMMANDS: [CommandDef; 10] = [
+pub const COMMANDS: [CommandDef; 11] = [
     CommandDef {
         id: "model",
         slash: "/model",
@@ -214,6 +214,13 @@ pub const COMMANDS: [CommandDef; 10] = [
         slash: "/worktree",
         title: "Open worktree",
         description: "Start a thread on a branch in a folder of its own",
+        shortcut: &[],
+    },
+    CommandDef {
+        id: "pull",
+        slash: "/pull",
+        title: "Pull branch",
+        description: "Pull the current branch from its remote",
         shortcut: &[],
     },
     CommandDef {
@@ -900,6 +907,10 @@ impl AppState {
             "accent" => self.open_accent_menu(tx),
             "branch" => self.open_branch_menu(CommandMenuMode::Branch, tx),
             "worktree" => self.open_branch_menu(CommandMenuMode::Worktree, tx),
+            "pull" => {
+                self.pull_branch();
+                self.close_overlay(tx);
+            }
             _ => self.close_overlay(tx),
         }
     }
@@ -1141,6 +1152,7 @@ fn build_command_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                             "rename" => muted(glyph::RENAME),
                             "workspace" | "worktree" => muted(glyph::FOLDER),
                             "branch" => muted(glyph::BRANCH),
+                            "pull" => muted(glyph::PULL),
                             "accent" => swatch(s.accent),
                             _ => muted(glyph::MODEL),
                         };
@@ -1287,12 +1299,23 @@ fn build_command_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                             return PopupItem::new("new", label).leading(muted(glyph::ADD));
                         };
                         let current = here == Some(&branch.name);
-                        let note = match (&branch.checkout, mode) {
-                            _ if current => current_mark(k),
-                            (Some(_), _) => row_note("Has a worktree", k),
-                            (None, CommandMenuMode::Worktree) => row_note("New worktree", k),
-                            (None, _) => row(),
+                        let status = branch.upstream.as_ref().map(|u| {
+                            let color = if u.gone || u.behind > 0 {
+                                k.c.warning.fg
+                            } else if u.ahead > 0 {
+                                k.c.text_muted
+                            } else {
+                                k.c.text_faint
+                            };
+                            text(u.short_status()).font(k.ty.ui).color(color)
+                        });
+                        let extra = match (&branch.checkout, mode) {
+                            _ if current => Some(current_mark(k)),
+                            (Some(_), _) => Some(row_note("Has a worktree", k)),
+                            (None, CommandMenuMode::Worktree) => Some(row_note("New worktree", k)),
+                            (None, _) => None,
                         };
+                        let note = row().gap(8.0).center_y().children(status).children(extra);
                         let key = at.map_or_else(String::new, |at| at.to_string());
                         PopupItem::new(key, branch.name.clone())
                             .label_with(highlighted_label(&branch.name, &positions, k))

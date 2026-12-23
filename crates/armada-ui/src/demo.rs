@@ -3,7 +3,8 @@
 //! The live app starts empty and shows only what armadad sends.
 
 use armada_proto::{
-    Branch, CallUse, ChatMessage, ContextItem, ContextKind, ContextPart, ContextReport,
+    Branch, BranchUpstream, CallUse, ChatMessage, ContextItem, ContextKind, ContextPart,
+    ContextReport,
     EffortLevel, FileChange, HarnessKind, LineChanges, MessagePart, MessageRole, ModelEntry,
     QueuedPrompt, SkillSummary, Subagent, SubagentState, ThreadRef, ThreadSnapshot, ThreadStatus,
     TokenUse, ToolKind, ToolPart, ToolState, TurnChanges, Unstaged, UsageGroup, UsageLimits,
@@ -194,16 +195,36 @@ pub(crate) fn state() -> AppState {
 }
 
 pub(crate) fn branches() -> Vec<Branch> {
-    let branch = |name: &str, checkout: Option<&str>| Branch {
+    let branch = |name: &str, checkout: Option<&str>, upstream: Option<BranchUpstream>| Branch {
         name: name.into(),
         checkout: checkout.map(str::to_owned),
+        upstream,
     };
     vec![
-        branch("main", Some(WORKSPACE)),
-        branch("feat/git", None),
+        branch(
+            "main",
+            Some(WORKSPACE),
+            Some(BranchUpstream {
+                name: "origin/main".into(),
+                ahead: 0,
+                behind: 0,
+                gone: false,
+            }),
+        ),
+        branch(
+            "feat/git",
+            None,
+            Some(BranchUpstream {
+                name: "origin/feat/git".into(),
+                ahead: 0,
+                behind: 2,
+                gone: false,
+            }),
+        ),
         branch(
             "fix-login",
             Some("/home/you/.armada/worktrees/armada-fix-login"),
+            None,
         ),
     ]
 }

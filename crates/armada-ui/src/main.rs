@@ -508,6 +508,17 @@ impl AppState {
         }
     }
 
+    /// Asks armadad to pull the active workspace's current branch from its remote.
+    pub(crate) fn pull_branch(&mut self) {
+        let Some(workspace) = self.new_thread_workspace() else {
+            self.last_notice = Some("Open a workspace before pulling.".into());
+            return;
+        };
+        if self.send(ClientRequest::PullBranch { workspace }) {
+            self.last_notice = Some("Pulling…".into());
+        }
+    }
+
     /// Turns a thread's sidebar row into a field holding its title, focused with the title
     /// selected, showing the sidebar and its workspace's threads if they're hidden.
     pub(crate) fn start_rename(&mut self, id: &str) {
@@ -6682,6 +6693,53 @@ mod tests {
                 "{command} {query}"
             );
         }
+    }
+
+    #[test]
+    fn branch_menu_shows_remote_status_and_pull_command_pulls_workspace() {
+        let mut rt = headless();
+        let rx = connect(&mut rt);
+
+        // /branch shows upstream status beside branches that track a remote.
+        click(&mut rt, "composer-input");
+        type_text(&mut rt, "/");
+        type_text(&mut rt, "branch");
+        press(&mut rt, Key::Enter);
+        let _ = rx.try_iter().count();
+        rt.state.apply_server_event(ServerEvent::BranchesListed {
+            workspace: demo::WORKSPACE.to_owned(),
+            branches: demo::branches(),
+        });
+        redraw(&mut rt);
+        let listed: Vec<_> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| !e.exiting)
+            .filter_map(|e| e.text)
+            .collect();
+        assert!(
+            listed.iter().any(|t| t == "up to date"),
+            "expected 'up to date' in branch menu: {listed:?}"
+        );
+        assert!(
+            listed.iter().any(|t| t == "2 behind"),
+            "expected '2 behind' in branch menu: {listed:?}"
+        );
+        press(&mut rt, Key::Escape);
+
+        // /pull sends PullBranch for the active workspace and shows a notice while running.
+        type_text(&mut rt, "/");
+        type_text(&mut rt, "pull");
+        press(&mut rt, Key::Enter);
+        assert!(matches!(rt.state.overlay, ActiveOverlay::None));
+        let sent: Vec<_> = rx.try_iter().collect();
+        assert_eq!(
+            sent,
+            vec![ClientRequest::PullBranch {
+                workspace: demo::WORKSPACE.to_owned(),
+            }]
+        );
+        assert_eq!(rt.state.last_notice.as_deref(), Some("Pulling…"));
     }
 
     #[test]

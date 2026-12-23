@@ -166,6 +166,8 @@ pub(crate) enum Inbox {
     Answer(ClientId, ServerEvent),
     /// How a client's `SwitchBranch` of this workspace went.
     Switched(ClientId, PathBuf, std::result::Result<(), String>),
+    /// How a client's `PullBranch` of this workspace went.
+    Pulled(ClientId, PathBuf, std::result::Result<String, String>),
     /// A workspace's skills and git branch, rescanned.
     WorkspaceScanned(PathBuf, WorkspaceState),
     /// What the turn that ended with this message changed.
@@ -1157,6 +1159,19 @@ impl DaemonState {
                 }
                 self.rescan_workspace(path);
             }
+            Inbox::Pulled(client, path, pulled) => {
+                match pulled {
+                    Ok(text) => self.clients.send(
+                        client,
+                        &ServerEvent::Notice {
+                            thread_id: None,
+                            text,
+                        },
+                    ),
+                    Err(message) => self.reply_error(client, None, message),
+                }
+                self.rescan_workspace(path);
+            }
             Inbox::WorkspaceScanned(path, scanned) => {
                 if let Some(known) = self.workspaces.get_mut(&path)
                     && *known != scanned
@@ -1339,7 +1354,35 @@ impl DaemonState {
                 let inbox = self.inbox.clone();
                 nanocode_executor::spawn_blocking(move || {
                     let switched = git::switch(&path, &branch, create);
-                    let _ = inbox.send(Inbox::Switched(client, path, switched));
+                    let ok = switched.is_ok();
+                    let _ = inbox.send(Inbox::Switched(client, path.clone(), switched));
+                    if ok {
+                        let text = git::switch_status(&path, &branch, create);
+                        let notice = ServerEvent::Notice {
+                            thread_id: None,
+                            text,
+                        };
+                        let _ = inbox.send(Inbox::Answer(client, notice));
+                    }
+                });
+            }
+            ClientRequest::PullBranch { workspace } => {
+                let path = PathBuf::from(&workspace);
+                let here = |t: &&ThreadRecord| {
+                    let other = t.workspace();
+                    other.starts_with(&path) || path.starts_with(&other)
+                };
+                if let Some(busy) = self.threads.iter().filter(here).find(|t| t.task.is_some()) {
+                    let message = format!(
+                        "\"{}\" is working in this folder: pull once it's done",
+                        busy.snapshot.title
+                    );
+                    return self.reply_error(client, None, message);
+                }
+                let inbox = self.inbox.clone();
+                nanocode_executor::spawn_blocking(move || {
+                    let pulled = git::pull(&path);
+                    let _ = inbox.send(Inbox::Pulled(client, path, pulled));
                 });
             }
             ClientRequest::AddWorktree {
@@ -4538,6 +4581,14 @@ mod tests {
                     workspace: workspace.into(),
                     branch: "other".into(),
                     create: false,
+                },
+            );
+            let refused = events.try_recv().unwrap();
+            assert!(refused.contains("is working in this folder"), "{refused}");
+            state.handle_request(
+                1,
+                ClientRequest::PullBranch {
+                    workspace: workspace.into(),
                 },
             );
             let refused = events.try_recv().unwrap();
