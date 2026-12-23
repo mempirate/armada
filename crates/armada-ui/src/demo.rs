@@ -485,8 +485,9 @@ pub(crate) fn finished_turn() -> ChatMessage {
              - **armadad**: owns the Nanocode runtimes, persists threads in a SQLite GateLog and \
              streams events over local HTTP/SSE.\n\
              - **armada-ui**: this native Rune app; it renders the daemon's snapshots and deltas.\n\n\
-             I also fixed the daemon port in `README.md` (4000 → `7878`) and the workspace \
-             still builds. I couldn't reach docs.rs, so the Nanocode links are unchecked.",
+             I also fixed the daemon port in [README.md](README.md) (4000 → `7878`) and the workspace \
+             still builds. I couldn't reach [docs.rs](https://docs.rs/nanocode/latest/nanocode/), so \
+             the Nanocode links are unchecked.",
         ),
     ];
     assistant("msg-2", parts, false, Some(48_200))

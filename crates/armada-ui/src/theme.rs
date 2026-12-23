@@ -1,4 +1,4 @@
-//! Armada's look on top of the opencode kit: its warm palette and cream accent, harness marks in muted brand hues, and the icons it uses.
+//! Armada's look on top of the opencode kit: its warm palette and butter-yellow accent, harness marks in muted brand hues, and the icons it uses.
 
 use std::sync::{LazyLock, OnceLock};
 
@@ -52,7 +52,7 @@ pub mod glyph {
 }
 
 /// The light palette, sampled from the reference screenshot (`image_1.png`): yellow-tinted warm
-/// surfaces, cool near-black ink, and a cream accent for what the user did.
+/// surfaces and cool near-black ink. The butter-yellow accent for what the user did is our own.
 mod light {
     /// The window around the panel, and the sidebar.
     pub const SHELL: u32 = 0xf7f7f2;
@@ -70,14 +70,17 @@ mod light {
     pub const TEXT_MUTED: u32 = 0x4f5057;
     pub const TEXT_FAINT: u32 = 0x838386;
     /// The selected sidebar row.
-    pub const SELECTION: u32 = 0xf3edd0;
+    pub const SELECTION: u32 = 0xf7edbf;
     /// The user's bubble: fill, edge and text.
-    pub const ACCENT: u32 = 0xf7eeca;
-    pub const ACCENT_BORDER: u32 = 0xdfd3a7;
+    pub const ACCENT: u32 = 0xfbeeb2;
+    pub const ACCENT_BORDER: u32 = 0xe4cf84;
     pub const ACCENT_INK: u32 = 0x232c20;
-    /// The send button with a draft: the bubble's ink, with a cream arrow.
+    /// The send button with a draft: the bubble's ink, with a butter arrow.
     pub const ACCENT_SOLID_HOVER: u32 = 0x3a4634;
-    /// Harness marks: each brand's hue, muted to sit in the cream (clay, sage, slate, ochre).
+    /// Link underlines: the warm yellow accent, deepened enough to read cleanly on `PANEL`.
+    pub const ACCENT_UNDERLINE: u32 = 0xd4b122;
+    pub const ACCENT_UNDERLINE_HOVER: u32 = 0xb08e00;
+    /// Harness marks: each brand's hue, muted to sit in the palette (clay, sage, slate, ochre).
     pub const MARK_CLAUDE: u32 = 0xc15f3c;
     pub const MARK_CODEX: u32 = 0x4f7d5a;
     pub const MARK_ANTIGRAVITY: u32 = 0x4f6a96;
@@ -95,11 +98,13 @@ mod dark {
     pub const TEXT: u32 = 0xf3f2ec;
     pub const TEXT_MUTED: u32 = 0xaaa9a2;
     pub const TEXT_FAINT: u32 = 0x7f7f79;
-    pub const SELECTION: u32 = 0x2d2a1c;
-    pub const ACCENT: u32 = 0x34301d;
-    pub const ACCENT_BORDER: u32 = 0x524a2c;
-    pub const ACCENT_INK: u32 = 0xf2e9c6;
-    pub const ACCENT_SOLID_HOVER: u32 = 0xfff4d2;
+    pub const SELECTION: u32 = 0x332e19;
+    pub const ACCENT: u32 = 0x3e3718;
+    pub const ACCENT_BORDER: u32 = 0x635826;
+    pub const ACCENT_INK: u32 = 0xf3e9b9;
+    pub const ACCENT_SOLID_HOVER: u32 = 0xfbf3cc;
+    pub const ACCENT_UNDERLINE: u32 = 0xd8bd51;
+    pub const ACCENT_UNDERLINE_HOVER: u32 = 0xecd469;
     pub const MARK_CLAUDE: u32 = 0xe08a68;
     pub const MARK_CODEX: u32 = 0x86b08c;
     pub const MARK_ANTIGRAVITY: u32 = 0x8aa3cc;
@@ -141,6 +146,7 @@ pub fn kit(dark: bool) -> &'static Kit {
         } else {
             paint!(light);
         }
+        k.roles.link = Some(k.c.text_base);
         k.metrics.dialog = Some(DialogMetrics {
             radius: 12.0,
             ..DialogMetrics::kit(&k)
@@ -173,6 +179,10 @@ pub struct Accent {
     pub solid_hover: Color,
     /// Text or an icon on `solid`: the bubble's fill.
     pub on_solid: Color,
+    /// Link underline in the warm yellow accent.
+    pub underline: Color,
+    /// Link underline under the pointer.
+    pub underline_hover: Color,
 }
 
 /// The secondary accent for one appearance.
@@ -188,6 +198,8 @@ pub fn accent(dark: bool) -> &'static Accent {
                     solid: hex($p::ACCENT_INK),
                     solid_hover: hex($p::ACCENT_SOLID_HOVER),
                     on_solid: hex($p::ACCENT),
+                    underline: hex($p::ACCENT_UNDERLINE),
+                    underline_hover: hex($p::ACCENT_UNDERLINE_HOVER),
                 }
             };
         }
@@ -272,6 +284,21 @@ mod tests {
                 shell_deeper,
                 "the shell is darker than the panel (dark {dark})"
             );
+        }
+    }
+
+    #[test]
+    fn links_use_primary_ink_and_yellow_accent_underline() {
+        for dark in [false, true] {
+            let k = kit(dark);
+            assert_eq!(k.role_color(rune_kit::TextRole::Link), k.c.text_base);
+            let a = accent(dark);
+            for line in [a.underline, a.underline_hover] {
+                assert!(
+                    line.r > line.g && line.g > line.b,
+                    "link underline is warm yellow (dark {dark}): {line:?}"
+                );
+            }
         }
     }
 }

@@ -68,10 +68,14 @@ impl DiagramRoom {
     }
 }
 
-/// `k`'s Markdown style with diagrams laid out for `room`'s full width and shrunk as far as it
-/// takes to fit, never cropped.
+/// `k`'s Markdown style with Armada's link styling and diagrams laid out for `room`'s full width,
+/// shrunk as far as it takes to fit, never cropped.
 pub(crate) fn markdown_style(k: &Kit, room: DiagramRoom) -> MarkdownStyle {
+    let accent = crate::theme::accent(k.dark);
     MarkdownStyle::from_kit(k)
+        .link(k.c.text_base)
+        .link_underline(accent.underline)
+        .linked_code_chip(accent.subtle, 1.0, 4.0)
         .diagram_max_width(room.wide)
         .diagram_min_scale(0.0)
 }

@@ -269,16 +269,31 @@ pub(crate) fn has_diagram(msg: &ChatMessage) -> bool {
     answer_texts(msg).any(|text| text.contains("```mermaid") || text.contains("~~~mermaid"))
 }
 
+/// How Markdown links look in Armada: bold primary text with a yellow accent underline.
+fn link_look(k: &Kit) -> (rune::Span, rune::LinkPaint) {
+    let accent = crate::theme::accent(k.dark);
+    let resting = rune::Span::new(0, 0)
+        .color(k.c.text_base)
+        .weight(600.0)
+        .underline(accent.underline);
+    let hover = rune::LinkPaint::new()
+        .color(k.c.text_base)
+        .underline(accent.underline_hover);
+    (resting, hover)
+}
+
 /// Answer text. The images it shows (`![…](path)`) are files armadad sends; pressing one
 /// opens it. Web images aren't loaded, so they show their alt text. Inline code naming a
 /// file that exists (`src/main.rs:42`, as Claude Code cites code) is a link to it.
 pub(crate) fn answer(src: &str, streaming: bool, reply: &Reply, k: &Kit) -> El {
     let workspace = reply.workspace.clone();
     let style = diagrams::markdown_style(k, reply.room);
+    let look = link_look(k);
     let mut md = Markdown::new(src)
         .style(style.clone())
         .on_link_tx(open_link)
-        .code_link(k.role_color(rune_kit::TextRole::Link), move |code| {
+        .link_style(move |_| Some(look.clone()))
+        .code_link(k.c.text_base, move |code| {
             names_file(workspace.as_deref(), code).then(|| code.to_owned())
         });
     if src.contains("![") {
@@ -297,12 +312,17 @@ pub(crate) fn answer(src: &str, streaming: bool, reply: &Reply, k: &Kit) -> El {
 }
 
 fn muted_markdown(src: &str, k: &Kit) -> El {
+    let accent = crate::theme::accent(k.dark);
+    let look = link_look(k);
     Markdown::new(src)
         .style(
             MarkdownStyle::from_kit(k)
                 .text(k.c.text_weak)
-                .body_font(k.ty.ui),
+                .body_font(k.ty.ui)
+                .link(k.c.text_base)
+                .link_underline(accent.underline),
         )
+        .link_style(move |_| Some(look.clone()))
         .on_link_tx(open_link)
         .selectable(true)
         .build(k)

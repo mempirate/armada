@@ -41,8 +41,18 @@ use rune_kit::{
 };
 use theme::{glyph, harness_avatar, kit, provider_icon};
 
+/// Figtree (variable, upright and italic), then the opencode theme's Inter and IBM Plex Mono.
+const UI_FONTS: &[&[u8]] = &[
+    include_bytes!("../assets/fonts/Figtree.ttf"),
+    include_bytes!("../assets/fonts/Figtree-Italic.ttf"),
+    rune_theme_opencode::FONTS[0],
+    rune_theme_opencode::FONTS[1],
+    rune_theme_opencode::FONTS[2],
+];
+
+/// (sans, mono). Inter covers what Figtree lacks, such as Greek and Cyrillic.
 const UI_FAMILIES: (&str, &str) = (
-    rune_theme_opencode::FAMILIES.0,
+    "Figtree, Inter",
     "Berkeley Mono, BerkeleyMono Nerd Font, IBM Plex Mono, ui-monospace",
 );
 
@@ -3932,7 +3942,7 @@ fn build_app() -> App<AppState> {
 
     // Scenes start from the demo data; `demo` alone shows it as is.
     let spec = AppSpec {
-        fonts: rune_theme_opencode::FONTS,
+        fonts: UI_FONTS,
         families: UI_FAMILIES,
         scenes: &[
             ("demo", |s: &mut AppState| *s = demo::state()),
@@ -5618,6 +5628,79 @@ mod tests {
             .collect();
         assert_eq!(opened, [workspace.join("src/notes.md")]);
         std::fs::remove_dir_all(&workspace).unwrap();
+    }
+
+    #[test]
+    fn links_render_in_primary_ink_with_yellow_accent_underline() {
+        let close = |a: [f32; 4], b: [f32; 4]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 0.02);
+        let has_underline = |rt: &Runtime<AppState>, rect: [f32; 4], color: rune::Color| {
+            let want = color.premul_srgb(1.0);
+            rt.instances.iter().any(|i| {
+                i.params[1] == rune::render::KIND_RECT
+                    && i.rect[3] >= 0.5
+                    && i.rect[3] <= 4.5
+                    && i.rect[2] > 10.0
+                    && i.rect[0] + i.rect[2] > rect[0] - 4.0
+                    && i.rect[0] < rect[0] + rect[2] + 4.0
+                    && i.rect[1] >= rect[1]
+                    && i.rect[1] <= rect[1] + rect[3] + 8.0
+                    && close(i.fill, want)
+            })
+        };
+        let glyph_count = |rt: &Runtime<AppState>, rect: [f32; 4], color: rune::Color| {
+            let want = color.premul_srgb(1.0);
+            rt.instances
+                .iter()
+                .filter(|i| {
+                    i.params[1] == rune::render::KIND_GLYPH
+                        && i.rect[0] + i.rect[2] * 0.5 >= rect[0] - 4.0
+                        && i.rect[0] + i.rect[2] * 0.5 <= rect[0] + rect[2] + 4.0
+                        && i.rect[1] + i.rect[3] * 0.5 >= rect[1] - 4.0
+                        && i.rect[1] + i.rect[3] * 0.5 <= rect[1] + rect[3] + 4.0
+                        && close(i.fill, want)
+                })
+                .count()
+        };
+
+        let mut rt = headless();
+        rt.state.threads[0].messages = vec![ChatMessage::new(
+            "styled-link".into(),
+            MessageRole::Assistant,
+            "Read [the docs](https://example.com/docs) first.".into(),
+        )];
+        redraw(&mut rt);
+
+        let k = theme::kit(false);
+        let accent = theme::accent(false);
+        let link = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.role == "link" && e.text.as_deref() == Some("the docs"))
+            .expect("link rendered");
+        // `rt.instances` are in physical pixels (`scale = 2.0`), while `link.rect` is in points.
+        let px_rect = link.rect.map(|v| v * 2.0);
+
+        assert!(
+            glyph_count(&rt, px_rect, k.c.text_base) > 0,
+            "link text uses primary ink"
+        );
+        assert_eq!(
+            glyph_count(&rt, px_rect, k.c.text_accent),
+            0,
+            "link text is not blue"
+        );
+        assert!(
+            has_underline(&rt, px_rect, accent.underline),
+            "resting link has yellow accent underline"
+        );
+
+        let [x, y, w, h] = link.rect;
+        rt.pointer_move(x + w / 2.0, y + h / 2.0);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            has_underline(&rt, px_rect, accent.underline_hover),
+            "hovered link switches to hover yellow underline"
+        );
     }
 
     #[test]
