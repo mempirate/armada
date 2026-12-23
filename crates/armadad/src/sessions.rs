@@ -412,6 +412,8 @@ mod tests {
             steers: Default::default(),
             parent: None,
             context_tokens: None,
+            used: armada_proto::CallUse::default(),
+            calls: 0,
         };
         registry.threads.insert(
             "t".into(),

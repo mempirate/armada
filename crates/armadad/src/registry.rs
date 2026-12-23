@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
-use armada_proto::{Attachment, EffortLevel, HarnessKind};
+use armada_proto::{Attachment, CallUse, EffortLevel, HarnessKind};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,6 +63,16 @@ pub(crate) struct ThreadEntry {
     /// [`armada_proto::ThreadSnapshot::context_tokens`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) context_tokens: Option<u64>,
+    /// What all of the thread's model calls used, and how many they were (see
+    /// [`armada_proto::ContextReport::total`]).
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub(crate) used: CallUse,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub(crate) calls: u64,
+}
+
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,6 +195,8 @@ mod tests {
                 steers: BTreeMap::from([(2, "Also check the docs".into())]),
                 parent: Some("t0".into()),
                 context_tokens: Some(84_000),
+                used: CallUse::default(),
+                calls: 0,
             },
         );
         crate::write_atomic(&path, &serde_json::to_vec(&registry).unwrap()).unwrap();

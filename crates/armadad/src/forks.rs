@@ -201,7 +201,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
-    use armada_proto::new_id;
+    use armada_proto::{ContextKind, new_id};
     use nanocode::claude::transport::{
         HttpError, HttpFuture, HttpRequest, HttpResponse, HttpTransport,
     };
@@ -216,7 +216,9 @@ mod tests {
     };
     use nanocode_http::types::{HeaderMap, StatusCode};
 
+    use crate::context::Requests;
     use crate::extract::AnyExtract;
+    use crate::parts::{TurnEvent, decode_event};
 
     struct FakeClaude(AtomicUsize);
     impl HttpTransport for FakeClaude {
@@ -300,6 +302,7 @@ mod tests {
     async fn test_runtime(
         dir: &std::path::Path,
         gate_store: gates::SharedGates,
+        requests: Requests,
     ) -> (
         Nanocode,
         nanocode::durability::SessionStore,
@@ -308,7 +311,8 @@ mod tests {
         let (store, logs) = gates::gate_sessions(gate_store, AnyExtract::shared());
         let store = nanocode::session_store(store).unwrap();
         let claude = ClaudeClient::with_api_key("https://example.invalid/v1/messages", "sk-test")
-            .with_transport(FakeClaude(AtomicUsize::new(0)));
+            .with_transport(FakeClaude(AtomicUsize::new(0)))
+            .with_http_layer(requests);
         let openai = OpenAi::builder(OpenAiAuth::api_key("sk-test"))
             .api_base_url("https://example.invalid/v1")
             .transport(ResponsesTransport::Https)
@@ -331,6 +335,58 @@ mod tests {
     }
 
     #[test]
+    fn claudes_requests_are_weighed_for_the_call_that_sent_them() {
+        let exec = nanocode_executor::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        exec.block_on(async {
+            let dir = std::env::temp_dir().join(format!("armada-weigh-test-{}", new_id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let gate_store = gates::home_gates(&dir).await.unwrap();
+            let requests = Requests::default();
+            let (rt, _store, _logs) = test_runtime(&dir, gate_store, requests.clone()).await;
+            let (agent, mut events) = rt
+                .spawn()
+                .backend::<Claude>()
+                .model(ClaudeModel::Sonnet55)
+                .build()
+                .await
+                .unwrap();
+            let turn = agent.prompt(PromptRequest::new("hello")).await.unwrap();
+            turn.result().await.unwrap();
+            let (call, response) = loop {
+                let event = events.recv().await.expect("the call's event");
+                if let Some(TurnEvent::Call { call, response }) =
+                    decode_event(&event, &mut Default::default())
+                {
+                    break (call, response.expect("the response's id"));
+                }
+            };
+            let mut weights = None;
+            for _ in 0..200 {
+                weights = requests.take(&response);
+                if weights.is_some() {
+                    break;
+                }
+                nanocode_executor::sleep(Duration::from_millis(10)).await;
+            }
+            let parts = weights.expect("the request's weights").scaled(call);
+            let kinds: Vec<_> = parts.iter().map(|part| part.kind).collect();
+            for kind in [
+                ContextKind::System,
+                ContextKind::Tools,
+                ContextKind::Prompts,
+            ] {
+                assert!(kinds.contains(&kind), "{kinds:?}");
+            }
+            assert_eq!(parts.iter().map(|p| p.tokens).sum::<u64>(), 12);
+            rt.shutdown().await.unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
     fn forks_persist_directly_and_unstarted_forks_reopen_from_checkpoint() {
         let exec = nanocode_executor::Builder::new_current_thread()
             .enable_all()
@@ -346,7 +402,8 @@ mod tests {
                 let gate_store = gates::home_gates(&dir).await.unwrap();
 
                 // 1) A forked agent stores its own turns directly without close+resume.
-                let (rt, store, logs) = test_runtime(&dir, Arc::clone(&gate_store)).await;
+                let (rt, store, logs) =
+                    test_runtime(&dir, Arc::clone(&gate_store), Requests::default()).await;
                 let (parent, _ev) = if is_claude {
                     rt.spawn()
                         .backend::<Claude>()
@@ -396,7 +453,8 @@ mod tests {
                 rt.shutdown().await.unwrap();
                 drop((rt, store, logs));
 
-                let (rt2, store2, _logs2) = test_runtime(&dir, Arc::clone(&gate_store)).await;
+                let (rt2, store2, _logs2) =
+                    test_runtime(&dir, Arc::clone(&gate_store), Requests::default()).await;
                 let listed = store2.list().await.unwrap();
                 assert!(listed.iter().any(|s| s.record.session_id == fork_id));
                 assert!(!listed.iter().any(|s| s.record.session_id == unstarted_id));
@@ -425,7 +483,8 @@ mod tests {
                 drop((rt2, store2));
 
                 // After that turn, the resumed unstarted fork is stored and opens normally.
-                let (rt3, store3, _logs3) = test_runtime(&dir, Arc::clone(&gate_store)).await;
+                let (rt3, store3, _logs3) =
+                    test_runtime(&dir, Arc::clone(&gate_store), Requests::default()).await;
                 assert!(
                     store3
                         .list()

@@ -431,6 +431,82 @@ pub struct TokenUse {
     pub output: u64,
 }
 
+/// The tokens one model call read and wrote, or several added up.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallUse {
+    /// Everything it read, whether from the provider's cache or not.
+    pub input: u64,
+    /// How much of `input` came from the cache.
+    pub cached: u64,
+    /// How much of `input` was put in the cache for the next calls.
+    pub written: u64,
+    pub output: u64,
+}
+
+impl std::ops::AddAssign for CallUse {
+    fn add_assign(&mut self, call: Self) {
+        self.input += call.input;
+        self.cached += call.cached;
+        self.written += call.written;
+        self.output += call.output;
+    }
+}
+
+/// What a part of a thread's context is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextKind {
+    /// What the harness and Armada tell the agent.
+    System,
+    /// `AGENTS.md`, the user's own and the project's.
+    Instructions,
+    /// The definitions of the tools it can call.
+    Tools,
+    /// The same for tools of MCP servers.
+    Mcp,
+    /// What a compaction left of the conversation before it.
+    Summary,
+    Prompts,
+    /// What the agent wrote: text, thoughts and tool calls.
+    Replies,
+    ToolResults,
+    /// The `SKILL.md` files it read.
+    Skills,
+}
+
+/// A part of a thread's context. Its tokens are an estimate: providers only count the whole.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextPart {
+    pub kind: ContextKind,
+    pub tokens: u64,
+    /// What it's made of, largest first.
+    pub items: Vec<ContextItem>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextItem {
+    pub name: String,
+    pub tokens: u64,
+}
+
+/// What a thread's context holds, and what the provider's cache served of it. It has names and
+/// sizes only, never what the context says.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextReport {
+    /// As of the latest model call, in the order of [`ContextKind`], adding up to
+    /// [`ThreadSnapshot::context_tokens`]. Empty when armadad can't tell: not with this
+    /// harness, or not until the next call.
+    pub parts: Vec<ContextPart>,
+    /// The latest calls, oldest first, at most [`MAX_REPORTED_CALLS`] and since armadad
+    /// started. Empty when the harness doesn't say what its calls used.
+    pub calls: Vec<CallUse>,
+    /// All of the thread's calls so far, and how many they were.
+    pub total: CallUse,
+    pub total_calls: u64,
+}
+
+pub const MAX_REPORTED_CALLS: usize = 200;
+
 impl TokenUse {
     /// New input and output, without what came from the cache.
     pub const fn used(&self) -> u64 {
@@ -847,6 +923,11 @@ pub enum ClientRequest {
         thread_id: String,
         source: ImageSource,
     },
+    /// Asks what fills the thread's context. The answer is a `ContextInspected` for this
+    /// client alone.
+    InspectContext {
+        thread_id: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -946,6 +1027,11 @@ pub enum ServerEvent {
         data: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+    },
+    /// The answer to `InspectContext`.
+    ContextInspected {
+        thread_id: String,
+        report: ContextReport,
     },
     Error {
         thread_id: Option<String>,

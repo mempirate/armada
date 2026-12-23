@@ -4,7 +4,8 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 
 use armada_proto::{
-    ChatMessage, HarnessKind, MessagePart, MessageRole, ServerEvent, ToolKind, ToolPart, ToolState,
+    CallUse, ChatMessage, HarnessKind, MessagePart, MessageRole, ServerEvent, ToolKind, ToolPart,
+    ToolState,
 };
 use nanocode::agent::events::{
     AgentEvent, AgentEventData, AgentEventKind, AssistantMessage, RunEvent, ToolCall, ToolStatus,
@@ -42,8 +43,13 @@ pub(crate) enum TurnEvent {
         output: Option<String>,
     },
     Error(String),
-    /// How many tokens the context holds as of a model call: its input and output.
+    /// How many tokens the context holds, from a harness that tells no more than that.
     Context(u64),
+    /// A model call ended: what it used, and the id of its response.
+    Call {
+        call: CallUse,
+        response: Option<String>,
+    },
     /// The agent read the steer with this id: its prompt belongs in the transcript here.
     Steered(String),
     /// Work in the background finished, and the agent was told of it here.
@@ -54,6 +60,8 @@ pub(crate) enum TurnEvent {
 /// counts cached input too: Nanocode adds Claude's cache reads and writes back in.
 #[derive(Deserialize)]
 struct ModelCallPayload {
+    #[serde(default)]
+    response_id: Option<String>,
     usage: Option<ModelCallUsage>,
 }
 
@@ -62,7 +70,17 @@ struct ModelCallUsage {
     #[serde(default)]
     input_tokens: u64,
     #[serde(default)]
+    input_tokens_details: Option<ModelCallCache>,
+    #[serde(default)]
     output_tokens: u64,
+}
+
+#[derive(Default, Deserialize)]
+struct ModelCallCache {
+    #[serde(default)]
+    cached_tokens: u64,
+    #[serde(default)]
+    cache_write_tokens: u64,
 }
 
 /// A `tool.result` payload, decoded leniently because backends differ: Claude sends
@@ -152,9 +170,17 @@ pub(crate) fn decode_event(
             })
         }
         AgentEventKind::ModelCallCompleted => {
-            let usage = event.decode_payload::<ModelCallPayload>().ok()?.usage?;
-            let tokens = usage.input_tokens + usage.output_tokens;
-            (tokens > 0).then_some(TurnEvent::Context(tokens))
+            let payload = event.decode_payload::<ModelCallPayload>().ok()?;
+            let usage = payload.usage?;
+            let cache = usage.input_tokens_details.unwrap_or_default();
+            let call = CallUse {
+                input: usage.input_tokens,
+                cached: cache.cached_tokens,
+                written: cache.cache_write_tokens,
+                output: usage.output_tokens,
+            };
+            let response = payload.response_id;
+            (call.input + call.output > 0).then_some(TurnEvent::Call { call, response })
         }
         AgentEventKind::RunSteered => match event.data().ok()? {
             AgentEventData::Run(RunEvent::Steered(steered)) => {
@@ -181,7 +207,7 @@ pub(crate) fn apply_event(
     let (thread_id, message_id) = (thread_id.to_owned(), msg.id.clone());
     let index = match event {
         // The thread keeps the context size, not the message (see `DaemonState`).
-        TurnEvent::Context(_) => return None,
+        TurnEvent::Context(_) | TurnEvent::Call { .. } => return None,
         // The daemon moves a read steer (or a notice) into the transcript itself.
         TurnEvent::Steered(_) | TurnEvent::Background(_) => return None,
         TurnEvent::Text(text) => {
@@ -1072,7 +1098,15 @@ mod tests {
         });
         assert!(matches!(
             decode_event(&call(usage), &mut streamed),
-            Some(TurnEvent::Context(42_200))
+            Some(TurnEvent::Call {
+                call: CallUse {
+                    input: 41_000,
+                    cached: 40_000,
+                    written: 500,
+                    output: 1_200,
+                },
+                ..
+            })
         ));
         assert!(decode_event(&call(Value::Null), &mut streamed).is_none());
     }

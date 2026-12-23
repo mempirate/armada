@@ -3,13 +3,13 @@
 //! The live app starts empty and shows only what armadad sends.
 
 use armada_proto::{
-    ChatMessage, EffortLevel, HarnessKind, MessagePart, MessageRole, ModelEntry, QueuedPrompt,
-    SkillSummary, Subagent, SubagentState, ThreadRef, ThreadSnapshot, ThreadStatus, TokenUse,
-    ToolKind, ToolPart, ToolState, UsageGroup, UsageLimits, UsageWindow, WorkspaceSummary,
-    unix_now,
+    CallUse, ChatMessage, ContextItem, ContextKind, ContextPart, ContextReport, EffortLevel,
+    HarnessKind, MessagePart, MessageRole, ModelEntry, QueuedPrompt, SkillSummary, Subagent,
+    SubagentState, ThreadRef, ThreadSnapshot, ThreadStatus, TokenUse, ToolKind, ToolPart,
+    ToolState, UsageGroup, UsageLimits, UsageWindow, WorkspaceSummary, unix_now,
 };
 
-use crate::{AppState, ConnectionState};
+use crate::{ActiveOverlay, AppState, ConnectionState};
 
 pub(crate) const WORKSPACE: &str = "/src/armada";
 /// A second workspace, with a thread of its own.
@@ -598,6 +598,87 @@ pub(crate) fn with_approval(s: &mut AppState) {
     let thread = &mut s.threads[0];
     thread.messages.extend([prompt, reply]);
     thread.status = ThreadStatus::Busy;
+}
+
+/// The `context` scenes: the inspector on a thread that was compacted once.
+pub(crate) fn with_context(s: &mut AppState) {
+    *s = state();
+    let part = |kind, items: &[(&str, u64)]| ContextPart {
+        kind,
+        tokens: items.iter().map(|(_, tokens)| tokens).sum(),
+        items: items
+            .iter()
+            .map(|&(name, tokens)| ContextItem {
+                name: name.into(),
+                tokens,
+            })
+            .collect(),
+    };
+    let parts = vec![
+        part(
+            ContextKind::System,
+            &[("Harness", 1_900), ("Armada", 640), ("Environment", 410)],
+        ),
+        part(ContextKind::Instructions, &[("AGENTS.md", 1_150)]),
+        part(
+            ContextKind::Tools,
+            &[
+                ("Bash", 1_100),
+                ("spawn_agent", 900),
+                ("Read", 520),
+                ("Edit", 260),
+            ],
+        ),
+        part(ContextKind::Prompts, &[("Images", 1_500), ("Text", 900)]),
+        part(
+            ContextKind::Replies,
+            &[
+                ("Thinking", 9_800),
+                ("Tool calls", 7_400),
+                ("Text", 3_100),
+                ("Latest reply", 600),
+            ],
+        ),
+        part(
+            ContextKind::ToolResults,
+            &[("Bash", 41_000), ("Read", 17_500), ("WebFetch", 3_300)],
+        ),
+        part(ContextKind::Skills, &[("rune-ui", 2_100)]),
+    ];
+    let thread = &mut s.threads[0];
+    thread.context_tokens = Some(parts.iter().map(|part| part.tokens).sum());
+    let calls: Vec<_> = (0..46_u64)
+        .map(|n| {
+            // It starts over after a compaction.
+            let at = if n < 26 { n } else { n - 24 };
+            let input = 14_000 + at * 3_600;
+            let new = if n % 26 == 0 {
+                input
+            } else {
+                2_600 + n % 5 * 700
+            };
+            CallUse {
+                input,
+                cached: input - new,
+                written: new - new / 5,
+                output: 700,
+            }
+        })
+        .collect();
+    let mut total = CallUse::default();
+    for call in &calls {
+        total += *call;
+    }
+    s.overlay = ActiveOverlay::Context {
+        thread_id: s.threads[0].id.clone(),
+        report: Some(ContextReport {
+            parts,
+            total_calls: calls.len() as u64,
+            calls,
+            total,
+        }),
+        open: Some(ContextKind::ToolResults),
+    };
 }
 
 /// The `working` scenes: threads at work, waiting for approval, with a new reply, and at rest.

@@ -2,7 +2,9 @@
 
 use std::cmp::Reverse;
 
-use armada_proto::{EffortLevel, HarnessKind, ModelEntry, WorkspaceSummary};
+use armada_proto::{
+    ContextKind, ContextReport, EffortLevel, HarnessKind, ModelEntry, WorkspaceSummary,
+};
 use rune::{El, Icon, Key, KeyEvent, TextEdit, Tx, col, el, icon, row, text};
 use rune_kit::list_nav::{NavAction, NavPolicy, NavStep};
 use rune_kit::{Dialog, Keybind, Kit, PopupItem, PopupList, TextInput};
@@ -115,6 +117,13 @@ pub enum ActiveOverlay {
     Diagram {
         source: String,
     },
+    /// The context inspector: armadad's report on a thread, once it's here, and the part
+    /// opened.
+    Context {
+        thread_id: String,
+        report: Option<ContextReport>,
+        open: Option<ContextKind>,
+    },
 }
 
 impl ActiveOverlay {
@@ -136,7 +145,7 @@ pub struct CommandDef {
     pub shortcut: &'static [&'static str],
 }
 
-pub const COMMANDS: [CommandDef; 7] = [
+pub const COMMANDS: [CommandDef; 8] = [
     CommandDef {
         id: "model",
         slash: "/model",
@@ -163,6 +172,13 @@ pub const COMMANDS: [CommandDef; 7] = [
         slash: "/compact",
         title: "Compact conversation",
         description: "Summarize what the agent remembers to free up its context",
+        shortcut: &[],
+    },
+    CommandDef {
+        id: "context",
+        slash: "/context",
+        title: "Inspect context",
+        description: "See what fills the context and what came from the cache",
         shortcut: &[],
     },
     CommandDef {
@@ -242,16 +258,20 @@ pub fn filtered_threads(s: &AppState, query: &str) -> Vec<(usize, Vec<usize>)> {
 }
 
 pub fn filtered_commands(query: &str) -> Vec<(CommandDef, Vec<usize>)> {
-    let q = query_chars(query.trim().trim_start_matches('/'));
+    let typed = query.trim().trim_start_matches('/').to_lowercase();
+    let q = query_chars(&typed);
     rank(COMMANDS.iter().copied(), &q, |cmd| {
-        first_field(
+        let (score, positions) = first_field(
             &q,
             &[
                 (cmd.title, 8, true),
                 (cmd.slash, 4, false),
                 (cmd.description, 0, false),
             ],
-        )
+        )?;
+        // The start of its own name beats a word in another's description.
+        let named = cmd.slash[1..].starts_with(&typed);
+        Some((if named { score + 1_000 } else { score }, positions))
     })
 }
 
@@ -751,6 +771,7 @@ impl AppState {
                 self.close_overlay(tx);
             }
             "compact" => self.open_compact_menu(tx),
+            "context" => self.open_context(tx),
             "rename" => {
                 self.close_overlay(tx);
                 let id = self.selected_thread.clone();

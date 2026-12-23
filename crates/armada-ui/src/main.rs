@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod accent;
+mod context;
 mod demo;
 mod diagrams;
 mod fuzzy;
@@ -1503,7 +1504,11 @@ impl AppState {
                 }
                 true
             }
+            ServerEvent::ContextInspected { thread_id, report } => {
+                self.context_inspected(&thread_id, report)
+            }
             ServerEvent::ContextUpdated { thread_id, tokens } => {
+                self.refresh_context(&thread_id);
                 let shown = self.current_thread().is_some_and(|t| t.id == thread_id);
                 match self.thread_mut(&thread_id) {
                     Some(thread) if thread.context_tokens != Some(tokens) => {
@@ -2984,11 +2989,11 @@ fn context_ring(thread: Option<&ThreadSnapshot>, draft: &str, window: usize, k: 
         format_tokens(used_tokens),
         format_tokens(max_tokens),
     );
-    row()
+    k.interactive(row().size(28.0, 28.0).center())
         .key("context-usage")
-        .size(28.0, 28.0)
-        .center()
+        .radius(k.radius.sm)
         .help(usage_label.clone())
+        .on_press(|s: &mut AppState, tx: &mut Tx| s.open_context(tx))
         .child(
             ProgressCircle::new(display_ratio)
                 .size(18.0)
@@ -3830,6 +3835,7 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     mentions::build_list(s, k, &mut layer);
     build_overlays(s, k, &mut layer);
     diagrams::build_viewer(s, cx, k, &mut layer);
+    context::build_inspector(s, k, &mut layer);
     if let Some(notice) = &s.last_notice {
         let toast = match notice.strip_prefix("Error: ") {
             Some(message) => Toast::new("notice", "Error").description(message),
@@ -4080,6 +4086,11 @@ fn build_app() -> App<AppState> {
                     active: 0,
                 };
             }),
+            ("context", demo::with_context),
+            ("context-dark", |s: &mut AppState| {
+                demo::with_context(s);
+                s.dark = true;
+            }),
             ("commands", |s: &mut AppState| {
                 *s = demo::state();
                 s.overlay = ActiveOverlay::command_menu(CommandMenuMode::Root, 0);
@@ -4270,6 +4281,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use armada_proto::ContextReport;
     use armada_proto::{MessagePart, QueuedPrompt};
     use rune::{Env, Key, Mods, Runtime};
 
@@ -6207,6 +6219,83 @@ mod tests {
         rt.find("command-menu-input").expect("the menu shows");
         press(&mut rt, Key::Down);
         assert_eq!(rt.state.shown_accent(), AccentColor::default());
+    }
+
+    #[test]
+    fn the_context_inspector_asks_shows_and_follows_the_thread() {
+        let mut rt = headless();
+        let reads = |rt: &Runtime<AppState>, needle: &str| {
+            let shown = texts_in(rt, "context-inspector");
+            shown.iter().any(|text| text.contains(needle))
+        };
+        demo::with_context(&mut rt.state);
+        let ActiveOverlay::Context {
+            thread_id,
+            report: Some(report),
+            ..
+        } = std::mem::replace(&mut rt.state.overlay, ActiveOverlay::None)
+        else {
+            panic!("the scene shows a report");
+        };
+        let rx = connect(&mut rt);
+        redraw(&mut rt);
+        let asked = |rx: &mpsc::Receiver<ClientRequest>| {
+            let wanted = ClientRequest::InspectContext {
+                thread_id: thread_id.clone(),
+            };
+            rx.try_iter().filter(|req| *req == wanted).count()
+        };
+
+        for cmd in palette::COMMANDS {
+            let found = palette::filtered_commands(cmd.slash);
+            assert_eq!(found[0].0.id, cmd.id, "its own name finds it first");
+        }
+        click(&mut rt, "composer-input");
+        type_text(&mut rt, "/");
+        type_text(&mut rt, "context");
+        press(&mut rt, Key::Enter);
+        assert_eq!(asked(&rx), 1);
+        assert!(reads(&rt, "Asking armadad"));
+        let answer = |report: &ContextReport| ServerEvent::ContextInspected {
+            thread_id: thread_id.clone(),
+            report: report.clone(),
+        };
+        assert!(rt.state.apply_server_event(answer(&report)));
+        redraw(&mut rt);
+        assert!(reads(&rt, "Tool results") && reads(&rt, "~61.8k"));
+        assert!(reads(&rt, "92% of input") && reads(&rt, "46 model calls"));
+
+        // A part opens to what it's made of; one skill still tells its name.
+        for (part, item) in [("ToolResults", "WebFetch"), ("Skills", "rune-ui")] {
+            assert!(!reads(&rt, item));
+            click_in(&mut rt, &format!("context-{part}"), "line");
+            assert!(reads(&rt, item), "{part}");
+        }
+
+        // It keeps up with the thread, but not with others.
+        let updated = |thread_id: &str| ServerEvent::ContextUpdated {
+            thread_id: thread_id.into(),
+            tokens: 95_000,
+        };
+        rt.state.apply_server_event(updated("thread-2"));
+        assert_eq!(asked(&rx), 0);
+        rt.state.apply_server_event(updated(&thread_id));
+        assert_eq!(asked(&rx), 1);
+
+        // Without a split it says why.
+        rt.state
+            .apply_server_event(answer(&ContextReport::default()));
+        redraw(&mut rt);
+        assert!(reads(&rt, "after the thread") && !reads(&rt, "Tool results"));
+
+        press(&mut rt, Key::Escape);
+        assert!(matches!(rt.state.overlay, ActiveOverlay::None));
+        assert!(!rt.state.apply_server_event(answer(&report)), "closed");
+        for _ in 0..60 {
+            rt.frame(1.0 / 60.0);
+        }
+        click(&mut rt, "context-usage");
+        assert!(matches!(rt.state.overlay, ActiveOverlay::Context { .. }));
     }
 
     #[test]

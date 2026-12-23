@@ -26,6 +26,8 @@
   - [x] e edits, f forks, r rolls back to the message under the cursor
   - [x] Go back to turns from before an armadad restart (needs per-turn checkpoints on disk)
 - [x] Stop hardcoding context window
+- [x] Inspect context (`/context`, or click the context ring): what fills it, and cache hits per model call
+  - [ ] What Codex's context is made of (its totals and cache hits work)
 - [x] Duplicated skill discovery: the daemon's discover_skills and the UI's discover_local_skills contain the same code.
 - [x] Two model lists: the UI shows default_model_catalog() until the daemon's list arrives. The Antigravity entries (Gemini 3 and 2.5) are the outdated placeholders the plan says to replace.
 - [x] A running turn shows its messages between its steps (tool calls and thinking); once it ends, only the answer

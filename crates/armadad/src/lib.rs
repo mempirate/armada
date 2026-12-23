@@ -31,6 +31,7 @@ use agents::{
     SessionChange, SteerCommand, Target, TaskUpdate, TurnJob, close_agent, surface_instructions,
 };
 use clients::{Client, ClientId, Clients, spawn_client_io};
+use context::ContextLog;
 use files::FileIndex;
 use forks::{ForkStore, Keep};
 use mcp::ThreadServer;
@@ -47,6 +48,7 @@ mod agy;
 mod antigravity;
 mod attachments;
 mod clients;
+mod context;
 mod extract;
 mod files;
 mod forks;
@@ -314,6 +316,7 @@ struct ThreadRecord {
     /// The running task's session was compacted: how much of its transcript the thread's
     /// messages cover once the task ends (see [`TaskUpdate::Covered`]).
     covered: Option<usize>,
+    context: ContextLog,
 }
 
 impl ThreadRecord {
@@ -334,6 +337,7 @@ impl ThreadRecord {
             restored_steers: None,
             history_pending: false,
             covered: None,
+            context: ContextLog::default(),
         }
     }
 
@@ -425,6 +429,8 @@ impl ThreadRecord {
             steers: self.steer_prompts(),
             parent: self.snapshot.parent.clone(),
             context_tokens: self.snapshot.context_tokens,
+            used: self.context.total,
+            calls: self.context.total_calls,
         }
     }
 
@@ -473,6 +479,7 @@ impl ThreadRecord {
         self.forget_turns();
         self.snapshot.nanocode_session_id = None;
         self.snapshot.context_tokens = None;
+        self.context.changed();
         self.snapshot.subagents.clear();
         let mut left = std::mem::take(&mut self.sessions);
         self.dropped.extend(left.iter().cloned());
@@ -738,6 +745,8 @@ struct Backend {
     antigravity: Option<Antigravity>,
     /// Whether to fetch subscription usage limits from the providers.
     fetch_usage: bool,
+    /// Where the runtimes weigh Claude's requests.
+    requests: context::Requests,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -758,6 +767,7 @@ struct DaemonState {
     catalog: Option<SessionCatalog>,
     antigravity: Option<Antigravity>,
     fetch_usage: bool,
+    requests: context::Requests,
     /// The usage limits last fetched, by harness.
     usage: BTreeMap<&'static str, UsageLimits>,
     usage_fetches: HashMap<HarnessKind, Fetch>,
@@ -803,6 +813,7 @@ impl DaemonState {
             catalog: backend.catalog,
             antigravity: backend.antigravity,
             fetch_usage: backend.fetch_usage,
+            requests: backend.requests,
             usage: BTreeMap::new(),
             usage_fetches: HashMap::new(),
             registry,
@@ -1522,6 +1533,14 @@ impl DaemonState {
                 };
                 self.clients.send(client, &answer);
             }
+            ClientRequest::InspectContext { thread_id } => {
+                let Some(idx) = self.thread_index(&thread_id) else {
+                    return self.reply_error(client, Some(thread_id), "Thread not found");
+                };
+                let report = self.threads[idx].context.report();
+                let answer = ServerEvent::ContextInspected { thread_id, report };
+                self.clients.send(client, &answer);
+            }
             ClientRequest::ArchiveThreads {
                 thread_ids,
                 archived,
@@ -1967,6 +1986,15 @@ impl DaemonState {
         }
     }
 
+    /// Thread `idx`'s context holds `tokens` now.
+    fn record_context(&mut self, idx: usize, tokens: u64) {
+        let snap = &mut self.threads[idx].snapshot;
+        snap.context_tokens = Some(tokens);
+        let thread_id = snap.id.clone();
+        self.clients
+            .broadcast(&ServerEvent::ContextUpdated { thread_id, tokens });
+    }
+
     /// Shows how thread `idx`'s compaction went, in the message that stood for it.
     fn compacted(
         &mut self,
@@ -1988,6 +2016,9 @@ impl DaemonState {
             // and the tools.
             let rest = snap.context_tokens.unwrap_or(0).saturating_sub(before);
             snap.context_tokens = Some(rest + after).filter(|&tokens| tokens > 0);
+        }
+        if outcome.is_ok() {
+            self.threads[idx].context.changed();
         }
         self.broadcast_thread(idx);
     }
@@ -2091,6 +2122,7 @@ impl DaemonState {
             Forked::Antigravity(session) => thread.antigravity.replace(session),
         };
         thread.snapshot.context_tokens = None;
+        thread.context.changed();
         thread.snapshot.subagents.clear();
         if let Some(end) = thread.snapshot.messages.iter().position(|m| m.id == upto) {
             thread.truncate_after(end);
@@ -2346,6 +2378,8 @@ impl DaemonState {
                 record.snapshot.archived = entry.archived;
                 record.snapshot.parent.clone_from(&entry.parent);
                 record.snapshot.context_tokens = entry.context_tokens;
+                record.context.total = entry.used;
+                record.context.total_calls = entry.calls;
                 if entry.seen_at.is_some() {
                     record.snapshot.seen_at = entry.seen_at;
                 }
@@ -2792,12 +2826,11 @@ impl DaemonState {
                 // The client dropped it already: this puts it back if it stays.
                 self.broadcast_queue(idx);
             }
-            TaskUpdate::Event(TurnEvent::Context(tokens)) => {
-                let snap = &mut self.threads[idx].snapshot;
-                snap.context_tokens = Some(tokens);
-                let thread_id = snap.id.clone();
-                self.clients
-                    .broadcast(&ServerEvent::ContextUpdated { thread_id, tokens });
+            TaskUpdate::Event(TurnEvent::Context(tokens)) => self.record_context(idx, tokens),
+            TaskUpdate::Event(TurnEvent::Call { call, response }) => {
+                let weights = response.and_then(|id| self.requests.take(&id));
+                self.threads[idx].context.add(call, weights.as_ref());
+                self.record_context(idx, call.input + call.output);
             }
             TaskUpdate::Event(mut event) => {
                 if let TurnEvent::ToolCall(tool) = event {
@@ -2958,6 +2991,7 @@ impl DaemonState {
             )
         {
             thread.forget_turns();
+            thread.context.changed();
         }
         let snap = &mut thread.snapshot;
         if left.is_some() {
@@ -3227,8 +3261,10 @@ pub fn run_daemon(addr: &str, home: PathBuf) -> Result<()> {
                     eprintln!("armadad: listing Nanocode sessions: {err}");
                     Vec::new()
                 });
+                let requests = context::Requests::default();
                 let backend = Backend {
                     attachments: AttachmentStore::new(home.join("attachments")),
+                    requests: requests.clone(),
                     runtimes: Ok(Runtimes::new(
                         gate_store,
                         forks.clone(),
@@ -3237,6 +3273,7 @@ pub fn run_daemon(addr: &str, home: PathBuf) -> Result<()> {
                             drop(subagent_inbox.send(Inbox::Subagent(news)));
                         }),
                         thread_calls,
+                        requests.clone(),
                     )),
                     forks,
                     catalog: Some(catalog),
@@ -3254,6 +3291,7 @@ pub fn run_daemon(addr: &str, home: PathBuf) -> Result<()> {
                     catalog: None,
                     antigravity,
                     fetch_usage: true,
+                    requests: context::Requests::default(),
                 };
                 (backend, Vec::new())
             }
@@ -3351,6 +3389,7 @@ mod tests {
             catalog: None,
             antigravity: None,
             fetch_usage: false,
+            requests: context::Requests::default(),
         };
         let mut state = DaemonState::new(
             backend,
@@ -4176,6 +4215,50 @@ mod tests {
             steering: Steering::default(),
         });
         stopped
+    }
+
+    #[test]
+    fn a_threads_calls_add_up_across_restarts_and_compactions() {
+        let mut state = daemon(Registry::default(), Vec::new());
+        let events = clients::test_client(&mut state.clients, 1);
+        let _stopped = compacting(&mut state);
+        let id = state.threads[0].snapshot.id.clone();
+        let call = armada_proto::CallUse {
+            input: 90_000,
+            cached: 80_000,
+            written: 9_000,
+            output: 1_000,
+        };
+        for _ in 0..2 {
+            let response = None;
+            let event = TurnEvent::Call { call, response };
+            state.handle_task_update(7, TaskUpdate::Event(event));
+        }
+        assert_eq!(state.threads[0].snapshot.context_tokens, Some(91_000));
+        let (bound, outcome) = (None, Ok(None));
+        state.handle_task_update(7, TaskUpdate::CompactFinished { bound, outcome });
+
+        let ask = |state: &mut DaemonState, events: &std::sync::mpsc::Receiver<_>| {
+            while events.try_recv().is_ok() {}
+            let thread_id = id.clone();
+            state.handle_request(1, ClientRequest::InspectContext { thread_id });
+            let line: std::sync::Arc<str> = events.try_recv().unwrap();
+            match serde_json::from_str(&line).unwrap() {
+                ServerEvent::ContextInspected { thread_id, report } if thread_id == id => report,
+                other => panic!("{other:?}"),
+            }
+        };
+        let report = ask(&mut state, &events);
+        assert_eq!((report.total_calls, report.total.cached), (2, 160_000));
+        assert_eq!(report.calls, [call, call]);
+
+        // The totals are saved with the thread; the calls themselves aren't.
+        let claude = model_selection(HarnessKind::Claude, "claude-opus-5-5").unwrap();
+        let mut restarted = daemon(state.registry.clone(), vec![stored("s", claude, 1_000_000)]);
+        let events = clients::test_client(&mut restarted.clients, 1);
+        let report = ask(&mut restarted, &events);
+        assert_eq!((report.total_calls, report.total.cached), (2, 160_000));
+        assert!(report.calls.is_empty() && report.parts.is_empty());
     }
 
     #[test]

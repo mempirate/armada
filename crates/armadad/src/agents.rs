@@ -16,6 +16,7 @@ use nanocode::{
 use nanocode_sync::mpsc::UnboundedReceiver;
 use nanocode_sync::{OnceCell, oneshot};
 
+use crate::context;
 use crate::extract::AnyExtract;
 use crate::forks::ForkStore;
 use crate::models::{effort_from_thinking, thinking_from_effort};
@@ -179,18 +180,22 @@ pub(crate) struct Runtimes {
     instructions: Arc<str>,
     report: SubagentReports,
     threads: threads::Requests,
+    /// The requests Claude's agents send, weighed.
+    requests: context::Requests,
     cells: HashMap<PathBuf, Arc<OnceCell<Nanocode>>>,
 }
 
 impl Runtimes {
     /// Runtimes whose agents keep images they show in `shown`, whose subagents' news go to
-    /// `report`, and whose agents reach other threads through `threads`.
+    /// `report`, whose agents reach other threads through `threads`, and whose requests are
+    /// weighed into `requests`.
     pub(crate) fn new(
         gates: gates::SharedGates,
         forks: ForkStore,
         shown: &Path,
         report: SubagentReports,
         threads: threads::Requests,
+        requests: context::Requests,
     ) -> Self {
         Self {
             gates,
@@ -198,6 +203,7 @@ impl Runtimes {
             instructions: surface_instructions(shown).into(),
             report,
             threads,
+            requests,
             cells: HashMap::new(),
         }
     }
@@ -209,6 +215,7 @@ impl Runtimes {
             instructions: Arc::clone(&self.instructions),
             report: Arc::clone(&self.report),
             threads: Arc::clone(&self.threads),
+            requests: self.requests.clone(),
             workspace: workspace.to_path_buf(),
             cell: Arc::clone(self.cells.entry(workspace.to_path_buf()).or_default()),
         }
@@ -223,6 +230,7 @@ pub(crate) struct RuntimeHandle {
     instructions: Arc<str>,
     report: SubagentReports,
     threads: threads::Requests,
+    requests: context::Requests,
     workspace: PathBuf,
     cell: Arc<OnceCell<Nanocode>>,
 }
@@ -232,8 +240,14 @@ impl RuntimeHandle {
         self.cell
             .get_or_try_init(|| async {
                 let tools = ThreadTools(Arc::clone(&self.threads));
-                let runtime =
-                    build_runtime(&self.workspace, &self.gates, &self.instructions, tools).await?;
+                let runtime = build_runtime(
+                    &self.workspace,
+                    &self.gates,
+                    &self.instructions,
+                    tools,
+                    self.requests.clone(),
+                )
+                .await?;
                 if let Some(mut updates) = runtime.take_subagent_updates() {
                     let report = Arc::clone(&self.report);
                     nanocode_executor::spawn(async move {
@@ -322,6 +336,7 @@ async fn build_runtime(
     gate_store: &gates::SharedGates,
     instructions: &Arc<str>,
     thread_tools: ThreadTools,
+    requests: context::Requests,
 ) -> crate::Result<Nanocode> {
     let (store, logs) = gates::gate_sessions(Arc::clone(gate_store), AnyExtract::shared());
     let store = nanocode::session_store(store)?;
@@ -344,7 +359,7 @@ async fn build_runtime(
                 .direct_subagents(true),
         )
         .claude(
-            ClaudeHarness::from(ClaudeClient::default())
+            ClaudeHarness::from(ClaudeClient::default().with_http_layer(requests))
                 .direct_tools_for(|_| true)
                 .direct_subagents(true),
         )
@@ -900,7 +915,7 @@ impl Feed {
             return Some(TaskUpdate::Event(TurnEvent::Background(told.notices)));
         }
         match decode_event(event, &mut self.streamed_items)? {
-            TurnEvent::Context(_) if *event.request_id != *self.session => None,
+            TurnEvent::Call { .. } if *event.request_id != *self.session => None,
             TurnEvent::Steered(id) => Some(TaskUpdate::Event(match self.completions.remove(&id) {
                 Some(notices) => TurnEvent::Background(notices),
                 None => TurnEvent::Steered(id),
