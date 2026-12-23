@@ -15,10 +15,10 @@ mod transcript;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
-use std::net::TcpStream;
+use std::net::{Shutdown, TcpStream};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::{Arc, LazyLock, mpsc};
+use std::sync::{Arc, LazyLock, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use accent::AccentColor;
@@ -46,20 +46,21 @@ use rune_kit::{
 };
 use theme::{harness_avatar, kit, provider_icon};
 
-/// Figtree (variable, upright and italic), then the opencode theme's Inter and IBM Plex Mono.
+/// Figtree (variable, upright and italic), Paper Mono (regular, medium, bold), then the
+/// opencode theme's Inter and IBM Plex Mono.
 const UI_FONTS: &[&[u8]] = &[
     include_bytes!("../assets/fonts/Figtree.ttf"),
     include_bytes!("../assets/fonts/Figtree-Italic.ttf"),
+    include_bytes!("../assets/fonts/PaperMono-Regular.ttf"),
+    include_bytes!("../assets/fonts/PaperMono-Medium.ttf"),
+    include_bytes!("../assets/fonts/PaperMono-Bold.ttf"),
     rune_theme_opencode::FONTS[0],
     rune_theme_opencode::FONTS[1],
     rune_theme_opencode::FONTS[2],
 ];
 
 /// (sans, mono). Inter covers what Figtree lacks, such as Greek and Cyrillic.
-const UI_FAMILIES: (&str, &str) = (
-    "Figtree, Inter",
-    "Berkeley Mono, BerkeleyMono Nerd Font, IBM Plex Mono, ui-monospace",
-);
+const UI_FAMILIES: (&str, &str) = ("Figtree, Inter", "Paper Mono, IBM Plex Mono, ui-monospace");
 
 fn daemon_addr() -> String {
     std::env::var("ARMADA_ADDR").unwrap_or_else(|_| DEFAULT_DAEMON_ADDR.to_owned())
@@ -105,9 +106,12 @@ impl ConnectionState {
         }
     }
 
-    fn status_help(self, addr: &str) -> String {
+    fn status_help(self, addr: &str, rtt: Option<Duration>) -> String {
         match self {
-            ConnectionState::Connected => format!("Connected to armadad at {addr}"),
+            ConnectionState::Connected => match rtt {
+                Some(rtt) => format!("Connected to armadad at {addr} ({} RTT)", format_rtt(rtt)),
+                None => format!("Connected to armadad at {addr}"),
+            },
             ConnectionState::Connecting => format!("Connecting to armadad at {addr}…"),
             ConnectionState::Reconnecting => {
                 format!("Disconnected from armadad at {addr} (reconnecting…)")
@@ -223,6 +227,7 @@ pub(crate) struct AppState {
     pub(crate) renaming: Option<String>,
     rename_edit: TextEdit,
     pub(crate) connection: ConnectionState,
+    pub(crate) daemon_rtt: Option<Duration>,
     daemon_addr: String,
     last_notice: Option<String>,
     /// When Esc was pressed once while a turn ran: a second press within [`STOP_WINDOW`]
@@ -275,6 +280,7 @@ impl AppState {
             renaming: None,
             rename_edit: TextEdit::new(""),
             connection: ConnectionState::Connecting,
+            daemon_rtt: None,
             daemon_addr: daemon_addr(),
             last_notice: None,
             stop_armed: None,
@@ -1173,6 +1179,16 @@ impl AppState {
         let to = match &ev.key {
             rune::Key::Down => at.saturating_add(1).min(last),
             rune::Key::Up => at.saturating_sub(1),
+            rune::Key::PageUp => {
+                tx.scroll_page("transcript-scroll", -1);
+                tx.live_only();
+                return true;
+            }
+            rune::Key::PageDown => {
+                tx.scroll_page("transcript-scroll", 1);
+                tx.live_only();
+                return true;
+            }
             rune::Key::Text(t) => match t.as_str() {
                 "j" => at.saturating_add(1).min(last),
                 "k" => at.saturating_sub(1),
@@ -1544,6 +1560,7 @@ impl AppState {
             ServerEvent::ContextInspected { thread_id, report } => {
                 self.context_inspected(&thread_id, report)
             }
+            ServerEvent::Pong { .. } => false,
             ServerEvent::ContextUpdated { thread_id, tokens } => {
                 self.refresh_context(&thread_id);
                 let shown = self.current_thread().is_some_and(|t| t.id == thread_id);
@@ -1622,6 +1639,27 @@ impl AppState {
                 true
             }
         }
+    }
+
+    /// Records the latest measured round-trip time to armadad; returns whether the displayed
+    /// label changed so idle windows skip redundant redraws.
+    fn record_rtt(&mut self, rtt: Duration) -> bool {
+        let prev = self.daemon_rtt.map(format_rtt);
+        self.daemon_rtt = Some(rtt);
+        prev != Some(format_rtt(rtt))
+    }
+}
+
+/// Formats a daemon ping round-trip time compactly (`<1ms`, `14ms`, `1.2s`).
+fn format_rtt(rtt: Duration) -> String {
+    if rtt < Duration::from_millis(1) {
+        return "<1ms".to_owned();
+    }
+    let ms = (rtt.as_micros() + 500) / 1000;
+    if ms < 1000 {
+        format!("{ms}ms")
+    } else {
+        format!("{:.1}s", rtt.as_secs_f64())
     }
 }
 
@@ -2294,31 +2332,28 @@ fn sidebar_view(s: &AppState, cx: &Cx<AppState>, k: &Kit) -> El {
                 let changed = line_changes(changes.lines, k).key("changes");
                 changed.a11y_hidden()
             });
-            let sub_text = if (git.is_some() || changed.is_some()) && !preview.is_empty() {
-                format!("· {preview}")
-            } else {
-                preview.clone()
-            };
-            let subtitle = (!sub_text.is_empty()).then(|| {
-                text(sub_text)
-                    .key("subtitle")
-                    .font(k.ty.text_xsmall)
-                    .color(c.text_faint)
-                    .truncate()
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0)
-                    .a11y_hidden()
+            // Under the title, past the avatar.
+            let under = |key| row().key(key).w_full().pl(lead_side + 6.0).center_y();
+            let git_line = (git_el.is_some() || changed.is_some())
+                .then(|| under("git").gap(6.0).children(git_el).children(changed));
+            let subtitle = (!preview.is_empty()).then(|| {
+                under("description").child(
+                    text(preview.clone())
+                        .key("subtitle")
+                        .font(k.ty.text_xsmall)
+                        .color(c.text_faint)
+                        .truncate()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .a11y_hidden(),
+                )
             });
-            let line2 = row()
-                .key("line2")
-                .w_full()
-                .pl(lead_side + 6.0)
-                .gap(4.0)
-                .center_y()
-                .children(git_el)
-                .children(changed)
-                .children(subtitle);
+            let height = if git_line.is_some() && subtitle.is_some() {
+                66.0
+            } else {
+                48.0
+            };
             let delete = (shelf == Shelf::Archived).then(|| {
                 // Deleting is for the archive: elsewhere a row only archives.
                 let close_id = id.clone();
@@ -2350,7 +2385,7 @@ fn sidebar_view(s: &AppState, cx: &Cx<AppState>, k: &Kit) -> El {
                 .label(a11y_name)
                 .description(when.clone().unwrap_or_default())
                 .w_full()
-                .h(k.text_size(48.0))
+                .h(k.text_size(height))
                 .pl(8.0 + depth.min(MAX_INDENT) as f32 * 16.0)
                 .pr(8.0)
                 .center_y()
@@ -2374,7 +2409,8 @@ fn sidebar_view(s: &AppState, cx: &Cx<AppState>, k: &Kit) -> El {
                         .shrink()
                         .min_w(0.0)
                         .child(line1)
-                        .child(line2),
+                        .children(git_line)
+                        .children(subtitle),
                 )
                 .child(hover_actions)
                 .on_press(move |s: &mut AppState| s.select_thread(&select_id))
@@ -2581,14 +2617,17 @@ fn sidebar_view(s: &AppState, cx: &Cx<AppState>, k: &Kit) -> El {
     for section in sections {
         sidebar = sidebar.child(section);
     }
-    let connection = row()
+    let rtt = (s.connection == ConnectionState::Connected)
+        .then_some(s.daemon_rtt)
+        .flatten();
+    let mut connection = row()
         .key("connection-status")
         .w_full()
         .h(28.0)
         .px(8.0)
         .gap(8.0)
         .center_y()
-        .help(s.connection.status_help(&s.daemon_addr))
+        .help(s.connection.status_help(&s.daemon_addr, rtt))
         .child(
             icon(s.connection.icon_glyph(), 14.0)
                 .color(s.connection.icon_color(k))
@@ -2599,9 +2638,18 @@ fn sidebar_view(s: &AppState, cx: &Cx<AppState>, k: &Kit) -> El {
                 .font(k.ty.small)
                 .color(k.c.text_faint)
                 .truncate_fade()
+                .grow(1.0)
                 .shrink()
                 .min_w(0.0),
         );
+    if let Some(rtt) = rtt {
+        connection = connection.child(
+            text(format_rtt(rtt))
+                .key("connection-rtt")
+                .font(k.ty.small)
+                .color(k.c.text_faint),
+        );
+    }
     sidebar = sidebar.footer(
         col()
             .w_full()
@@ -2917,6 +2965,14 @@ fn inspector_view(s: &AppState, k: &Kit) -> El {
     let daemon_badge = Badge::new(s.connection.label())
         .variant(s.connection.badge())
         .build(k);
+    let daemon_status = match (s.connection, s.daemon_rtt) {
+        (ConnectionState::Connected, Some(rtt)) => row()
+            .gap(8.0)
+            .center_y()
+            .child(daemon_badge)
+            .child(text(format_rtt(rtt)).font(k.ty.small).color(k.c.text_faint)),
+        _ => daemon_badge,
+    };
 
     let mut details = DescriptionList::new()
         .key("session-details")
@@ -2924,7 +2980,7 @@ fn inspector_view(s: &AppState, k: &Kit) -> El {
         .layout(DescriptionListLayout::Stacked)
         .control_size(ControlSize::Small)
         .dividers(true)
-        .item_el("Daemon", daemon_badge)
+        .item_el("Daemon", daemon_status)
         .item_mono("Endpoint", s.daemon_addr.clone())
         .item_mono(
             "Workspace",
@@ -3841,7 +3897,7 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                 .on_input_paste(|s: &mut AppState, content, _: &mut Tx| {
                     s.paste_into_composer(content)
                 })
-                .on_key_preview(|s: &mut AppState, ev: &KeyEvent, _: &mut Tx| {
+                .on_key_preview(|s: &mut AppState, ev: &KeyEvent, tx: &mut Tx| {
                     if s.mention_key(ev) {
                         return true;
                     }
@@ -3853,7 +3909,11 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                     if plain && ev.key == rune::Key::Tab && s.queue_prompt() {
                         return true;
                     }
-                    ev.key == rune::Key::Up && plain && s.recall_queued()
+                    if ev.key == rune::Key::Up && plain && s.recall_queued() {
+                        return true;
+                    }
+                    s.current_thread().is_some()
+                        && scroll_transcript_key(ev, s.draft.text.is_empty(), false, tx)
                 })
                 .build(k)
                 .key("composer-input"),
@@ -3983,15 +4043,55 @@ fn next_zoom(zoom: f32, dir: i32) -> f32 {
     ZOOM_STEPS[next]
 }
 
-/// Keys nothing else took: Enter goes to the composer, as after picking another thread or
-/// clicking in the transcript.
-fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    let enter = ev.key == rune::Key::Enter && ev.mods == rune::Mods::default();
-    let free = matches!(s.overlay, ActiveOverlay::None) && s.current_thread().is_some();
-    if enter && free {
-        s.focus_composer(tx);
+/// Distance one Up or Down arrow press scrolls the transcript (points).
+const TRANSCRIPT_SCROLL_STEP: f64 = 64.0;
+
+/// Scrolls the transcript on plain PageUp/PageDown, Up/Down (when `allow_arrows`), and
+/// `j`/`k` (when `allow_vim`).
+fn scroll_transcript_key(
+    ev: &KeyEvent,
+    allow_arrows: bool,
+    allow_vim: bool,
+    tx: &mut Tx,
+) -> bool {
+    if ev.mods != rune::Mods::default() {
+        return false;
     }
-    enter && free
+    match &ev.key {
+        rune::Key::PageUp => tx.scroll_page("transcript-scroll", -1),
+        rune::Key::PageDown => tx.scroll_page("transcript-scroll", 1),
+        rune::Key::Up if allow_arrows => {
+            tx.scroll_by_f64("transcript-scroll", None, Some(-TRANSCRIPT_SCROLL_STEP))
+        }
+        rune::Key::Down if allow_arrows => {
+            tx.scroll_by_f64("transcript-scroll", None, Some(TRANSCRIPT_SCROLL_STEP))
+        }
+        rune::Key::Text(t) if allow_vim && t == "k" => {
+            tx.scroll_by_f64("transcript-scroll", None, Some(-TRANSCRIPT_SCROLL_STEP))
+        }
+        rune::Key::Text(t) if allow_vim && t == "j" => {
+            tx.scroll_by_f64("transcript-scroll", None, Some(TRANSCRIPT_SCROLL_STEP))
+        }
+        _ => return false,
+    }
+    tx.live_only();
+    true
+}
+
+/// Keys nothing else took: Enter goes to the composer, and arrows / `j` / `k` / Page Up /
+/// Page Down scroll the transcript.
+fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let free = matches!(s.overlay, ActiveOverlay::None)
+        && s.renaming.is_none()
+        && s.current_thread().is_some();
+    if !free {
+        return false;
+    }
+    if ev.key == rune::Key::Enter && ev.mods == rune::Mods::default() {
+        s.focus_composer(tx);
+        return true;
+    }
+    scroll_transcript_key(ev, true, s.mode == Mode::Insert, tx)
 }
 
 fn on_key_capture(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -4075,8 +4175,19 @@ fn launch_workspace() -> Option<String> {
         .filter(|path| !path.trim().is_empty())
 }
 
-/// Connects to armadad and keeps reconnecting; each connection lists armadad's state and
-/// opens `workspace` (if any).
+/// How often the daemon bridge pings armadad to measure round-trip latency.
+const PING_INTERVAL: Duration = Duration::from_secs(5);
+
+fn write_request(writer: &mut TcpStream, req: &ClientRequest) -> bool {
+    let Ok(mut line) = serde_json::to_string(req) else {
+        return true;
+    };
+    line.push('\n');
+    writer.write_all(line.as_bytes()).is_ok() && writer.flush().is_ok()
+}
+
+/// Connects to armadad and keeps reconnecting; each connection lists armadad's state,
+/// opens `workspace` (if any), and periodically pings armadad to record RTT.
 fn start_daemon_bridge(addr: String, workspace: Option<String>, handle: AppHandle<AppState>) {
     std::thread::spawn(move || {
         loop {
@@ -4084,6 +4195,7 @@ fn start_daemon_bridge(addr: String, workspace: Option<String>, handle: AppHandl
                 std::thread::sleep(Duration::from_millis(1500));
                 continue;
             };
+            let _ = stream.set_nodelay(true);
             let Ok(mut writer) = stream.try_clone() else {
                 std::thread::sleep(Duration::from_millis(1500));
                 continue;
@@ -4103,16 +4215,32 @@ fn start_daemon_bridge(addr: String, workspace: Option<String>, handle: AppHandl
                 tx.instant();
             });
 
+            let inflight_ping: Arc<Mutex<Option<(u64, Instant)>>> = Arc::new(Mutex::new(None));
+            let writer_ping = Arc::clone(&inflight_ping);
             std::thread::spawn(move || {
-                while let Ok(req) = cmd_rx.recv() {
-                    let Ok(mut line) = serde_json::to_string(&req) else {
-                        continue;
-                    };
-                    line.push('\n');
-                    if writer.write_all(line.as_bytes()).is_err() || writer.flush().is_err() {
-                        break;
+                let mut seq = 1u64;
+                let mut next_ping = Instant::now();
+                loop {
+                    let wait = next_ping.saturating_duration_since(Instant::now());
+                    match cmd_rx.recv_timeout(wait) {
+                        Ok(req) => {
+                            if !write_request(&mut writer, &req) {
+                                break;
+                            }
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            let ping = ClientRequest::Ping { seq };
+                            *writer_ping.lock().unwrap() = Some((seq, Instant::now()));
+                            seq += 1;
+                            next_ping = Instant::now() + PING_INTERVAL;
+                            if !write_request(&mut writer, &ping) {
+                                break;
+                            }
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                 }
+                let _ = writer.shutdown(Shutdown::Both);
             });
 
             let reader = BufReader::new(stream);
@@ -4125,6 +4253,16 @@ fn start_daemon_bridge(addr: String, workspace: Option<String>, handle: AppHandl
                     continue;
                 }
                 match serde_json::from_str::<ServerEvent>(trimmed) {
+                    Ok(ServerEvent::Pong { seq }) => {
+                        let rtt = inflight_ping
+                            .lock()
+                            .unwrap()
+                            .take_if(|(id, _)| *id == seq)
+                            .map(|(_, sent)| sent.elapsed());
+                        if let Some(rtt) = rtt {
+                            handle.update_if(move |s, _| s.record_rtt(rtt));
+                        }
+                    }
                     Ok(event) => {
                         handle.update_if(move |s, tx| {
                             let changed = s.apply_server_event(event);
@@ -4154,6 +4292,7 @@ fn start_daemon_bridge(addr: String, workspace: Option<String>, handle: AppHandl
                 if s.connection == ConnectionState::Connected {
                     s.connection = ConnectionState::Reconnecting;
                 }
+                s.daemon_rtt = None;
                 s.cmd_tx = None;
                 s.pending_select = None;
                 s.pending_workspace = None;
@@ -4183,6 +4322,7 @@ fn build_app() -> App<AppState> {
             ("connected", |s: &mut AppState| {
                 *s = demo::state();
                 s.connection = ConnectionState::Connected;
+                s.daemon_rtt = Some(Duration::from_millis(12));
                 s.inspector.toggle();
             }),
             ("thread-picker", |s: &mut AppState| {
@@ -5476,6 +5616,124 @@ mod tests {
             (middle(turn) - middle(view)).abs() < 2.0,
             "the cursor's message is centred: {turn:?} in {view:?}"
         );
+    }
+
+    #[test]
+    fn arrows_and_page_keys_scroll_the_transcript() {
+        let mut rt = headless();
+        let thread = rt.state.current_thread_mut().unwrap();
+        thread.messages.truncate(1);
+        let long = "A line of the answer that wraps across the column. ".repeat(12);
+        for n in 0..8 {
+            let role = if n % 2 == 0 {
+                MessageRole::Assistant
+            } else {
+                MessageRole::User
+            };
+            thread
+                .messages
+                .push(ChatMessage::new(format!("long-{n}"), role, long.clone()));
+        }
+        redraw(&mut rt);
+
+        let last_y = |rt: &mut rune::Runtime<AppState>| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(&turn_key("long-7")))
+                .expect("last turn")
+                .rect[1]
+        };
+
+        // 1. Clicking in the transcript (composer unfocused): Up/Down/PageUp/PageDown scroll.
+        click(&mut rt, "transcript");
+        let at_bottom = last_y(&mut rt);
+        press(&mut rt, Key::Up);
+        let after_up = last_y(&mut rt);
+        assert!(
+            (after_up - at_bottom - TRANSCRIPT_SCROLL_STEP as f32).abs() < 2.0,
+            "Up should scroll up by one step: {at_bottom} -> {after_up}"
+        );
+        press(&mut rt, Key::Down);
+        assert!(
+            (last_y(&mut rt) - at_bottom).abs() < 2.0,
+            "Down should scroll back to the bottom"
+        );
+        press(&mut rt, Key::PageUp);
+        let after_pgup = last_y(&mut rt);
+        assert!(
+            after_pgup > after_up + 100.0,
+            "PageUp should scroll up by a page: {after_up} -> {after_pgup}"
+        );
+        press(&mut rt, Key::PageDown);
+        assert!(
+            (last_y(&mut rt) - at_bottom).abs() < 2.0,
+            "PageDown should return to the bottom"
+        );
+        type_text(&mut rt, "k");
+        assert!(
+            (last_y(&mut rt) - after_up).abs() < 2.0,
+            "k when unfocused should scroll up"
+        );
+        type_text(&mut rt, "j");
+        assert!(
+            (last_y(&mut rt) - at_bottom).abs() < 2.0,
+            "j when unfocused should scroll back down"
+        );
+
+        // 2. Empty focused composer: Up/Down and PageUp/PageDown scroll, j/k type into draft.
+        click(&mut rt, "composer-input");
+        press(&mut rt, Key::Up);
+        assert!(
+            (last_y(&mut rt) - after_up).abs() < 2.0,
+            "Up in empty composer scrolls transcript"
+        );
+        press(&mut rt, Key::Down);
+        assert!(
+            (last_y(&mut rt) - at_bottom).abs() < 2.0,
+            "Down in empty composer scrolls transcript back"
+        );
+        press(&mut rt, Key::PageUp);
+        assert!(
+            (last_y(&mut rt) - after_pgup).abs() < 2.0,
+            "PageUp in empty composer scrolls transcript"
+        );
+        press(&mut rt, Key::PageDown);
+        assert!((last_y(&mut rt) - at_bottom).abs() < 2.0);
+        type_text(&mut rt, "k");
+        type_text(&mut rt, "j");
+        assert_eq!(rt.state.draft.text, "kj", "j/k type into focused composer");
+        assert!(
+            (last_y(&mut rt) - at_bottom).abs() < 2.0,
+            "j/k in focused composer must not scroll transcript"
+        );
+
+        // 3. Non-empty focused composer: Up/Down stay in the draft, PageUp/PageDown still scroll.
+        press(&mut rt, Key::Up);
+        assert!(
+            (last_y(&mut rt) - at_bottom).abs() < 2.0,
+            "Up with draft text must not scroll transcript"
+        );
+        press(&mut rt, Key::PageUp);
+        assert!(
+            (last_y(&mut rt) - after_pgup).abs() < 2.0,
+            "PageUp with draft text still pages transcript"
+        );
+        press(&mut rt, Key::PageDown);
+        assert!((last_y(&mut rt) - at_bottom).abs() < 2.0);
+
+        // 4. Navigate mode: PageUp/PageDown scroll while Up/Down keep moving the cursor.
+        press(&mut rt, Key::Escape);
+        assert_eq!(cursor(&rt), Some("long-7"));
+        let nav_bottom = last_y(&mut rt);
+        press(&mut rt, Key::PageUp);
+        assert!(
+            last_y(&mut rt) > nav_bottom + 100.0,
+            "PageUp in navigate mode scrolls transcript"
+        );
+        press(&mut rt, Key::PageDown);
+        assert!((last_y(&mut rt) - nav_bottom).abs() < 2.0);
+        press(&mut rt, Key::Up);
+        assert_eq!(cursor(&rt), Some("long-6"));
     }
 
     #[test]
@@ -7239,6 +7497,61 @@ mod tests {
         assert!(
             diagrams::sources("```mermaid\ngraph TD\n  A --> B").is_empty(),
             "open fence"
+        );
+    }
+
+    #[test]
+    fn rtt_is_formatted_and_shown_beside_connection_label_when_connected() {
+        assert_eq!(format_rtt(Duration::from_micros(0)), "<1ms");
+        assert_eq!(format_rtt(Duration::from_micros(999)), "<1ms");
+        assert_eq!(format_rtt(Duration::from_millis(1)), "1ms");
+        assert_eq!(format_rtt(Duration::from_micros(14_400)), "14ms");
+        assert_eq!(format_rtt(Duration::from_micros(14_600)), "15ms");
+        assert_eq!(format_rtt(Duration::from_micros(999_400)), "999ms");
+        assert_eq!(format_rtt(Duration::from_micros(999_600)), "1.0s");
+        assert_eq!(format_rtt(Duration::from_millis(1_240)), "1.2s");
+
+        let mut rt = headless();
+        // Demo mode never shows RTT even if recorded.
+        assert!(rt.state.record_rtt(Duration::from_micros(400)));
+        assert!(!rt.state.record_rtt(Duration::from_micros(700)));
+        redraw(&mut rt);
+        assert_eq!(
+            texts_in(&rt, "connection-status"),
+            vec![rt.state.daemon_addr.clone()]
+        );
+
+        // Connected shows the formatted RTT beside the daemon address and in its tooltip.
+        rt.state.connection = ConnectionState::Connected;
+        assert!(rt.state.record_rtt(Duration::from_millis(12)));
+        redraw(&mut rt);
+        assert_eq!(
+            texts_in(&rt, "connection-status"),
+            vec![rt.state.daemon_addr.clone(), "12ms".to_owned()]
+        );
+        let help = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("connection-status"))
+            .and_then(|e| e.help)
+            .expect("connection tooltip");
+        assert!(help.contains("12ms RTT"), "got tooltip: {help}");
+
+        // Inspector shows the RTT beside the daemon badge too.
+        rt.state.inspector.toggle();
+        redraw(&mut rt);
+        assert!(
+            texts_in(&rt, "session-details").iter().any(|t| t == "12ms"),
+            "expected RTT in inspector details: {:?}",
+            texts_in(&rt, "session-details")
+        );
+
+        // Reconnecting hides RTT.
+        rt.state.connection = ConnectionState::Reconnecting;
+        redraw(&mut rt);
+        assert_eq!(
+            texts_in(&rt, "connection-status"),
+            vec![rt.state.daemon_addr.clone()]
         );
     }
 }

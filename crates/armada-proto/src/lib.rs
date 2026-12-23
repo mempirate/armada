@@ -881,6 +881,11 @@ pub fn format_until(at: u64, now: u64) -> Option<String> {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientRequest {
     ListState,
+    /// Measures round-trip latency; the daemon replies with a matching `Pong` for this client
+    /// alone.
+    Ping {
+        seq: u64,
+    },
     /// Adds a directory to the daemon's workspaces (it is remembered across restarts).
     OpenWorkspace {
         path: String,
@@ -1144,6 +1149,10 @@ pub enum ServerEvent {
     ContextInspected {
         thread_id: String,
         report: ContextReport,
+    },
+    /// The answer to `Ping`.
+    Pong {
+        seq: u64,
     },
     Error {
         thread_id: Option<String>,

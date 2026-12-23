@@ -87,6 +87,7 @@ fn encode(event: &ServerEvent) -> Option<Arc<str>> {
 }
 
 pub(crate) fn spawn_client_io(stream: TcpStream, client: ClientId, inbox: UnboundedSender<Inbox>) {
+    let _ = stream.set_nodelay(true);
     let (Ok(writer), Ok(socket)) = (stream.try_clone(), stream.try_clone()) else {
         return;
     };

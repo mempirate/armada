@@ -19,7 +19,7 @@ use armada_proto::{
     unix_now, workspace_name,
 };
 use attachments::AttachmentStore;
-use nanocode::durability::{SessionRecord, SessionSummary};
+use nanocode::durability::{SessionRecord, SessionSummary, TranscriptItem};
 use nanocode::{Agent, ForkRequest, SessionTitle, gates};
 use nanocode_sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use nanocode_sync::oneshot;
@@ -307,8 +307,8 @@ struct ThreadRecord {
     /// What a restored thread's turns changed (see [`ThreadEntry::changes`]), until its history
     /// arrives.
     restored_changes: Option<BTreeMap<usize, TurnChanges>>,
-    /// A restored Antigravity thread's history hasn't arrived yet: keeping what the thread
-    /// shows would replace it.
+    /// A restored thread's history hasn't arrived yet: keeping what the thread shows would
+    /// replace it, and actions that need the transcript wait for it.
     history_pending: bool,
     /// The running task's session was compacted: how much of its transcript the thread's
     /// messages cover once the task ends (see [`TaskUpdate::Covered`]).
@@ -1280,6 +1280,9 @@ impl DaemonState {
             return self.reply_error(client, None, "armadad is shutting down");
         }
         match req {
+            ClientRequest::Ping { seq } => {
+                self.clients.send(client, &ServerEvent::Pong { seq });
+            }
             ClientRequest::ListState => {
                 let snapshot = self.snapshot_event();
                 self.clients.send(client, &snapshot);
@@ -1389,7 +1392,7 @@ impl DaemonState {
                     None
                 } else if thread.task.is_some() {
                     Some("Wait for the running turn to finish before switching to that harness")
-                } else if thread.started() && thread.snapshot.messages.is_empty() {
+                } else if thread.history_pending {
                     Some(LOADING)
                 } else {
                     None
@@ -1753,8 +1756,7 @@ impl DaemonState {
         let text = match call {
             Ok(before) => {
                 let thread = &self.threads[idx];
-                let loading = thread.history_pending || !thread.sessions.is_empty();
-                if thread.snapshot.messages.is_empty() && loading {
+                if thread.history_pending {
                     return Err(LOADING.to_owned());
                 }
                 return Ok(threads::read(&thread.snapshot, before));
@@ -2025,7 +2027,7 @@ impl DaemonState {
             return Err("There's nothing to compact yet".into());
         }
         // What it shows is kept once it's done, so it must be there.
-        if thread.snapshot.messages.is_empty() {
+        if thread.history_pending {
             return Err(LOADING.into());
         }
         let instructions = instructions
@@ -2465,7 +2467,6 @@ impl DaemonState {
             if let Some(entry) = self.registry.threads.get(&record.snapshot.id) {
                 record.dropped.clone_from(&entry.dropped);
                 record.antigravity.clone_from(&entry.antigravity);
-                record.history_pending = entry.antigravity.is_some();
                 record.snapshot.archived = entry.archived;
                 record.snapshot.parent.clone_from(&entry.parent);
                 record.snapshot.context_tokens = entry.context_tokens;
@@ -2484,6 +2485,8 @@ impl DaemonState {
                     record.restored_steers = Some(entry.steers.clone());
                 }
             }
+            record.history_pending = record.antigravity.is_some()
+                || (!thread.sessions.is_empty() && self.catalog.is_some());
             let steers = record.restored_steers.clone().unwrap_or_default();
             histories.push((
                 thread.id,
@@ -2503,7 +2506,8 @@ impl DaemonState {
         for (thread_id, sessions, antigravity, steers) in histories {
             match antigravity {
                 Some(session) => self.load_antigravity_history(thread_id, session),
-                None => self.load_history(thread_id, sessions, steers),
+                None if !sessions.is_empty() => self.load_history(thread_id, sessions, steers),
+                None => {}
             }
         }
     }
@@ -2546,63 +2550,17 @@ impl DaemonState {
         let inbox = self.inbox.clone();
         let forks = self.forks.clone();
         nanocode_executor::spawn(async move {
-            let mut messages: Vec<ChatMessage> = Vec::new();
-            for (n, session) in sessions.iter().enumerate() {
-                let kept = forks.messages(&session.id);
+            let mut transcripts = Vec::with_capacity(sessions.len());
+            for session in &sessions {
                 let items = match catalog.transcript(&session.id, &session.family).await {
-                    Ok(items) => items,
+                    Ok(items) => Ok(items),
                     // A fork without a turn yet: there are only the messages before it.
-                    Err(_) if forks.unstarted_since(&session.id).is_some() => Vec::new(),
-                    Err(err) => {
-                        let messages = Err(err.to_string());
-                        let _ = inbox.send(Inbox::History {
-                            thread_id,
-                            messages,
-                            points: BTreeMap::new(),
-                        });
-                        return;
-                    }
+                    Err(_) if forks.unstarted_since(&session.id).is_some() => Ok(Vec::new()),
+                    Err(err) => Err(err.to_string()),
                 };
-                let whole = kept.is_some();
-                let items = if let Some(kept) = kept {
-                    // Everything the thread showed, over what its other sessions tell.
-                    messages = kept.messages;
-                    distinct_ids(&mut messages, &session.id);
-                    items.into_iter().skip(kept.covers).collect()
-                } else {
-                    let shown: Vec<&str> = messages
-                        .iter()
-                        .filter(|m| m.role == MessageRole::User)
-                        .map(|m| m.content.as_str())
-                        .collect();
-                    new_items(&shown, items)
-                };
-                if n > 0 && !whole {
-                    messages.push(ChatMessage::new(
-                        replay_id(&session.id, 0),
-                        MessageRole::System,
-                        switch_notice(&session.label),
-                    ));
-                }
-                let start = messages.len();
-                messages.extend(replay_steered(
-                    items,
-                    session.harness,
-                    &session.model,
-                    &session.id,
-                    &steers,
-                    &messages,
-                ));
-                // A transcript has no times. Its last reply ended about when the session last
-                // changed, which dates the thread's latest activity and its unread reply.
-                if let Some(reply) = messages[start..]
-                    .iter_mut()
-                    .rev()
-                    .find(|m| m.role == MessageRole::Assistant && m.sent_at.is_none())
-                {
-                    reply.sent_at = Some(session.updated_at);
-                }
+                transcripts.push(items);
             }
+            let messages = replay_history(&thread_id, &sessions, transcripts, &steers, &forks);
             let _ = inbox.send(Inbox::History {
                 thread_id,
                 messages: Ok(messages),
@@ -2644,15 +2602,29 @@ impl DaemonState {
                 thread.turns.extend(points);
                 let gained = !thread.snapshot.messages.is_empty();
                 thread.snapshot.messages.splice(0..0, messages);
-                if std::mem::take(&mut thread.history_pending) && gained {
+                let was_pending = std::mem::take(&mut thread.history_pending);
+                if was_pending && gained && thread.antigravity.is_some() {
                     self.keep_messages(idx, 0);
                 }
                 self.broadcast_thread(idx);
             }
-            Err(err) => self.notice(
-                thread_id.to_owned(),
-                format!("Could not read this thread's history from Nanocode: {err}"),
-            ),
+            Err(err) => {
+                eprintln!("armadad: could not read history for thread {thread_id}: {err}");
+                let thread = &mut self.threads[idx];
+                thread.history_pending = false;
+                let text = format!("Could not read this thread's history from Nanocode: {err}");
+                let id = thread
+                    .sessions
+                    .last()
+                    .map(|session| replay_id(session, thread.snapshot.messages.len() + 1))
+                    .unwrap_or_else(new_id);
+                thread
+                    .snapshot
+                    .messages
+                    .push(ChatMessage::new(id, MessageRole::System, text.clone()));
+                self.broadcast_thread(idx);
+                self.notice(thread_id.to_owned(), text);
+            }
         }
     }
 
@@ -3358,6 +3330,85 @@ impl DaemonState {
 fn model_label(models: &[ModelEntry], thread: &ThreadSnapshot) -> String {
     let model = model_name(models, thread.harness, &thread.model);
     format!("{} · {model}", thread.harness.label())
+}
+
+/// Rebuilds a restored thread's messages from each session's transcript (or load error) and
+/// any messages kept in `forks` before a fork or compaction.
+fn replay_history(
+    thread_id: &str,
+    sessions: &[StoredSession],
+    transcripts: Vec<std::result::Result<Vec<TranscriptItem>, String>>,
+    steers: &BTreeMap<usize, String>,
+    forks: &ForkStore,
+) -> Vec<ChatMessage> {
+    let mut messages: Vec<ChatMessage> = Vec::new();
+    for (n, (session, transcript)) in sessions.iter().zip(transcripts).enumerate() {
+        let kept = forks.messages(&session.id);
+        let items = match transcript {
+            Ok(items) => items,
+            Err(err) => {
+                if let Some(kept) = kept {
+                    messages = kept.messages;
+                    distinct_ids(&mut messages, &session.id);
+                }
+                eprintln!(
+                    "armadad: could not read history for thread {thread_id} (session {}): {err}",
+                    session.id
+                );
+                let note = if messages.is_empty() {
+                    format!("Could not read this thread's history from Nanocode: {err}")
+                } else {
+                    format!("Could not read later messages from Nanocode: {err}")
+                };
+                messages.push(ChatMessage::new(
+                    replay_id(&session.id, messages.len() + 1),
+                    MessageRole::System,
+                    note,
+                ));
+                continue;
+            }
+        };
+        let whole = kept.is_some();
+        let items = if let Some(kept) = kept {
+            // Everything the thread showed, over what its other sessions tell.
+            messages = kept.messages;
+            distinct_ids(&mut messages, &session.id);
+            items.into_iter().skip(kept.covers).collect()
+        } else {
+            let shown: Vec<&str> = messages
+                .iter()
+                .filter(|m| m.role == MessageRole::User)
+                .map(|m| m.content.as_str())
+                .collect();
+            new_items(&shown, items)
+        };
+        if n > 0 && !whole {
+            messages.push(ChatMessage::new(
+                replay_id(&session.id, 0),
+                MessageRole::System,
+                switch_notice(&session.label),
+            ));
+        }
+        let start = messages.len();
+        messages.extend(replay_steered(
+            items,
+            session.harness,
+            &session.model,
+            &session.id,
+            steers,
+            &messages,
+        ));
+        // A transcript has no times. Its last reply ended about when the session last
+        // changed, which dates the thread's latest activity and its unread reply.
+        if let Some(reply) = messages[start..]
+            .iter_mut()
+            .rev()
+            .find(|m| m.role == MessageRole::Assistant && m.sent_at.is_none())
+        {
+            reply.sent_at = Some(session.updated_at);
+        }
+    }
+    messages
 }
 
 /// Puts what a thread's turns changed back on the replies that ended them (see
@@ -4616,6 +4667,7 @@ mod tests {
         assert!(nothing.contains("nothing to compact"), "{nothing}");
         state.threads[0].sessions.push("s".into());
         state.threads[0].snapshot.messages.clear();
+        state.threads[0].history_pending = true;
         let loading = state.compact_thread(0, None).unwrap_err();
         assert!(loading.contains("loading"), "{loading}");
     }
@@ -5706,5 +5758,126 @@ mod tests {
         assert_eq!(discover_git_info(&plain), (None, None));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ping_replies_with_matching_pong_to_sender_only() {
+        let mut state = daemon(Registry::default(), Vec::new());
+        let first = crate::clients::test_client(&mut state.clients, 1);
+        let second = crate::clients::test_client(&mut state.clients, 2);
+
+        state.handle_request(1, ClientRequest::Ping { seq: 42 });
+
+        let line = first.try_recv().expect("sender should receive Pong");
+        let event: ServerEvent = serde_json::from_str(&line).unwrap();
+        assert_eq!(event, ServerEvent::Pong { seq: 42 });
+        assert!(second.try_recv().is_err(), "Pong must not be broadcast");
+    }
+
+    #[test]
+    fn failed_transcript_load_keeps_saved_fork_messages_and_clears_loading() {
+        let dir = std::env::temp_dir().join(format!("armada-failed-history-{}", new_id()));
+        let forks = ForkStore::new(dir.clone());
+        let sid = "01a2a333-133b-7000-bad7-f36035d896b2";
+        let kept_messages = vec![
+            ChatMessage::new("u1".into(), MessageRole::User, "Before the fork".into()),
+            ChatMessage::new("a1".into(), MessageRole::Assistant, "Kept answer".into()),
+        ];
+        forks
+            .save_messages(
+                sid,
+                &Keep {
+                    messages: &kept_messages,
+                    covers: 0,
+                    points: BTreeMap::new(),
+                },
+            )
+            .unwrap();
+
+        let session = StoredSession {
+            id: sid.to_owned(),
+            family: nanocode::HarnessFamily::Claude,
+            harness: HarnessKind::Claude,
+            model: "claude-opus-5-6".into(),
+            label: "Claude · Opus 5.6".into(),
+            updated_at: 1_700_000_000,
+        };
+
+        // With kept pre-fork messages, those survive and a system note explains what failed.
+        let messages = replay_history(
+            "t1",
+            std::slice::from_ref(&session),
+            vec![Err("delta gate 3 does not decode".into())],
+            &BTreeMap::new(),
+            &forks,
+        );
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[0].content, "Before the fork");
+        assert_eq!(messages[1].content, "Kept answer");
+        assert_eq!(messages[2].role, MessageRole::System);
+        assert!(
+            messages[2]
+                .content
+                .contains("Could not read later messages from Nanocode: delta gate 3 does not decode")
+        );
+
+        // Without kept messages, a system note still explains why the transcript is missing.
+        let other = StoredSession {
+            id: "01a2a333-133b-7000-bad7-f36035d896b3".into(),
+            ..session
+        };
+        let missing = replay_history(
+            "t2",
+            &[other],
+            vec![Err("corrupt gate".into())],
+            &BTreeMap::new(),
+            &forks,
+        );
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].role, MessageRole::System);
+        assert!(
+            missing[0]
+                .content
+                .contains("Could not read this thread's history from Nanocode: corrupt gate")
+        );
+
+        // While history_pending is true, actions wait; once show_history finishes (even with Err),
+        // history_pending clears so the thread is never stuck on LOADING.
+        let mut state = daemon(Registry::default(), Vec::new());
+        let caller = create(&mut state, Some("claude-opus-5-6"));
+        let target = create(&mut state, Some("claude-opus-5-6"));
+        let idx = state.thread_index(&target).unwrap();
+        state.threads[idx].sessions = vec![sid.to_owned()];
+        state.threads[idx].history_pending = true;
+
+        assert_eq!(
+            state.thread_call(
+                &caller,
+                threads::Call::Read {
+                    id: target.clone(),
+                    before: None,
+                },
+            ),
+            Err(LOADING.to_owned())
+        );
+        assert_eq!(state.compact_thread(idx, None), Err(LOADING.to_owned()));
+
+        state.show_history(&target, Err("delta gate 3 does not decode".into()), BTreeMap::new());
+        assert!(!state.threads[idx].history_pending);
+        assert_eq!(state.threads[idx].snapshot.messages.len(), 1);
+        assert_eq!(
+            state.threads[idx].snapshot.messages[0].role,
+            MessageRole::System
+        );
+        let read = state.thread_call(
+            &caller,
+            threads::Call::Read {
+                id: target,
+                before: None,
+            },
+        );
+        assert!(read.is_ok(), "read_thread should succeed after failed history load: {read:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
