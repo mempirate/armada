@@ -3440,6 +3440,7 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         } else {
             "Show inspector"
         })
+        .help("Inspector (⌘])")
         .on_press(|s: &mut AppState| s.inspector.toggle())
         .build(k)
         .key("inspector-toggle");
@@ -3810,6 +3811,7 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .sidebar_toggle(
             SidebarToggle::new()
                 .size(ControlSize::Large)
+                .shortcut("⌘[")
                 .past_lights(16.0)
                 .edge(18.0)
                 .gap(4.0)
@@ -3928,7 +3930,13 @@ fn on_key_capture(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.open_command_menu(tx);
         return true;
     }
-    if shell::is_sidebar_toggle(ev) {
+    // ⌘[ and ⌘] toggle the panes on their side.
+    let side = |bracket| ev.is_command(bracket) && !ev.mods.shift && !ev.mods.alt && !ev.mods.ctrl;
+    if side(']') {
+        s.inspector.toggle();
+        return true;
+    }
+    if side('[') || shell::is_sidebar_toggle(ev) {
         s.sidebar.toggle();
         return true;
     }
@@ -5215,6 +5223,30 @@ mod tests {
             rt.state.draft.text, "half a thought",
             "the draft is untouched"
         );
+    }
+
+    #[test]
+    fn cmd_brackets_toggle_the_panes_on_their_side() {
+        let mut rt = headless();
+        click(&mut rt, "composer-input");
+        type_text(&mut rt, "a draft");
+        let open = |rt: &Runtime<AppState>| {
+            let s = &rt.state;
+            (s.sidebar.is_open(), s.inspector.is_open())
+        };
+        assert_eq!(open(&rt), (true, false));
+        for (key, after) in [
+            ('[', (false, false)),
+            (']', (false, true)),
+            ('[', (true, true)),
+            (']', (true, false)),
+        ] {
+            rt.key(cmd_key(key));
+            rt.frame(1.0 / 60.0);
+            assert_eq!(open(&rt), after, "after ⌘{key}");
+        }
+        assert_eq!(rt.state.draft.text, "a draft");
+        assert!(composer_focused(&rt), "typing goes on where it was");
     }
 
     #[test]

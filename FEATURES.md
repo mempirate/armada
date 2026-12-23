@@ -37,6 +37,7 @@
 - [ ] shift tab to rotate between threads
 - [x] Accent color: 20 presets or any hex code (`/accent`)
 - [x] Zooming in and out ⌘+ and ⌘-
+- [x] Toggling the left and right sidebars with ⌘[ and ⌘]
 - [ ] Copy button for code blocks
 - [ ] Display nice code blocks for important diffs (like AmpCode)
 - [ ] Caffeinate
