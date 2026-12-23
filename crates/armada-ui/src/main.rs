@@ -2026,6 +2026,52 @@ fn shelf_section(key: String, title: &str, header: El, rows: Vec<El>, open: bool
     section
 }
 
+/// The title of a thread at work: a highlight sweeps along it, again and again.
+///
+/// A window slides over the dimmed title, and the bright copy in it slides back by as much, so
+/// the copy stays on the title. Everything is a fraction of the row, whatever its width.
+///
+/// A long title fades out at the end: with an ellipsis in the bright copy, Rune would repaint
+/// the whole window for each step rather than move the highlight.
+fn working_title(title: &str, font: rune::TextStyle, selected: bool, k: &Kit) -> El {
+    /// The window's share of the row.
+    const BAND: f32 = 0.45;
+    let c = &k.c;
+    let dim = if selected {
+        c.text_muted.mix(c.text_faint, 0.6)
+    } else {
+        c.text_faint
+    };
+    let copy = |ink| text(title.to_owned()).font(font).color(ink);
+    // It goes on under Reduce Motion, where a still one would read as a stalled thread.
+    let slide = |from, to| {
+        rune::LoopSpec::slide(2.0, [from, 0.0], [to, 0.0])
+            .easing(rune::Easing::LINEAR)
+            .fps(30.0)
+            .essential(true)
+    };
+    let bright = el()
+        .key("bright")
+        .absolute(0.0, 0.0)
+        .w_frac(1.0 / BAND)
+        .h_full()
+        .looping(slide(BAND, -1.0))
+        .child(copy(c.text_base));
+    let fade = k.text_size(36.0);
+    let sweep = el()
+        .key("sweep")
+        .absolute(0.0, 0.0)
+        .w_frac(BAND)
+        .h_full()
+        .clip_fade(fade, 0.0, fade, 0.0)
+        .looping(slide(-1.0, 1.0 / BAND))
+        .child(bright);
+    row()
+        .clip_fade_x_edges(0.0, k.text_size(14.0))
+        .child(copy(dim).grow(1.0).shrink().min_w(0.0))
+        .child(sweep)
+}
+
 fn sidebar_view(s: &AppState, cx: &Cx<AppState>, k: &Kit) -> El {
     let now = u64::try_from(cx.unix_ms() / 1000).unwrap_or(0);
     // When the earliest "5m"-style label changes, so the view rebuilds to show it.
@@ -2069,7 +2115,8 @@ fn sidebar_view(s: &AppState, cx: &Cx<AppState>, k: &Kit) -> El {
             let c = &k.c;
             let id = thread.id.clone();
             let (select_id, rename_id) = (id.clone(), id.clone());
-            let weight = if busy { 650.0 } else { 400.0 };
+            // Bold while it works, and when it waits for the user.
+            let weight = if busy || asks || unread { 650.0 } else { 400.0 };
             let title_style = rune::TextStyle {
                 weight,
                 ..k.ty.body
@@ -2078,9 +2125,6 @@ fn sidebar_view(s: &AppState, cx: &Cx<AppState>, k: &Kit) -> El {
             let lead_side = k.text_size(16.0);
             let mark = if asks {
                 Some(transcript::waiting_dot(k))
-            } else if busy {
-                let spinner = rune_kit::Spinner::new().size(k.text_size(12.0));
-                Some(spinner.color(c.icon_muted).build(k))
             } else if unread {
                 // A reply waits: in the warning colour when the turn failed.
                 let d = k.text_size(7.0);
@@ -2137,6 +2181,13 @@ fn sidebar_view(s: &AppState, cx: &Cx<AppState>, k: &Kit) -> El {
                         }
                         esc
                     })
+            } else if busy && !asks {
+                working_title(&thread.title, title_style, selected, k)
+                    .key("label")
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .a11y_hidden()
             } else {
                 text(thread.title.clone())
                     .key("label")
@@ -2156,9 +2207,12 @@ fn sidebar_view(s: &AppState, cx: &Cx<AppState>, k: &Kit) -> El {
                     .a11y_hidden()
             });
             let mark_el = mark.map(|mark| row().key("mark").center().child(mark).a11y_hidden());
-            let trailing_meta = (timestamp.is_some() || mark_el.is_some()).then(|| {
+            // As wide as the button that takes its place on hover, so no title runs under that.
+            let trailing_meta = (busy || timestamp.is_some() || mark_el.is_some()).then(|| {
                 row()
                     .key("trailing-meta")
+                    .min_w(k.text_size(22.0))
+                    .justify_end()
                     .gap(6.0)
                     .center_y()
                     .group_opacity(1.0, 0.0)
@@ -4063,6 +4117,11 @@ fn build_app() -> App<AppState> {
                     .collect();
             }),
             ("thinking", demo::with_thinking),
+            ("working", demo::with_working),
+            ("working-dark", |s: &mut AppState| {
+                demo::with_working(s);
+                s.dark = true;
+            }),
             ("steps-hidden", |s: &mut AppState| {
                 demo::with_thinking(s);
                 s.toggle_latest_steps();
@@ -5468,18 +5527,6 @@ mod tests {
             idle_texts.iter().any(|t| t == "5m"),
             "an idle row shows its age: {idle_texts:?}"
         );
-        let spinners_in = |row: &str| {
-            rt.elements()
-                .into_iter()
-                .filter(|e| !e.exiting && e.path.split('/').any(|seg| seg == row))
-                .filter(|e| e.role == "progressbar")
-                .count()
-        };
-        assert!(
-            spinners_in(&busy) > 0,
-            "a running row spins: {busy_texts:?}"
-        );
-        assert_eq!(spinners_in(&idle), 0, "an idle row doesn't");
         assert!(
             !busy_texts.iter().any(|t| t == "5m"),
             "a running row has no age: {busy_texts:?}"
@@ -5490,6 +5537,62 @@ mod tests {
         rt.frame(1.0 / 60.0);
         let idle_texts = texts_in(&rt, &idle);
         assert!(idle_texts.iter().any(|t| t == "6m"), "{idle_texts:?}");
+    }
+
+    #[test]
+    fn sidebar_sweeps_working_titles_and_bolds_those_that_wait_too() {
+        let mut rt = headless();
+        demo::with_working(&mut rt.state);
+        redraw(&mut rt);
+        // What a row has under `key`, as in its title's `label`.
+        let part = |rt: &Runtime<AppState>, thread: usize, key: &str| {
+            let row = thread_row_key(&rt.state.threads[thread].id);
+            let of_row = |e: &rune::ElementInfo| {
+                let mut path = e.path.split('/');
+                !e.exiting && path.any(|seg| seg == row) && path.next_back() == Some(key)
+            };
+            rt.elements().into_iter().find(of_row)
+        };
+        let [selected, unread, working, idle, asks] = [0, 1, 2, 3, 5];
+        for thread in [selected, working] {
+            assert!(part(&rt, thread, "sweep").is_some(), "{thread} sweeps");
+        }
+        for thread in [unread, idle, asks] {
+            assert!(part(&rt, thread, "sweep").is_none(), "{thread} rests");
+        }
+
+        // The highlight moves, while the bright copy in it stays on the title.
+        let label = part(&rt, working, "label").unwrap().rect;
+        let mut seen = Vec::new();
+        for _ in 0..8 {
+            for _ in 0..12 {
+                rt.frame(1.0 / 60.0);
+            }
+            let bright = part(&rt, working, "bright").unwrap().rect;
+            assert!(
+                (bright[0] - label[0]).abs() < 1.0,
+                "{bright:?} on {label:?}"
+            );
+            assert!(
+                (bright[2] - label[2]).abs() < 1.0,
+                "{bright:?} on {label:?}"
+            );
+            seen.push(part(&rt, working, "sweep").unwrap().rect[0]);
+        }
+        assert!(seen.windows(2).all(|x| x[0] != x[1]), "{seen:?}");
+
+        // Rune moves it without repainting the window (or would, but for the test's clock).
+        let refused = rt.loop_step_checked_headless(1.0 / 30.0).err();
+        assert!(refused.is_none_or(|why| why == "timer due"), "{refused:?}");
+
+        let weight = |thread| {
+            part(&rt, thread, "label")
+                .unwrap()
+                .text_style
+                .unwrap()
+                .weight
+        };
+        assert_eq!([unread, asks, idle].map(weight), [650.0, 650.0, 400.0]);
     }
 
     /// Clicks the element keyed `key` inside the one keyed `within`.

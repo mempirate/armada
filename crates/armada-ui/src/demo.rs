@@ -600,6 +600,22 @@ pub(crate) fn with_approval(s: &mut AppState) {
     thread.status = ThreadStatus::Busy;
 }
 
+/// The `working` scenes: threads at work, waiting for approval, with a new reply, and at rest.
+pub(crate) fn with_working(s: &mut AppState) {
+    with_approval(s);
+    let asks = std::mem::take(&mut s.threads[0].messages);
+    with_thinking(s);
+    s.threads[5].messages = asks;
+    for busy in [2, 5] {
+        s.threads[busy].status = ThreadStatus::Busy;
+    }
+    s.threads[2].title = "Tailscale Remote Hands over WebSockets".into();
+    // Recent enough to be listed with the others.
+    if let Some(reply) = s.threads[3].messages.last_mut() {
+        reply.sent_at = Some(unix_now() - 60 * 60);
+    }
+}
+
 fn asking(mut part: MessagePart, approval: &str) -> MessagePart {
     if let MessagePart::Tool(tool) = &mut part {
         tool.approval = Some(approval.into());
