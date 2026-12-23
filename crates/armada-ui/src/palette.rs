@@ -124,6 +124,11 @@ pub enum ActiveOverlay {
     Diagram {
         source: String,
     },
+    /// The image viewer, showing picture `key` under `title`.
+    Image {
+        key: crate::images::PictureKey,
+        title: String,
+    },
     /// The context inspector: armadad's report on a thread, once it's here, and the part
     /// opened.
     Context {

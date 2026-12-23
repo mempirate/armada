@@ -247,6 +247,8 @@ pub(crate) struct AppState {
     pub(crate) overlay: ActiveOverlay,
     /// The diagram viewer's zoom and pan (see [`diagrams::build_viewer`]).
     pub(crate) diagram_zoom: rune_kit::ZoomPan,
+    /// The in-window image viewer's zoom and pan (see [`images::build_viewer`]).
+    pub(crate) image_zoom: rune_kit::ImageZoom,
     transcript_scroll: TranscriptScroll,
     /// Parts the user opened in assistant messages, by message id.
     open_parts: HashMap<String, BTreeSet<usize>>,
@@ -310,6 +312,7 @@ impl AppState {
             pictures: Pictures::default(),
             overlay: ActiveOverlay::None,
             diagram_zoom: rune_kit::ZoomPan::new(),
+            image_zoom: rune_kit::ImageZoom::new(),
             transcript_scroll: TranscriptScroll::default(),
             open_parts: HashMap::new(),
             open_steps: HashSet::new(),
@@ -811,7 +814,7 @@ impl AppState {
         self.draft_images.retain(|d| d.attachment.id != id);
     }
 
-    /// Opens image `src` of a reply in the shown thread in the system's viewer.
+    /// Opens image `src` of a reply in the shown thread inside the in-window viewer.
     pub(crate) fn open_reply_image(&mut self, src: &str, tx: &mut Tx) {
         let Some(thread_id) = self.current_thread().map(|t| t.id.clone()) else {
             return;
@@ -819,14 +822,20 @@ impl AppState {
         let source = ImageSource::File {
             path: src.to_owned(),
         };
-        self.open_picture(&picture_key(&thread_id, &source), tx);
+        let title = Path::new(src)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(src)
+            .to_owned();
+        self.open_picture(picture_key(&thread_id, &source), title, tx);
     }
 
-    /// Opens picture `key` in the system's viewer.
-    pub(crate) fn open_picture(&mut self, key: &images::PictureKey, tx: &mut Tx) {
-        if let Err(why) = self.pictures.open(key, tx) {
-            self.last_notice = Some(format!("Couldn't open the image: {why}"));
-        }
+    /// Expands picture `key` inside the in-window image viewer.
+    pub(crate) fn open_picture(&mut self, key: images::PictureKey, title: String, tx: &mut Tx) {
+        self.overlay = ActiveOverlay::Image { key, title };
+        self.image_zoom.reset();
+        tx.focus(rune_kit::image_zoom::KEY, false);
     }
 
     /// Tells armadad the shown thread's replies are read, when it has an unread one.
@@ -2799,10 +2808,13 @@ fn draft_images(s: &AppState, k: &Kit) -> Option<El> {
             .on_press(move |s: &mut AppState| s.remove_draft_image(&id))
             .child(icon(glyph::REMOVE, 12.0).color(c.icon_muted))
             .group_opacity(0.0, 1.0);
+        let title = name.clone();
         el().key(format!("draft-image-{}", image.attachment.id))
             .hover_group()
             .help(name)
-            .on_press(move |s: &mut AppState, tx: &mut Tx| s.open_picture(&key, tx))
+            .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                s.open_picture(key.clone(), title.clone(), tx)
+            })
             .child(thumb)
             .child(remove)
     };
@@ -2827,9 +2839,12 @@ fn message_images(msg: &ChatMessage, pictures: &Pictures, k: &Kit) -> Option<El>
     let shown = |a: &armada_proto::Attachment| {
         let key = attachment_key(&a.id);
         let thumb = images::thumbnail(pictures.get(&key), &a.name, side, fit, k);
+        let title = a.name.clone();
         el().key(format!("image-{}", a.id))
             .help(a.name.clone())
-            .on_press(move |s: &mut AppState, tx: &mut Tx| s.open_picture(&key, tx))
+            .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                s.open_picture(key.clone(), title.clone(), tx)
+            })
             .child(thumb)
     };
     let rows = msg.attachments.chunks(4).map(|chunk| {
@@ -4044,6 +4059,7 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     mentions::build_list(s, k, &mut layer);
     build_overlays(s, k, &mut layer);
     diagrams::build_viewer(s, cx, k, &mut layer);
+    images::build_viewer(s, cx, k, &mut layer);
     context::build_inspector(s, k, &mut layer);
     if let Some(notice) = &s.last_notice {
         let toast = match notice.strip_prefix("Error: ") {
@@ -4162,18 +4178,20 @@ fn on_key_capture(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if matches!(s.overlay, ActiveOverlay::None) && s.renaming.is_none() && s.navigate_key(ev, tx) {
         return true;
     }
-    // ⌘+ arrives as ⌘= (Shift or not) on most layouts.
-    if !ev.mods.alt && (ev.is_command('=') || ev.is_command('+')) {
-        s.zoom = next_zoom(s.zoom, 1);
-        return true;
-    }
-    if !ev.mods.alt && (ev.is_command('-') || ev.is_command('_')) {
-        s.zoom = next_zoom(s.zoom, -1);
-        return true;
-    }
-    if !ev.mods.alt && !ev.mods.shift && ev.is_command('0') {
-        s.zoom = DEFAULT_ZOOM;
-        return true;
+    // ⌘+ arrives as ⌘= (Shift or not) on most layouts. Let the image preview handle its own zoom.
+    if !matches!(s.overlay, ActiveOverlay::Image { .. }) {
+        if !ev.mods.alt && (ev.is_command('=') || ev.is_command('+')) {
+            s.zoom = next_zoom(s.zoom, 1);
+            return true;
+        }
+        if !ev.mods.alt && (ev.is_command('-') || ev.is_command('_')) {
+            s.zoom = next_zoom(s.zoom, -1);
+            return true;
+        }
+        if !ev.mods.alt && !ev.mods.shift && ev.is_command('0') {
+            s.zoom = DEFAULT_ZOOM;
+            return true;
+        }
     }
     if TOGGLE_STEPS.matches_tx(ev, tx) {
         s.toggle_latest_steps();
@@ -4413,6 +4431,18 @@ fn build_app() -> App<AppState> {
                 s.overlay = s.model_menu();
             }),
             ("images", demo::with_images),
+            ("image-viewer", |s: &mut AppState| {
+                demo::with_images(s);
+                s.overlay = ActiveOverlay::Image {
+                    key: (
+                        "thread-1".into(),
+                        ImageSource::File {
+                            path: "out/plot.png".into(),
+                        },
+                    ),
+                    title: "plot.png".into(),
+                };
+            }),
             ("diagrams", demo::with_diagrams),
             ("diagram-viewer", |s: &mut AppState| {
                 demo::with_diagrams(s);
@@ -4541,24 +4571,26 @@ fn build_app() -> App<AppState> {
 }
 
 /// Keeps [`AppState::now`] current while the shown thread runs a turn or a subagent, waking
-/// at each second so its duration ticks; idle, it asks for nothing.
-fn poll(s: &mut AppState, _: f64, tx: &mut Tx) -> bool {
+/// at each second so its duration ticks, and advances image viewer zoom glides; idle, it asks
+/// for nothing.
+fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
+    let mut changed = s.image_zoom.gliding() && s.image_zoom.poll(now, tx);
     if !s.clock_running() {
-        return s.stop_armed.take().is_some();
+        return changed || s.stop_armed.take().is_some();
     }
     // The "Esc again" hint goes once its window has passed.
     let expired = s.stop_armed.is_some() && !s.stop_hint_shown();
     if expired {
         s.stop_armed = None;
     }
-    let now = std::time::SystemTime::now()
+    let wall = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
     tx.wake_after(Duration::from_nanos(
-        1_000_000_000 - u64::from(now.subsec_nanos()),
+        1_000_000_000 - u64::from(wall.subsec_nanos()),
     ));
-    let changed = s.now != now.as_secs();
-    s.now = now.as_secs();
+    changed |= s.now != wall.as_secs();
+    s.now = wall.as_secs();
     changed || expired
 }
 
@@ -7690,5 +7722,82 @@ mod tests {
             texts_in(&rt, "connection-status"),
             vec![rt.state.daemon_addr.clone()]
         );
+    }
+
+    #[test]
+    fn clicking_pictures_expands_them_in_window_instead_of_external_viewer() {
+        let mut rt = headless();
+        demo::with_images(&mut rt.state);
+        rt.state.pictures.wait_all();
+        redraw(&mut rt);
+
+        // 1. Clicking a draft image thumbnail opens the in-window preview.
+        let draft_id = rt.state.draft_images[0].attachment.id.clone();
+        let draft_name = rt.state.draft_images[0].attachment.name.clone();
+        click(&mut rt, &format!("draft-image-{draft_id}"));
+        assert!(
+            matches!(
+                &rt.state.overlay,
+                ActiveOverlay::Image { key, title }
+                    if *key == attachment_key(&draft_id) && title == &draft_name
+            ),
+            "expected draft image overlay"
+        );
+        assert!(
+            !rects_of(&rt, "image-preview-picture").is_empty(),
+            "image preview renders inside the window"
+        );
+        assert_eq!(rt.state.last_notice, None, "no external open error");
+
+        // Zooming in works inside the viewer, and ⌘+ zooms the image rather than app UI text.
+        let app_zoom_before = rt.state.zoom;
+        let level_before = rt.state.image_zoom.level();
+        rt.key(cmd_key('+'));
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(rt.state.zoom, app_zoom_before, "app UI zoom stays unchanged");
+        assert!(
+            rt.state.image_zoom.level() > level_before,
+            "image zoomed in from {level_before}%"
+        );
+
+        // First Escape while zoomed fits back out; second Escape closes the preview.
+        press(&mut rt, Key::Escape);
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            matches!(rt.state.overlay, ActiveOverlay::Image { .. }),
+            "first Escape fits instead of closing when zoomed"
+        );
+        assert!(!rt.state.image_zoom.zoomed());
+        press(&mut rt, Key::Escape);
+        assert!(
+            matches!(rt.state.overlay, ActiveOverlay::None),
+            "second Escape closes the image viewer"
+        );
+
+        // 2. Clicking a prompt attachment image opens the viewer, and close button dismisses it.
+        click(&mut rt, "image-img-2");
+        assert!(matches!(
+            &rt.state.overlay,
+            ActiveOverlay::Image { key, title }
+                if *key == attachment_key("img-2") && title == "a.png"
+        ));
+        click(&mut rt, rune_kit::image_zoom::CLOSE_KEY);
+        assert!(matches!(rt.state.overlay, ActiveOverlay::None));
+
+        // 3. Opening a reply Markdown image opens the viewer with its file name as title.
+        rt.update(|s, tx| s.open_reply_image("out/plot.png", tx));
+        rt.frame(0.0);
+        assert!(matches!(
+            &rt.state.overlay,
+            ActiveOverlay::Image { key, title }
+                if key.0 == "thread-1"
+                    && matches!(&key.1, ImageSource::File { path } if path == "out/plot.png")
+                    && title == "plot.png"
+        ));
+        assert!(!rects_of(&rt, "image-preview-picture").is_empty());
     }
 }

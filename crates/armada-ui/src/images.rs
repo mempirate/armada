@@ -7,8 +7,11 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use armada_proto::{Attachment, ImageSource, MAX_PROMPT_IMAGE_BYTES, image_mime};
-use rune::{El, Image, ImageCache, Tx, el};
-use rune_kit::Kit;
+use rune::{Cx, El, Image, ImageCache, Transition, Tx, col, el, row, text};
+use rune_kit::{Kit, Preview, PreviewFrame, Spinner};
+
+use crate::AppState;
+use crate::palette::ActiveOverlay;
 
 /// What a picture is found by: the thread a reply image's path is relative to ("" for an
 /// attachment, which is the same in every thread), and its source.
@@ -32,8 +35,6 @@ pub(crate) enum Picture {
     Fetching,
     Loaded {
         image: Image,
-        bytes: Arc<[u8]>,
-        mime: String,
     },
     Failed(String),
 }
@@ -69,12 +70,12 @@ impl Pictures {
     }
 
     /// Starts decoding `bytes` as the picture for `key`.
-    pub(crate) fn load(&mut self, key: PictureKey, bytes: Arc<[u8]>, mime: String) {
+    pub(crate) fn load(&mut self, key: PictureKey, bytes: Arc<[u8]>, _mime: String) {
         let cache = self
             .cache
             .get_or_insert_with(|| ImageCache::new(Arc::new(|| {})));
-        let image = cache.load(Arc::clone(&bytes));
-        self.map.insert(key, Picture::Loaded { image, bytes, mime });
+        let image = cache.load(bytes);
+        self.map.insert(key, Picture::Loaded { image });
         self.rev += 1;
     }
 
@@ -122,31 +123,149 @@ impl Pictures {
         });
         Rc::new(shown.collect())
     }
+}
 
-    /// Writes picture `key` to a temporary file and opens it in the system's viewer.
-    pub(crate) fn open(&self, key: &PictureKey, tx: &mut Tx) -> Result<(), String> {
-        let Some(Picture::Loaded { bytes, mime, .. }) = self.map.get(key) else {
-            return Err("the image hasn't loaded".into());
-        };
-        let name = match &key.1 {
-            ImageSource::Attachment { id } => id.clone(),
-            ImageSource::File { path } => Path::new(path)
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("image")
-                .to_owned(),
-        };
-        let ext = match mime.as_str() {
-            "image/svg+xml" => "svg",
-            mime => armada_proto::image_extension(mime),
-        };
-        let dir = std::env::temp_dir().join("armada-images");
-        let path = dir.join(format!("{name}.{ext}"));
-        std::fs::create_dir_all(&dir)
-            .and_then(|()| std::fs::write(&path, bytes))
-            .map_err(|err| err.to_string())?;
-        tx.open_path(&path).map_err(|err| err.to_string())
+/// The in-window image viewer, when open: fits the picture inside the window over a scrim with
+/// drag-to-pan, pinch/⌘-scroll/buttons to zoom, double-click or `0` to fit, and Esc or clicking
+/// outside to close.
+pub(crate) fn build_viewer(s: &AppState, cx: &Cx<AppState>, k: &Kit, layer: &mut Vec<El>) {
+    let ActiveOverlay::Image { key, title } = &s.overlay else {
+        return;
+    };
+    let reduced = cx.is_reduced_motion();
+    let scrim = el()
+        .key("image-preview-scrim")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .fill(rune::Color::BLACK.alpha(if k.dark { 0.72 } else { 0.56 }))
+        .a11y_hidden();
+    let scrim = if reduced {
+        scrim.transition(Transition::none())
+    } else {
+        scrim
+            .transition(Transition::opacity())
+            .token_motion(k.motion.overlay)
+    };
+    layer.push(scrim);
+
+    let title_pill = (!title.is_empty()).then(|| {
+        let pill = row()
+            .key("image-preview-title")
+            .h(k.text_size(28.0))
+            .px(12.0)
+            .max_w(320.0)
+            .center_y()
+            .radius(k.radius.lg)
+            .fill(k.c.layer_01)
+            .child(
+                text(title.clone())
+                    .font(k.ty.ui)
+                    .color(k.c.text_base)
+                    .truncate(),
+            );
+        k.elevate(pill, &k.elevation.floating)
+    });
+
+    let label = if title.is_empty() {
+        "Image".to_owned()
+    } else {
+        title.clone()
+    };
+
+    match s.pictures.get(key) {
+        Some(Picture::Loaded { image })
+            if image.error().is_none()
+                && image
+                    .intrinsic_size()
+                    .is_some_and(|[w, h]| w > 0.0 && h > 0.0) =>
+        {
+            let natural = image.intrinsic_size().expect("checked positive size");
+            let picture = k.elevate(
+                el()
+                    .key("image-preview-picture")
+                    .pixels(image.pixels())
+                    .border(1.0, k.c.border_weak),
+                &k.elevation.overlay,
+            );
+            let (ww, wh) = cx.window_size();
+            let mut preview = Preview::new(
+                |s: &mut AppState| &mut s.image_zoom,
+                natural,
+                picture,
+            )
+            .label(label)
+            .on_close(|s: &mut AppState, tx: &mut Tx| s.close_overlay(tx));
+            if let Some(pill) = title_pill {
+                preview = preview.leading(pill);
+            }
+            layer.push(preview.build(&s.image_zoom, k, [ww, wh], reduced));
+        }
+        Some(Picture::Loaded { image }) if image.error().is_some() => {
+            let card = viewer_status_card("This image can't be shown.", None, k);
+            let mut frame = PreviewFrame::new(card)
+                .label(label)
+                .on_close(|s: &mut AppState, tx: &mut Tx| s.close_overlay(tx));
+            if let Some(pill) = title_pill {
+                frame = frame.leading(pill);
+            }
+            layer.push(frame.build(k));
+        }
+        Some(Picture::Failed(why)) => {
+            let card = viewer_status_card("This image can't be shown.", Some(why.as_str()), k);
+            let mut frame = PreviewFrame::new(card)
+                .label(label)
+                .on_close(|s: &mut AppState, tx: &mut Tx| s.close_overlay(tx));
+            if let Some(pill) = title_pill {
+                frame = frame.leading(pill);
+            }
+            layer.push(frame.build(k));
+        }
+        None | Some(Picture::Fetching) | Some(Picture::Loaded { .. }) => {
+            let card = k.elevate(
+                row()
+                    .key("image-preview-loading")
+                    .gap(8.0)
+                    .px(16.0)
+                    .py(12.0)
+                    .center_y()
+                    .radius(k.radius.md)
+                    .fill(k.c.layer_01)
+                    .border(1.0, k.c.border_weak)
+                    .child(Spinner::new().size(14.0).build(k))
+                    .child(text("Loading image…").font(k.ty.ui).color(k.c.text_muted)),
+                &k.elevation.overlay,
+            );
+            let mut frame = PreviewFrame::new(card)
+                .label(label)
+                .on_close(|s: &mut AppState, tx: &mut Tx| s.close_overlay(tx));
+            if let Some(pill) = title_pill {
+                frame = frame.leading(pill);
+            }
+            layer.push(frame.build(k));
+        }
     }
+}
+
+fn viewer_status_card(heading: &str, detail: Option<&str>, k: &Kit) -> El {
+    let card = col()
+        .key("image-preview-error")
+        .gap(4.0)
+        .px(18.0)
+        .py(14.0)
+        .max_w(360.0)
+        .center()
+        .radius(k.radius.md)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_weak)
+        .child(text(heading.to_owned()).font(k.ty.ui_medium).color(k.c.text_base))
+        .children(detail.map(|d| {
+            text(d.to_owned())
+                .font(k.ty.ui)
+                .color(k.c.text_muted)
+                .wrap()
+        }));
+    k.elevate(card, &k.elevation.overlay)
 }
 
 /// The pictures a thread's replies show, by source as written, for [`rune_kit::Markdown::images`].
