@@ -174,10 +174,14 @@ pub(crate) fn state() -> AppState {
             WorkspaceSummary {
                 path: WORKSPACE.into(),
                 skills: vec![skill("rune-ui"), skill("nanocode-sdk")],
+                worktree: None,
+                branch: Some("main".into()),
             },
             WorkspaceSummary {
                 path: SCRATCH.into(),
                 skills: Vec::new(),
+                worktree: None,
+                branch: None,
             },
         ],
         active_workspace: Some(WORKSPACE.into()),

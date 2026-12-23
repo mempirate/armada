@@ -615,6 +615,12 @@ pub struct WorkspaceSummary {
     /// The canonical path; threads name their workspace by it.
     pub path: String,
     pub skills: Vec<SkillSummary>,
+    /// Linked git worktree name, or `None` for a repo's main checkout or non-git directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
+    /// The workspace's current git branch, when checked out on one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
 }
 
 impl WorkspaceSummary {

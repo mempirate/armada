@@ -71,12 +71,33 @@ impl ConnectionState {
         }
     }
 
-    /// The status bar's dot: green once connected, amber while it isn't, grey for the demo.
-    fn dot(self, k: &Kit) -> Color {
+    /// The sidebar connection icon's colour: green when connected, amber while connecting or
+    /// reconnecting, muted in demo mode.
+    fn icon_color(self, k: &Kit) -> Color {
         match self {
             ConnectionState::Connected => k.c.success.icon,
             ConnectionState::Demo => k.c.icon_faint,
             ConnectionState::Connecting | ConnectionState::Reconnecting => k.c.warning.icon,
+        }
+    }
+
+    fn icon_glyph(self) -> &'static rune::Icon {
+        match self {
+            ConnectionState::Connected => glyph::CONNECTED,
+            ConnectionState::Connecting | ConnectionState::Reconnecting | ConnectionState::Demo => {
+                glyph::DISCONNECTED
+            }
+        }
+    }
+
+    fn status_help(self, addr: &str) -> String {
+        match self {
+            ConnectionState::Connected => format!("Connected to armadad at {addr}"),
+            ConnectionState::Connecting => format!("Connecting to armadad at {addr}…"),
+            ConnectionState::Reconnecting => {
+                format!("Disconnected from armadad at {addr} (reconnecting…)")
+            }
+            ConnectionState::Demo => format!("Demo mode (armadad at {addr})"),
         }
     }
 
@@ -269,6 +290,23 @@ impl AppState {
             .find(|m| m.harness != HarnessKind::LocalEcho)
             .or_else(|| self.models.first())?;
         Some((default.harness, default.id.as_str(), default.default_effort))
+    }
+
+    /// The workspace's git label (`<worktree>/<branch>`, omitting worktree in the main
+    /// checkout and branch when detached/non-git).
+    fn workspace_git_label(&self, path: &str) -> Option<String> {
+        let w = self.workspaces.iter().find(|w| w.path == path)?;
+        let worktree = w
+            .worktree
+            .as_deref()
+            .filter(|wt| !wt.is_empty() && *wt != "main");
+        let branch = w.branch.as_deref().filter(|br| !br.is_empty());
+        match (worktree, branch) {
+            (Some(wt), Some(br)) => Some(format!("{wt}/{br}")),
+            (Some(wt), None) => Some(wt.to_owned()),
+            (None, Some(br)) => Some(br.to_owned()),
+            (None, None) => None,
+        }
     }
 
     /// `harness`'s usage limits, when armadad has fetched any.
@@ -1869,23 +1907,6 @@ fn first_line(text: &str) -> Option<String> {
     })
 }
 
-/// A row's 20 point status slot: `mark` (a spinner, a dot), with `action` over it while
-/// the pointer is on the row.
-fn row_slot(mark: Option<El>, action: El, k: &Kit) -> El {
-    let side = k.text_size(20.0);
-    let mut slot = row().size(side, side).center();
-    if let Some(mark) = mark {
-        let mark = row().key("mark").size(side, side).center().child(mark);
-        slot = slot.child(mark.group_opacity(1.0, 0.0).a11y_hidden());
-    }
-    // Pointer only, like the kit's close button: the list's arrows step through rows.
-    let action = action
-        .key("action")
-        .absolute(0.0, 0.0)
-        .group_opacity(0.0, 1.0);
-    slot.child(action.focusable(false))
-}
-
 /// A sidebar section's header: a title, then a hairline to the end, with an optional count
 /// and trailing action. Pressing it opens or closes the section.
 #[allow(clippy::too_many_arguments)]
@@ -1996,18 +2017,15 @@ fn sidebar_view(s: &AppState, cx: &Cx<AppState>, k: &Kit) -> El {
             }
             label
         });
-        // "3h · The start of its reply"; out of its workspace's section, it also says where
-        // it's from.
         let mut preview = thread_preview(thread);
         if shelf != Shelf::Workspace {
             preview = format!("{} · {preview}", workspace_name(&thread.workspace));
         }
-        if let Some(when) = &when {
-            preview = format!("{when} · {preview}");
-        }
+        let git = s.workspace_git_label(&thread.workspace);
         let renaming = s.renaming.as_deref() == Some(thread.id.as_str());
         // Handlers capture only the id, so a reused row never goes stale.
         let build = || {
+            let c = &k.c;
             let id = thread.id.clone();
             let (select_id, rename_id) = (id.clone(), id.clone());
             let weight = if busy { 650.0 } else { 400.0 };
@@ -2015,19 +2033,17 @@ fn sidebar_view(s: &AppState, cx: &Cx<AppState>, k: &Kit) -> El {
                 weight,
                 ..k.ty.body
             };
+            let ink = if selected { c.text_base } else { c.text_muted };
+            let lead_side = k.text_size(16.0);
             let mark = if asks {
                 Some(transcript::waiting_dot(k))
             } else if busy {
                 let spinner = rune_kit::Spinner::new().size(k.text_size(12.0));
-                Some(spinner.color(k.c.icon_muted).build(k))
+                Some(spinner.color(c.icon_muted).build(k))
             } else if unread {
                 // A reply waits: in the warning colour when the turn failed.
                 let d = k.text_size(7.0);
-                let color = if failed {
-                    k.c.warning.icon
-                } else {
-                    k.c.bg_accent
-                };
+                let color = if failed { c.warning.icon } else { c.bg_accent };
                 Some(el().size(d, d).radius(d / 2.0).fill(color))
             } else {
                 None
@@ -2050,47 +2066,176 @@ fn sidebar_view(s: &AppState, cx: &Cx<AppState>, k: &Kit) -> El {
                 .control_size(ControlSize::Small)
                 .variant(IconButtonVariant::GhostMuted)
                 .build(k);
-            let mut r = SidebarRow::new(thread.title.as_str())
-                .height(k.text_size(48.0))
-                .depth(depth.min(MAX_INDENT))
-                .avatar(harness_avatar(thread.harness, 16.0, k))
-                .subtitle(preview.as_str())
-                .title_style(title_style)
-                .subtitle_style(k.ty.text_xsmall)
-                .selected(selected)
-                .on_select(move |s: &mut AppState, _| s.select_thread(&select_id))
-                .on_double_click(move |s: &mut AppState, _| s.start_rename(&rename_id))
-                .status(RowStatus::Other(row_slot(mark, action, k)));
-            if shelf == Shelf::Archived {
+            let avatar = row()
+                .key("avatar")
+                .size(lead_side, lead_side)
+                .center()
+                .child(harness_avatar(thread.harness, 16.0, k))
+                .a11y_hidden();
+            let label = if renaming {
+                rune::text_input(&s.rename_edit, title_style)
+                    .single_line()
+                    .key("rename")
+                    .label(thread.title.clone())
+                    .focus_selected(true)
+                    .focus_return("sidebar-list")
+                    .grow(1.0)
+                    .shrink()
+                    .color(c.text_base)
+                    .caret(c.text_base, k.selection())
+                    .on_edit(|s: &mut AppState| &mut s.rename_edit)
+                    .on_submit(|s: &mut AppState, tx: &mut Tx| {
+                        s.finish_rename(true);
+                        tx.focus(COMPOSER_INPUT_KEY, false);
+                    })
+                    .on_input_key(|s: &mut AppState, ev: &KeyEvent, tx: &mut Tx| {
+                        let esc = ev.key == rune::Key::Escape;
+                        if esc {
+                            s.finish_rename(false);
+                            tx.focus(COMPOSER_INPUT_KEY, false);
+                        }
+                        esc
+                    })
+            } else {
+                text(thread.title.clone())
+                    .key("label")
+                    .font(title_style)
+                    .color(ink)
+                    .truncate()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .a11y_hidden()
+            };
+            let timestamp = (!renaming).then_some(when.as_ref()).flatten().map(|when| {
+                text(when.clone())
+                    .key("when")
+                    .font(k.ty.text_xsmall)
+                    .color(c.text_faint)
+                    .a11y_hidden()
+            });
+            let mark_el = mark.map(|mark| row().key("mark").center().child(mark).a11y_hidden());
+            let trailing_meta = (timestamp.is_some() || mark_el.is_some()).then(|| {
+                row()
+                    .key("trailing-meta")
+                    .gap(6.0)
+                    .center_y()
+                    .group_opacity(1.0, 0.0)
+                    .children(timestamp)
+                    .children(mark_el)
+            });
+            let line1 = row()
+                .key("line1")
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(avatar)
+                .child(label)
+                .children(trailing_meta);
+            let git_el = git.as_ref().map(|git| {
+                row()
+                    .key("branch")
+                    .gap(3.0)
+                    .center_y()
+                    .shrink()
+                    .min_w(0.0)
+                    .a11y_hidden()
+                    .child(icon(glyph::BRANCH, 11.0).color(c.icon_faint))
+                    .child(
+                        text(git.clone())
+                            .font(k.ty.text_xsmall)
+                            .color(c.text_faint)
+                            .truncate()
+                            .shrink()
+                            .min_w(0.0),
+                    )
+            });
+            let sub_text = if git.is_some() && !preview.is_empty() {
+                format!("· {preview}")
+            } else {
+                preview.clone()
+            };
+            let subtitle = (!sub_text.is_empty()).then(|| {
+                text(sub_text)
+                    .key("subtitle")
+                    .font(k.ty.text_xsmall)
+                    .color(c.text_faint)
+                    .truncate()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .a11y_hidden()
+            });
+            let line2 = row()
+                .key("line2")
+                .w_full()
+                .pl(lead_side + 6.0)
+                .gap(4.0)
+                .center_y()
+                .children(git_el)
+                .children(subtitle);
+            let delete = (shelf == Shelf::Archived).then(|| {
                 // Deleting is for the archive: elsewhere a row only archives.
                 let close_id = id.clone();
-                let delete = IconButton::new(glyph::DELETE)
+                IconButton::new(glyph::DELETE)
                     .control_size(ControlSize::Small)
                     .variant(IconButtonVariant::GhostMuted)
                     .label("Delete thread")
                     .on_press(move |s: &mut AppState| s.close_thread(&close_id))
                     .build(k)
                     .key("delete")
-                    .group_opacity(0.0, 1.0)
-                    .focusable(false);
-                r = r.trailing(delete);
-            }
-            if renaming {
-                r = r.renaming(
-                    &s.rename_edit,
-                    |s: &mut AppState| &mut s.rename_edit,
-                    |s: &mut AppState, tx: &mut Tx| {
-                        s.finish_rename(true);
-                        tx.focus(COMPOSER_INPUT_KEY, false);
-                    },
-                    |s: &mut AppState, tx: &mut Tx| {
-                        s.finish_rename(false);
-                        tx.focus(COMPOSER_INPUT_KEY, false);
-                    },
-                );
+                    .focusable(false)
+            });
+            // Pointer only, like the kit's close button: the list's arrows step through rows.
+            let hover_actions = row()
+                .key("hover-actions")
+                .gap(2.0)
+                .center_y()
+                .pin(None, Some(0.0), Some(8.0), Some(0.0))
+                .group_opacity(0.0, 1.0)
+                .children(delete)
+                .child(action.key("action").focusable(false));
+            let a11y_name = match (&git, preview.is_empty()) {
+                (Some(git), false) => format!("{}, {git} · {preview}", thread.title),
+                (Some(git), true) => format!("{}, {git}", thread.title),
+                (None, false) => format!("{}, {preview}", thread.title),
+                (None, true) => thread.title.clone(),
+            };
+            let mut r = row()
+                .label(a11y_name)
+                .description(when.clone().unwrap_or_default())
+                .w_full()
+                .h(k.text_size(48.0))
+                .pl(8.0 + depth.min(MAX_INDENT) as f32 * 16.0)
+                .pr(8.0)
+                .center_y()
+                .radius(k.radius.md)
+                .motion(k.motion.control)
+                .hover_group()
+                .hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
+                .focusable(!renaming)
+                .focus_selected(selected && !renaming);
+            r = k.interactive(r);
+            if selected {
+                r = r.fill(c.pressed);
             }
             let help = format!("{} · {model_name}", thread.title);
-            let row = r.build(k).key(thread_row_key(&id)).help(help);
+            let row = r
+                .child(
+                    col()
+                        .key("lines")
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .child(line1)
+                        .child(line2),
+                )
+                .child(hover_actions)
+                .on_press(move |s: &mut AppState| s.select_thread(&select_id))
+                .on_double_press(move |s: &mut AppState| s.start_rename(&rename_id))
+                .role("listitem")
+                .key(thread_row_key(&id))
+                .help(help);
             if !renaming {
                 return row;
             }
@@ -2109,7 +2254,7 @@ fn sidebar_view(s: &AppState, cx: &Cx<AppState>, k: &Kit) -> El {
             (&thread.title, thread.harness, model_name),
             (thread.status as u8, unread, asks, shelf as u8, depth),
             (selected, s.dark, k.text_size(1.0).to_bits()),
-            preview.clone(),
+            (when.clone(), git.clone(), preview.clone()),
         );
         rune::memo(thread_row_key(&thread.id), version, build)
     };
@@ -2127,9 +2272,12 @@ fn sidebar_view(s: &AppState, cx: &Cx<AppState>, k: &Kit) -> El {
     };
 
     let mut sections = Vec::new();
-    // A section per workspace, each with its threads (newest first, as armadad orders them).
+    // A section per workspace that has active threads (newest first, as armadad orders them).
     for path in sidebar_workspaces(s) {
         let rows = rows_in(Shelf::Workspace, Some(path), &mut thread_row);
+        if rows.is_empty() {
+            continue;
+        }
         let open = !s.collapsed.contains(path);
         let new_path = path.to_owned();
         let new_thread = IconButton::new(glyph::ADD)
@@ -2282,6 +2430,34 @@ fn sidebar_view(s: &AppState, cx: &Cx<AppState>, k: &Kit) -> El {
     for section in sections {
         sidebar = sidebar.child(section);
     }
+    let connection = row()
+        .key("connection-status")
+        .w_full()
+        .h(28.0)
+        .px(8.0)
+        .gap(8.0)
+        .center_y()
+        .help(s.connection.status_help(&s.daemon_addr))
+        .child(
+            icon(s.connection.icon_glyph(), 14.0)
+                .color(s.connection.icon_color(k))
+                .a11y_hidden(),
+        )
+        .child(
+            text(s.daemon_addr.clone())
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .truncate_fade()
+                .shrink()
+                .min_w(0.0),
+        );
+    sidebar = sidebar.footer(
+        col()
+            .w_full()
+            .gap(6.0)
+            .child(el().w_full().h(1.0).fill(k.c.border_weak).a11y_hidden())
+            .child(connection),
+    );
     sidebar.build(k)
 }
 
@@ -2581,16 +2757,17 @@ fn inspector_view(s: &AppState, k: &Kit) -> El {
     let c = &k.c;
     let thread = s.current_thread();
     let workspace = s.new_thread_workspace();
-    let skills = workspace
+    let workspace_summary = workspace
         .as_deref()
-        .and_then(|path| s.workspaces.iter().find(|w| w.path == path))
-        .map_or(&[][..], |w| w.skills.as_slice());
+        .and_then(|path| s.workspaces.iter().find(|w| w.path == path));
+    let skills = workspace_summary.map_or(&[][..], |w| w.skills.as_slice());
+    let branch = workspace_summary.and_then(|w| w.branch.as_deref());
 
     let daemon_badge = Badge::new(s.connection.label())
         .variant(s.connection.badge())
         .build(k);
 
-    let details = DescriptionList::new()
+    let mut details = DescriptionList::new()
         .key("session-details")
         .label("Session details")
         .layout(DescriptionListLayout::Stacked)
@@ -2601,7 +2778,11 @@ fn inspector_view(s: &AppState, k: &Kit) -> El {
         .item_mono(
             "Workspace",
             workspace.clone().unwrap_or_else(|| "None open".into()),
-        )
+        );
+    if let Some(branch) = branch {
+        details = details.item_mono("Branch", branch);
+    }
+    let details = details
         .item_mono("Thread ID", thread.map_or("—", |t| t.id.as_str()))
         .item("Harness", thread.map_or("—", |t| t.harness.label()))
         .item_mono("Model", thread.map_or("—", |t| t.model.as_str()))
@@ -3100,73 +3281,34 @@ fn empty_state(s: &AppState, model: Option<&str>) -> (String, String) {
     }
 }
 
-/// The thin bar under the composer: the workspace's folder on the left, armadad's connection
-/// on the right.
-fn status_bar(s: &AppState, workspace: Option<&str>, k: &Kit) -> El {
+/// The thin bar shown under the composer while navigating messages (`Esc`).
+fn mode_bar(s: &AppState, k: &Kit) -> Option<El> {
+    if !matches!(s.mode, Mode::Navigate(_)) {
+        return None;
+    }
     let c = &k.c;
-    let folder = workspace.map(|path| {
-        row()
-            .gap(6.0)
-            .center_y()
-            .shrink()
-            .min_w(0.0)
-            .child(icon(glyph::FOLDER, 14.0).color(c.icon_faint).a11y_hidden())
-            .child(
-                text(path.to_owned())
-                    .font(k.ty.small)
-                    .color(c.text_faint)
-                    .truncate_fade()
-                    .shrink()
-                    .min_w(0.0),
-            )
-    });
-    let connection = row()
-        .key("connection-status")
-        .gap(6.0)
-        .center_y()
-        .help(format!("armadad at {}", s.daemon_addr))
-        .child(
-            el().size(6.0, 6.0)
-                .radius(3.0)
-                .fill(s.connection.dot(k))
-                .a11y_hidden(),
+    let (hint, color) = if s.confirm_rollback.is_some() {
+        (
+            "r again rolls back to here, dropping what came after · any other key cancels",
+            c.warning.fg,
         )
-        .child(
-            text(s.connection.label())
-                .font(k.ty.small)
-                .color(c.text_faint),
-        );
-    let mode = matches!(s.mode, Mode::Navigate(_)).then(|| {
-        let (hint, color) = if s.confirm_rollback.is_some() {
-            (
-                "r again rolls back to here, dropping what came after · any other key cancels",
-                c.warning.fg,
-            )
-        } else {
-            (
-                "j/k move · ⏎ steps · e edit · f fork · r roll back · i type",
-                c.text_faint,
-            )
-        };
+    } else {
+        (
+            "j/k move · ⏎ steps · e edit · f fork · r roll back · i type",
+            c.text_faint,
+        )
+    };
+    Some(
         row()
             .key("mode-hint")
+            .w_full()
+            .h(28.0)
+            .px(24.0)
             .gap(8.0)
-            .center_y()
+            .center()
             .child(text("NAVIGATE").font(k.ty.small_medium).color(c.text_muted))
-            .child(text(hint).font(k.ty.small).color(color))
-    });
-    row()
-        .key("status-bar")
-        .w_full()
-        .h(28.0)
-        .px(16.0)
-        .gap(12.0)
-        .center_y()
-        .justify_between()
-        .children(folder)
-        .child(rune::spacer())
-        .children(mode)
-        .child(connection)
+            .child(text(hint).font(k.ty.small).color(color)),
+    )
 }
 
 fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
@@ -3195,10 +3337,23 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .build(k)
         .key("inspector-toggle");
 
-    // "workspace / thread", left-aligned as in OpenCode.
+    // "workspace / thread" breadcrumb, followed by `<icon> <worktree>/<branch>` in secondary
+    // color (omitting worktree when in the main checkout, and branch when detached/non-git).
     let workspace_path = active
         .map(|t| t.workspace.clone())
         .or_else(|| s.new_thread_workspace());
+    let git_label = workspace_path
+        .as_deref()
+        .and_then(|path| s.workspace_git_label(path));
+    let git_context = git_label.map(|label| {
+        row()
+            .key("workspace-git")
+            .pl(6.0)
+            .gap(4.0)
+            .center_y()
+            .child(icon(glyph::BRANCH, 13.0).color(c.icon_muted).a11y_hidden())
+            .child(text(label).font(k.ty.small).color(c.text_muted))
+    });
     let breadcrumb = row()
         .key("breadcrumb")
         .pl(4.0)
@@ -3224,7 +3379,8 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                 .truncate_fade()
                 .shrink()
                 .min_w(0.0),
-        );
+        )
+        .children(git_context);
     let toolbar = Toolbar::new()
         .label(title)
         .leading(breadcrumb)
@@ -3492,10 +3648,11 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         )
         .child(composer_footer);
 
+    let nav_mode = mode_bar(s, k);
     let composer_wrap = col()
         .w_full()
         .px(24.0)
-        .pb(4.0)
+        .pb(if nav_mode.is_some() { 4.0 } else { 18.0 })
         .pt(8.0)
         .items_center()
         .children(active.and_then(|t| subagents::card(s, t, k)))
@@ -3513,7 +3670,7 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .on_drop_hover(|s: &mut AppState, over, _: &mut Tx| s.drop_hover = over)
         .child(transcript)
         .child(composer_wrap)
-        .child(status_bar(s, workspace_path.as_deref(), k));
+        .children(nav_mode);
 
     let body = SplitView::new(main_pane)
         .sidebar(
@@ -4220,7 +4377,7 @@ mod tests {
         let rx = connect(&mut rt);
         redraw(&mut rt);
         let row = texts_in(&rt, &thread_row_key("thread-1"));
-        assert!(row.iter().any(|t| t == "Compacting…"), "{row:?}");
+        assert!(row.iter().any(|t| t.contains("Compacting…")), "{row:?}");
         rt.state.draft = TextEdit::new("/compact");
         rt.state.send_draft(true);
         assert_eq!(rt.state.last_notice.as_deref(), Some(BUSY_NOTICE));
@@ -4505,12 +4662,14 @@ mod tests {
             workspace: WorkspaceSummary {
                 path: path.into(),
                 skills: Vec::new(),
+                worktree: None,
+                branch: None,
             },
         };
         rt.state.apply_server_event(opened("/work/website"));
         assert!(rx.try_iter().next().is_none());
 
-        // Once armadad has opened it, it's active, gets a section, and a thread starts in it.
+        // Once armadad has opened it, it's active and a thread starts in it.
         rt.state.apply_server_event(opened("/Users/me/src/website"));
         rt.state.apply_server_event(ServerEvent::WorkspaceOpened {
             requested: "~/src/website".into(),
@@ -4530,7 +4689,39 @@ mod tests {
             ),
             "{sent:?}"
         );
+        // Workspaces with no threads in them are hidden from the sidebar until a thread arrives.
+        assert!(rt.find(&workspace_key("/work/website")).is_none());
+        assert!(rt.find(&workspace_key("/Users/me/src/website")).is_none());
+
+        rt.state.apply_server_event(ServerEvent::ThreadUpdated {
+            thread: ThreadSnapshot {
+                id: "website-1".into(),
+                title: "New thread".into(),
+                workspace: "/Users/me/src/website".into(),
+                harness: HarnessKind::Claude,
+                model: "claude-opus-4-6".into(),
+                effort: EffortLevel::Medium,
+                status: ThreadStatus::Idle,
+                nanocode_session_id: None,
+                parent: None,
+                messages: Vec::new(),
+                queued: Vec::new(),
+                subagents: Vec::new(),
+                context_tokens: None,
+                created_at: Some(unix_now()),
+                seen_at: None,
+                archived: false,
+            },
+        });
+        redraw(&mut rt);
         assert!(rt.find(&workspace_key("/Users/me/src/website")).is_some());
+
+        // Closing its only thread removes the empty workspace from the sidebar again.
+        rt.state.apply_server_event(ServerEvent::ThreadClosed {
+            thread_id: "website-1".into(),
+        });
+        redraw(&mut rt);
+        assert!(rt.find(&workspace_key("/Users/me/src/website")).is_none());
     }
 
     #[test]
@@ -5145,7 +5336,7 @@ mod tests {
         let idle_texts = texts_in(&rt, &idle);
         let busy_texts = texts_in(&rt, &busy);
         assert!(
-            idle_texts.iter().any(|t| t.starts_with("5m · ")),
+            idle_texts.iter().any(|t| t == "5m"),
             "an idle row shows its age: {idle_texts:?}"
         );
         let spinners_in = |row: &str| {
@@ -5161,7 +5352,7 @@ mod tests {
         );
         assert_eq!(spinners_in(&idle), 0, "an idle row doesn't");
         assert!(
-            !busy_texts.iter().any(|t| t.starts_with("5m")),
+            !busy_texts.iter().any(|t| t == "5m"),
             "a running row has no age: {busy_texts:?}"
         );
 
@@ -5169,10 +5360,7 @@ mod tests {
         rt.advance_wall_time(std::time::Duration::from_secs(60));
         rt.frame(1.0 / 60.0);
         let idle_texts = texts_in(&rt, &idle);
-        assert!(
-            idle_texts.iter().any(|t| t.starts_with("6m · ")),
-            "{idle_texts:?}"
-        );
+        assert!(idle_texts.iter().any(|t| t == "6m"), "{idle_texts:?}");
     }
 
     /// Clicks the element keyed `key` inside the one keyed `within`.
@@ -6167,6 +6355,71 @@ mod tests {
             panic!("the viewer opened");
         };
         assert!(source.starts_with("graph LR"), "{source}");
+    }
+
+    #[test]
+    fn sidebar_shows_daemon_socket_and_breadcrumb_shows_git_context_after_title() {
+        let mut rt = headless();
+        // Connection indicator lives in the sidebar footer with the daemon socket address.
+        let elements = rt.elements();
+        let conn = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("connection-status"))
+            .expect("connection status");
+        assert!(
+            conn.path.contains("sidebar-footer"),
+            "expected connection-status in sidebar-footer, got {}",
+            conn.path
+        );
+        assert_eq!(
+            texts_in(&rt, "connection-status"),
+            vec![rt.state.daemon_addr.clone()]
+        );
+        // No workspace path or status bar under the composer.
+        assert!(rt.find("status-bar").is_none());
+
+        // Main checkout with branch omits worktree and shows `<branch>` after the breadcrumb,
+        // and under the thread title in the sidebar with timestamp on the title line.
+        assert_eq!(
+            texts_in(&rt, "breadcrumb"),
+            vec!["armada", "/", "Armada Prototype", "main"]
+        );
+        assert_eq!(texts_in(&rt, "workspace-git"), vec!["main"]);
+        let row_texts = texts_in(&rt, &thread_row_key("thread-1"));
+        assert!(
+            row_texts.iter().any(|t| t == "main"),
+            "expected branch under thread title in sidebar: {row_texts:?}"
+        );
+
+        // Linked worktree with branch shows `<worktree>/<branch>`.
+        rt.state.workspaces[0].worktree = Some("feat-auth".into());
+        rt.state.workspaces[0].branch = Some("auth-fix".into());
+        redraw(&mut rt);
+        assert_eq!(texts_in(&rt, "workspace-git"), vec!["feat-auth/auth-fix"]);
+        let row_texts = texts_in(&rt, &thread_row_key("thread-1"));
+        assert!(
+            row_texts.iter().any(|t| t == "feat-auth/auth-fix"),
+            "expected worktree/branch in sidebar: {row_texts:?}"
+        );
+
+        // Linked worktree without branch omits branch and shows `<worktree>`.
+        rt.state.workspaces[0].branch = None;
+        redraw(&mut rt);
+        assert_eq!(texts_in(&rt, "workspace-git"), vec!["feat-auth"]);
+
+        // Switching to a workspace without worktree or branch omits the git indicator.
+        rt.state.select_thread("thread-6");
+        redraw(&mut rt);
+        assert!(rt.find("workspace-git").is_none());
+        assert_eq!(
+            texts_in(&rt, "breadcrumb"),
+            vec!["scratch", "/", "GPU text shaping spike"]
+        );
+        let scratch_texts = texts_in(&rt, &thread_row_key("thread-6"));
+        assert!(
+            scratch_texts.iter().all(|t| !t.contains("main")),
+            "no branch shown for non-git workspace: {scratch_texts:?}"
+        );
     }
 
     #[test]

@@ -94,6 +94,56 @@ pub fn discover_skills(workspace: &Path) -> Vec<SkillSummary> {
         .collect()
 }
 
+/// The linked git worktree name (omitted for the main checkout) and current git branch
+/// checked out in `workspace`, read directly from `.git` / `HEAD`.
+pub fn discover_git_info(workspace: &Path) -> (Option<String>, Option<String>) {
+    let Some((git_dir, linked_worktree)) = workspace.ancestors().find_map(|dir| {
+        let dot_git = dir.join(".git");
+        if dot_git.is_dir() {
+            return Some((dot_git, None));
+        }
+        if dot_git.is_file() {
+            let text = std::fs::read_to_string(&dot_git).ok()?;
+            let target = text
+                .lines()
+                .find_map(|line| line.trim().strip_prefix("gitdir:"))?
+                .trim();
+            if target.is_empty() {
+                return None;
+            }
+            let path = Path::new(target);
+            let git_dir = if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                dir.join(path)
+            };
+            let worktree = (git_dir.parent().and_then(Path::file_name)
+                == Some(std::ffi::OsStr::new("worktrees")))
+            .then(|| {
+                git_dir
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .filter(|name| !name.is_empty() && *name != "main")
+                    .map(str::to_owned)
+            })
+            .flatten();
+            return Some((git_dir, worktree));
+        }
+        None
+    }) else {
+        return (None, None);
+    };
+    let branch = std::fs::read_to_string(git_dir.join("HEAD"))
+        .ok()
+        .and_then(|head| {
+            let head = head.trim();
+            head.strip_prefix("ref: refs/heads/")
+                .filter(|branch| !branch.is_empty())
+                .map(str::to_owned)
+        });
+    (linked_worktree, branch)
+}
+
 /// Replaces the file at `path` with `bytes` in one step, so it's never half written.
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp");
@@ -130,8 +180,8 @@ pub(crate) enum Inbox {
     WorkspaceOpened(ClientId, String, std::result::Result<PathBuf, String>),
     /// The answer to a client's `SearchFiles`, found off the main loop.
     FilesFound(ClientId, ServerEvent),
-    /// A workspace's skills, rescanned.
-    Skills(PathBuf, Vec<SkillSummary>),
+    /// A workspace's skills and git branch, rescanned.
+    WorkspaceScanned(PathBuf, WorkspaceState),
     /// An update from the task with this id.
     Task(u64, TaskUpdate),
     /// Nanocode started a turn in this session, whose agent was idle.
@@ -691,10 +741,17 @@ struct Backend {
     fetch_usage: bool,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WorkspaceState {
+    skills: Vec<SkillSummary>,
+    worktree: Option<String>,
+    branch: Option<String>,
+}
+
 struct DaemonState {
     models: Vec<ModelEntry>,
-    /// Workspaces with threads or opened by a client, and their skills.
-    workspaces: BTreeMap<PathBuf, Vec<SkillSummary>>,
+    /// Workspaces with threads or opened by a client, and their skills and git branch.
+    workspaces: BTreeMap<PathBuf, WorkspaceState>,
     /// The files of the workspace searched last: only one is kept, to bound the memory.
     files: Option<(PathBuf, std::sync::Arc<FileIndex>)>,
     runtimes: std::result::Result<Runtimes, String>,
@@ -778,7 +835,7 @@ impl DaemonState {
             workspaces: self
                 .workspaces
                 .iter()
-                .map(|(path, skills)| workspace_summary(path, skills.clone()))
+                .map(|(path, state)| workspace_summary(path, state))
                 .collect(),
             models: self.models.clone(),
             usage: self.usage.values().cloned().collect(),
@@ -1006,20 +1063,26 @@ impl DaemonState {
         });
     }
 
-    /// Adds a workspace (if new), announces it, and rescans its skills off the main loop.
+    /// Adds a workspace (if new), announces it, and rescans its skills and git branch off
+    /// the main loop.
     fn add_workspace(&mut self, path: PathBuf) {
-        let skills = self.workspaces.entry(path.clone()).or_default().clone();
+        let state = self.workspaces.entry(path.clone()).or_default().clone();
         self.clients.broadcast(&ServerEvent::WorkspaceUpdated {
-            workspace: workspace_summary(&path, skills),
+            workspace: workspace_summary(&path, &state),
         });
-        self.rescan_skills(path);
+        self.rescan_workspace(path);
     }
 
-    fn rescan_skills(&self, path: PathBuf) {
+    fn rescan_workspace(&self, path: PathBuf) {
         let inbox = self.inbox.clone();
         nanocode_executor::spawn_blocking(move || {
-            let skills = discover_skills(&path);
-            let _ = inbox.send(Inbox::Skills(path, skills));
+            let (worktree, branch) = discover_git_info(&path);
+            let state = WorkspaceState {
+                skills: discover_skills(&path),
+                worktree,
+                branch,
+            };
+            let _ = inbox.send(Inbox::WorkspaceScanned(path, state));
         });
     }
 
@@ -1052,13 +1115,13 @@ impl DaemonState {
                 self.clients.send(client, &answer);
             }
             Inbox::FilesFound(client, found) => self.clients.send(client, &found),
-            Inbox::Skills(path, skills) => {
+            Inbox::WorkspaceScanned(path, scanned) => {
                 if let Some(known) = self.workspaces.get_mut(&path)
-                    && *known != skills
+                    && *known != scanned
                 {
-                    known.clone_from(&skills);
+                    *known = scanned;
                     self.clients.broadcast(&ServerEvent::WorkspaceUpdated {
-                        workspace: workspace_summary(&path, skills),
+                        workspace: workspace_summary(&path, known),
                     });
                 }
             }
@@ -1174,7 +1237,7 @@ impl DaemonState {
                 let snapshot = self.snapshot_event();
                 self.clients.send(client, &snapshot);
                 for path in self.workspaces.keys().cloned().collect::<Vec<_>>() {
-                    self.rescan_skills(path);
+                    self.rescan_workspace(path);
                 }
                 // Pick up sessions started elsewhere (e.g. by the `nanocode` CLI) since.
                 if let Some(catalog) = self.catalog.clone() {
@@ -2805,10 +2868,12 @@ impl DaemonState {
                 if self.threads[idx].agent.is_none() {
                     self.keep_agent(idx, bound.map(|b| *b));
                 }
+                let workspace = self.threads[idx].workspace();
                 // A turn spends the subscription's allowance: show what's left.
                 self.settle(idx, outcome, started);
                 // With the size of its context now.
                 self.save_thread(idx);
+                self.rescan_workspace(workspace);
                 self.refresh_usage(harness, USAGE_MIN_AGE);
                 self.run_queued(idx);
             }
@@ -3098,10 +3163,12 @@ fn model_label(models: &[ModelEntry], thread: &ThreadSnapshot) -> String {
     format!("{} · {model}", thread.harness.label())
 }
 
-fn workspace_summary(path: &Path, skills: Vec<SkillSummary>) -> WorkspaceSummary {
+fn workspace_summary(path: &Path, state: &WorkspaceState) -> WorkspaceSummary {
     WorkspaceSummary {
         path: path.display().to_string(),
-        skills,
+        skills: state.skills.clone(),
+        worktree: state.worktree.clone(),
+        branch: state.branch.clone(),
     }
 }
 
@@ -5197,5 +5264,63 @@ mod tests {
         );
         assert!(resolve_workspace(&format!("{here}/Cargo.toml")).is_err());
         assert!(resolve_workspace("/definitely/not/here").is_err());
+    }
+
+    #[test]
+    fn discovers_git_info_for_repos_worktrees_and_detached_heads() {
+        let root = std::env::temp_dir().join(format!("armada-git-info-{}", new_id()));
+        let repo = root.join("repo");
+        let nested = repo.join("crates/app");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/feat/git-ui\n").unwrap();
+        assert_eq!(
+            discover_git_info(&nested),
+            (None, Some("feat/git-ui".to_owned()))
+        );
+
+        // Detached HEAD has no branch.
+        std::fs::write(
+            repo.join(".git/HEAD"),
+            "892728b1234567890abcdef1234567890abcdef1\n",
+        )
+        .unwrap();
+        assert_eq!(discover_git_info(&repo), (None, None));
+
+        // Linked git worktree where `.git` points to `.../.git/worktrees/<name>`.
+        let wt_git = repo.join(".git/worktrees/feat-auth");
+        let wt = root.join("wt");
+        std::fs::create_dir_all(&wt_git).unwrap();
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(wt_git.join("HEAD"), "ref: refs/heads/auth-fix\n").unwrap();
+        std::fs::write(
+            wt.join(".git"),
+            "gitdir: ../repo/.git/worktrees/feat-auth\n",
+        )
+        .unwrap();
+        assert_eq!(
+            discover_git_info(&wt),
+            (Some("feat-auth".to_owned()), Some("auth-fix".to_owned()))
+        );
+
+        // Linked git worktree named `main` omits the worktree name.
+        let wt_main_git = repo.join(".git/worktrees/main");
+        let wt_main = root.join("wt-main");
+        std::fs::create_dir_all(&wt_main_git).unwrap();
+        std::fs::create_dir_all(&wt_main).unwrap();
+        std::fs::write(wt_main_git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(
+            wt_main.join(".git"),
+            "gitdir: ../repo/.git/worktrees/main\n",
+        )
+        .unwrap();
+        assert_eq!(discover_git_info(&wt_main), (None, Some("main".to_owned())));
+
+        // Non-git directory returns (None, None).
+        let plain = root.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        assert_eq!(discover_git_info(&plain), (None, None));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

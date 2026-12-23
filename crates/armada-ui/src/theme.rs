@@ -16,7 +16,10 @@ pub mod glyph {
     pub static ADD: &Icon = &icons::PLUS_SMALL;
     pub static RENAME: &Icon = &icons::PENCIL_LINE;
     pub static FORK: &Icon = &icons::FORK;
+    pub static BRANCH: &Icon = &icons::BRANCH;
     pub static COMPACT: &Icon = &icons::COLLAPSE;
+    pub static CONNECTED: &Icon = &CONNECTED_ICON;
+    pub static DISCONNECTED: &Icon = &DISCONNECTED_ICON;
     pub static FOLDER: &Icon = &icons::FOLDER;
     pub static FILE: &Icon = &icons::FILE_DOCUMENT;
     pub static REMOVE: &Icon = &icons::CLOSE_SMALL;
@@ -34,6 +37,18 @@ pub mod glyph {
     pub static ZOOM_IN: &Icon = &icons::OUTLINE_MAGNIFIER_PLUS;
     pub static ZOOM_OUT: &Icon = &icons::OUTLINE_MAGNIFIER_MINUS;
     pub static FIT: &Icon = &icons::OUTLINE_EXPAND;
+
+    static CONNECTED_ICON: Icon = Icon {
+        name: "armada-connected",
+        view: 24.0,
+        body: r#"<path d="M16.3 7.7L22 2M2 22L7.7 16.3M9.3 17.3a2.4 2.4 0 0 0 3.4 0L15 15l-6-6-2.3 2.3a2.4 2.4 0 0 0 0 3.4ZM9 9l6 6 2.3-2.3a2.4 2.4 0 0 0 0-3.4l-2.6-2.6a2.4 2.4 0 0 0-3.4 0Z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+    };
+
+    static DISCONNECTED_ICON: Icon = Icon {
+        name: "armada-disconnected",
+        view: 24.0,
+        body: r#"<path d="M19 5L22 2M2 22L5 19M6.3 20.3a2.4 2.4 0 0 0 3.4 0L12 18l-6-6-2.3 2.3a2.4 2.4 0 0 0 0 3.4ZM7.5 13.5L10 11M10.5 16.5L13 14M12 6l6 6 2.3-2.3a2.4 2.4 0 0 0 0-3.4l-2.6-2.6a2.4 2.4 0 0 0-3.4 0Z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+    };
 }
 
 /// The light palette, sampled from the reference screenshot (`image_1.png`): yellow-tinted warm
