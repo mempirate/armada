@@ -78,9 +78,9 @@ Sign in to the agents you want first. Claude and Codex use Nanocode's saved logi
 - [x] Stop hardcoding context window
 - [x] Duplicated skill discovery: the daemon's discover_skills and the UI's discover_local_skills contain the same code.
 - [x] Two model lists: the UI shows default_model_catalog() until the daemon's list arrives. The Antigravity entries (Gemini 3 and 2.5) are the outdated placeholders the plan says to replace.
-- [x] Thinking shows while a turn runs, and folds with the other steps once it ends
-  - [x] Ctrl+O hides the running turn's tool calls, or opens a finished turn's steps
-  - [ ] Codex too (waits for [nanocode#1626](https://github.com/nanocodexyz/nanocode/issues/1626))
+- [x] A running turn shows its messages between its steps (tool calls and thinking); once it ends, only the answer
+  - [x] Ctrl+O hides the running turn's steps, or opens a finished turn's
+  - [ ] Thinking from Codex (waits for [nanocode#1626](https://github.com/nanocodexyz/nanocode/issues/1626))
 - [ ] ⌘+num for thread focusing
 - [ ] shift tab to rotate between threads
 - [x] Zooming in and out ⌘+ and ⌘-

@@ -196,13 +196,13 @@ pub(crate) struct AppState {
     pub(crate) overlay: ActiveOverlay,
     /// The diagram viewer's zoom and pan (see [`diagrams::build_viewer`]).
     pub(crate) diagram_zoom: rune_kit::ZoomPan,
-    /// Parts the user opened in assistant messages (or folded, for thoughts), by message id.
+    /// Parts the user opened in assistant messages, by message id.
     open_parts: HashMap<String, BTreeSet<usize>>,
     /// The assistant messages of finished turns whose steps the user opened, by id.
     open_steps: HashSet<String>,
-    /// The running turns whose tool calls the user hid, by the id of their first message (see
+    /// The running turns whose steps the user hid, by the id of their first message (see
     /// [`running_turn`]).
-    hidden_tools: HashSet<String>,
+    hidden_steps: HashSet<String>,
     /// Whether the lines of subagents at work are folded into their summary.
     fold_working_subagents: bool,
     /// Whether finished subagents show a line each, rather than only their summary.
@@ -255,7 +255,7 @@ impl AppState {
             diagram_zoom: rune_kit::ZoomPan::new(),
             open_parts: HashMap::new(),
             open_steps: HashSet::new(),
-            hidden_tools: HashSet::new(),
+            hidden_steps: HashSet::new(),
             fold_working_subagents: false,
             show_finished_subagents: false,
             now: unix_now(),
@@ -1328,7 +1328,7 @@ impl AppState {
         }
     }
 
-    /// Hides or shows the running turn's tool calls (Ctrl+O). With no turn running, opens or
+    /// Hides or shows the running turn's steps (Ctrl+O). With no turn running, opens or
     /// folds the latest one's steps. Earlier turns stay, so the transcript above doesn't move.
     fn toggle_latest_steps(&mut self) {
         let latest = self.current_thread().and_then(|t| {
@@ -1342,8 +1342,8 @@ impl AppState {
         }
     }
 
-    /// Opens or folds an assistant message's steps, or hides or shows its turn's tool calls
-    /// while that runs.
+    /// Opens or folds an assistant message's steps, or hides or shows its whole turn's while
+    /// that runs.
     fn toggle_steps(&mut self, message_id: &str) {
         let running = self.current_thread().and_then(|t| {
             let turn = &t.messages[running_turn(&t.messages)?..];
@@ -1351,7 +1351,7 @@ impl AppState {
             of_turn.then(|| turn[0].id.clone())
         });
         let (chosen, id) = match running {
-            Some(turn) => (&mut self.hidden_tools, turn),
+            Some(turn) => (&mut self.hidden_steps, turn),
             None => (&mut self.open_steps, message_id.to_owned()),
         };
         if !chosen.remove(&id) {
@@ -1378,7 +1378,7 @@ impl AppState {
         self.turn_running() && self.stop_armed.is_some_and(|at| at.elapsed() < STOP_WINDOW)
     }
 
-    /// Opens or folds a part of an assistant message.
+    /// Opens or closes a part of an assistant message.
     fn toggle_part(&mut self, message_id: &str, index: usize) {
         if index == transcript::STEPS {
             return self.toggle_steps(message_id);
@@ -3442,11 +3442,9 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             };
             let running = running_turn(&thread.messages);
             let turn = running.map_or(&[][..], |start| &thread.messages[start..]);
-            let hide_tools = turn.first().is_some_and(|m| s.hidden_tools.contains(&m.id));
-            let is_tool = |part: &&armada_proto::MessagePart| {
-                matches!(part, armada_proto::MessagePart::Tool(_))
-            };
-            let tools = turn.iter().flat_map(|m| &m.parts).filter(is_tool).count();
+            let hidden = turn.first().is_some_and(|m| s.hidden_steps.contains(&m.id));
+            let parts = turn.iter().flat_map(|m| &m.parts);
+            let count = parts.filter(|part| transcript::is_step(part)).count();
             for (i, msg) in thread.messages.iter().enumerate() {
                 let header = msg.role == MessageRole::Assistant && {
                     let harness = msg.harness.unwrap_or(HarnessKind::Claude);
@@ -3459,8 +3457,8 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                 let view = transcript::View {
                     steps: if running.is_some_and(|start| i >= start) {
                         // Only the status line says how many.
-                        let tools = if msg.streaming { tools } else { 0 };
-                        transcript::Steps::Live { tools, hide_tools }
+                        let count = if msg.streaming { count } else { 0 };
+                        transcript::Steps::Live { count, hidden }
                     } else {
                         let open = s.open_steps.contains(&msg.id);
                         transcript::Steps::Settled { open }
@@ -3783,8 +3781,8 @@ const TRANSCRIPT_PAD_X: f32 = 24.0;
 /// Space each side of an assistant reply in the reading column.
 const REPLY_PAD_X: f32 = 4.0;
 
-/// Ctrl+O, the literal Control key (not ⌘): hides or shows the running turn's tool calls, or
-/// opens or folds the latest turn's steps.
+/// Ctrl+O, the literal Control key (not ⌘): hides or shows the running turn's steps, or opens
+/// or folds the latest turn's.
 static TOGGLE_STEPS: LazyLock<Chord> =
     LazyLock::new(|| Chord::parse("ctrl+o").expect("a valid chord"));
 
@@ -4040,7 +4038,7 @@ fn build_app() -> App<AppState> {
                     .collect();
             }),
             ("thinking", demo::with_thinking),
-            ("thinking-only", |s: &mut AppState| {
+            ("steps-hidden", |s: &mut AppState| {
                 demo::with_thinking(s);
                 s.toggle_latest_steps();
             }),
@@ -4639,32 +4637,39 @@ mod tests {
         shown.iter().any(|text| text.contains(needle))
     }
 
-    const FIRST_THOUGHT: &str = "tests and read any failures";
-    const SECOND_THOUGHT: &str = "wants the old flag kept";
-
     #[test]
-    fn a_running_turn_shows_its_thoughts_and_ctrl_o_hides_only_its_tool_calls() {
+    fn a_running_turn_shows_its_messages_and_ctrl_o_hides_its_steps() {
         let mut rt = headless();
         demo::with_thinking(&mut rt.state);
         redraw(&mut rt);
         // The turn's calls before and after the steer it read, and one of an earlier turn.
         let (before, after, earlier) = ("cargo test --workspace", "cargo test cli", "cargo check");
-        let thoughts =
-            |rt: &Runtime<AppState>| reads(rt, FIRST_THOUGHT) && reads(rt, SECOND_THOUGHT);
-        assert!(thoughts(&rt) && reads(&rt, before) && reads(&rt, after));
+        let messages = |rt: &Runtime<AppState>| {
+            reads(rt, "start with the whole suite") && reads(rt, "keep it as an alias")
+        };
+        let steps = |rt: &Runtime<AppState>| [before, after, "Thought"].map(|step| reads(rt, step));
+        assert!(messages(&rt));
+        assert_eq!(steps(&rt), [true; 3]);
         assert!(!reads(&rt, earlier));
+        // Thoughts stay closed until they're clicked.
+        let thought = "Failures come with";
+        assert!(!reads(&rt, thought));
+        rt.state.toggle_part("msg-4", 0);
+        redraw(&mut rt);
+        assert!(reads(&rt, thought));
 
         ctrl_o(&mut rt);
-        assert!(thoughts(&rt), "the thoughts stay");
-        assert!(!reads(&rt, before) && !reads(&rt, after) && !reads(&rt, earlier));
-        assert!(reads(&rt, "Show 3 tools"));
+        assert!(messages(&rt), "the messages stay");
+        assert_eq!(steps(&rt), [false; 3]);
+        assert!(!reads(&rt, thought) && reads(&rt, "Show 5 steps (Ctrl+O)"));
         for _ in 0..120 {
             rt.frame(1.0 / 60.0);
         }
-        click(&mut rt, "toggle-tools");
-        assert!(thoughts(&rt) && reads(&rt, before) && reads(&rt, after));
+        click(&mut rt, "toggle-steps");
+        assert!(messages(&rt));
+        assert_eq!(steps(&rt), [true; 3]);
 
-        // Once it's over, only the answer is left, also where the calls were hidden.
+        // Once it's over, only the answer is left, also where the steps were hidden.
         ctrl_o(&mut rt);
         let thread = rt.state.current_thread_mut().unwrap();
         let reply = thread.messages.last_mut().unwrap();
@@ -4672,23 +4677,11 @@ mod tests {
         reply.streaming = false;
         redraw(&mut rt);
         assert!(reads(&rt, "Everything passes."));
-        assert!(!reads(&rt, FIRST_THOUGHT) && !reads(&rt, SECOND_THOUGHT) && !reads(&rt, after));
-        // Then Ctrl+O opens the steps, with the tool calls.
+        assert!(!reads(&rt, "start with the whole suite") && !reads(&rt, "keep it as an alias"));
+        assert_eq!(steps(&rt), [false; 3]);
+        // Then Ctrl+O opens the latest steps, with the messages between them.
         ctrl_o(&mut rt);
-        assert!(reads(&rt, SECOND_THOUGHT) && reads(&rt, after) && !reads(&rt, earlier));
-    }
-
-    #[test]
-    fn a_thought_folds_to_its_first_line() {
-        let mut rt = headless();
-        demo::with_thinking(&mut rt.state);
-        redraw(&mut rt);
-        let rest = "Failures come with";
-        assert!(reads(&rt, rest));
-        click_in(&mut rt, "msg-4-part-0", "fold");
-        assert!(reads(&rt, FIRST_THOUGHT) && !reads(&rt, rest));
-        click_in(&mut rt, "msg-4-part-0", "fold");
-        assert!(reads(&rt, rest));
+        assert!(reads(&rt, "keep it as an alias") && reads(&rt, after) && !reads(&rt, earlier));
     }
 
     #[test]

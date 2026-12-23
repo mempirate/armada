@@ -523,7 +523,8 @@ pub(crate) fn streaming_turn() -> [ChatMessage; 2] {
     [prompt, answer]
 }
 
-/// The `thinking` scenes: a turn that thinks between its tool calls and read a steer.
+/// The `thinking` and `steps-hidden` scenes: a turn that thinks and says what it does between
+/// its tool calls, and read a steer.
 pub(crate) fn with_thinking(s: &mut AppState) {
     *s = state();
     let [prompt, mut first] = streaming_turn();
@@ -533,6 +534,7 @@ pub(crate) fn with_thinking(s: &mut AppState) {
              the command to use, so that comes first.\n\nFailures come with a lot of compiler \
              output, so I'll look at the summary of each crate and only then at single tests.",
         ),
+        text("I'll start with the whole suite, then look at each failure."),
         tool(ToolKind::Read, READ, "AGENTS.md", OK, Some(8), ""),
         tool(
             ToolKind::Shell,
