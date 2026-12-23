@@ -24,3 +24,7 @@ Read the project skills before touching the corresponding subsystem:
   `cargo run -p armada-ui -- --snap /tmp/armada-ui.png --settle --size 1120x720 --scale 2 --scene demo`
   `cargo run -p armada-ui -- --tree /tmp/armada-ui-tree.json --settle --size 1120x720 --scene demo`
   Without `--scene` the app shows its "Connecting to armadad…" state; `--list-scenes` lists the others (`streaming`, `workspace`, `models`, …).
+
+## Git
+
+- When asked to commit, commit straight to `main`. Don't create a branch unless asked to.
