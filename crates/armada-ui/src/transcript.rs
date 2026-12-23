@@ -12,13 +12,13 @@ use armada_proto::{ChatMessage, MessagePart, ToolKind, ToolPart, ToolState};
 use rune::{Color, El, ScrollSpec, col, el, icon, row, spacer, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, Collapsible, ControlSize, CopyButton, Kit,
-    Markdown, MarkdownStyle, Spinner, glyphs,
+    Markdown, MarkdownStyle, Spinner,
 };
 
 use crate::AppState;
 use crate::diagrams::{self, DiagramRoom};
+use crate::glyph;
 use crate::images::ReplyImages;
-use crate::theme::glyph;
 use std::path::Path;
 
 /// Row height of tool calls, thoughts and the status lane.
@@ -417,9 +417,9 @@ pub(crate) fn marked(state: Option<ToolState>, title: El, k: &Kit) -> El {
     let mark = state.map(|state| match state {
         ToolState::Waiting => waiting_dot(k),
         ToolState::Running => Spinner::new().size(12.0).build(k),
-        ToolState::Completed => icon(&glyphs::CHECK, 12.0).color(k.c.success.icon),
-        ToolState::Failed => icon(&glyphs::CLOSE, 12.0).color(k.c.danger.icon),
-        ToolState::Stopped | ToolState::Declined => icon(&glyphs::DASH, 12.0).color(k.c.icon_faint),
+        ToolState::Completed => icon(glyph::CHECK, 12.0).color(k.c.success.icon),
+        ToolState::Failed => icon(glyph::CLOSE, 12.0).color(k.c.danger.icon),
+        ToolState::Stopped | ToolState::Declined => icon(glyph::DASH, 12.0).color(k.c.icon_faint),
     });
     marked_with(mark, title)
 }

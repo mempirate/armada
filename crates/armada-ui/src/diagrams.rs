@@ -14,8 +14,8 @@ use rune_kit::{
 };
 
 use crate::AppState;
+use crate::glyph;
 use crate::palette::ActiveOverlay;
-use crate::theme::glyph;
 
 /// The reading column's widest, as the transcript lays it out.
 pub(crate) const COLUMN_MAX_W: f32 = 780.0;

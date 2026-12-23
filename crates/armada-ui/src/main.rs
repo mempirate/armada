@@ -4,6 +4,7 @@ mod accent;
 mod demo;
 mod diagrams;
 mod fuzzy;
+mod glyph;
 mod images;
 mod mentions;
 mod palette;
@@ -41,7 +42,7 @@ use rune_kit::{
     DescriptionListLayout, Divider, IconButton, IconButtonVariant, Kit, ListRow, Progress,
     ProgressCircle, TextArea, Toast, ToastRegion,
 };
-use theme::{glyph, harness_avatar, kit, provider_icon};
+use theme::{harness_avatar, kit, provider_icon};
 
 /// Figtree (variable, upright and italic), then the opencode theme's Inter and IBM Plex Mono.
 const UI_FONTS: &[&[u8]] = &[

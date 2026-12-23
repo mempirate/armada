@@ -17,8 +17,8 @@ use rune_kit::{Kit, PopupItem, PopupList};
 
 use crate::AppState;
 use crate::fuzzy::{highlighted_label, match_path, query_chars};
+use crate::glyph;
 use crate::palette::nav_step;
-use crate::theme::glyph;
 
 /// The most threads the list shows, over the files.
 const MAX_THREADS: usize = 5;

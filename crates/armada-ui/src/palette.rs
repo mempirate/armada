@@ -10,7 +10,8 @@ use rune_kit::{Dialog, Keybind, Kit, PopupItem, PopupList, TextInput};
 use crate::AppState;
 use crate::accent::{AccentColor, PRESETS};
 use crate::fuzzy::{fuzzy_match, fuzzy_scan, highlighted_label, query_chars};
-use crate::theme::{glyph, harness_avatar, provider_icon};
+use crate::glyph;
+use crate::theme::{harness_avatar, provider_icon};
 
 static EFFORT_NONE_ICON: Icon = Icon {
     name: "armada-effort-none",

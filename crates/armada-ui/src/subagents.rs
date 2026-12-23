@@ -6,7 +6,7 @@ use armada_proto::{MessagePart, Subagent, SubagentState, ThreadSnapshot, TokenUs
 use rune::{El, ScrollSpec, col, row, spacer, text};
 use rune_kit::{Collapsible, ControlSize, Kit};
 
-use crate::theme::glyph;
+use crate::glyph;
 use crate::{AppState, format_tokens, transcript};
 
 /// Height cap of the lines before they scroll.

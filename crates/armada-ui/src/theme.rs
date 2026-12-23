@@ -1,4 +1,4 @@
-//! Armada's look on top of the opencode kit: its warm palette, harness marks in muted brand hues, and the icons it uses.
+//! Armada's look on top of the opencode kit: its warm palette, its icons, and harness marks in muted brand hues.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -6,53 +6,9 @@ use std::rc::Rc;
 use armada_proto::HarnessKind;
 use rune::{Color, El, Icon, icon, row, text};
 use rune_kit::{DialogMetrics, Kit, PopupRowMetrics};
-use rune_theme_opencode::icons;
 
 use crate::accent::{Accent, AccentColor};
-
-/// OpenCode's icons, by what Armada uses them for.
-pub mod glyph {
-    use super::{Icon, icons};
-
-    pub static SEND: &Icon = &icons::ARROW_UP;
-    pub static NEW_THREAD: &Icon = &icons::NEW_SESSION;
-    pub static ADD: &Icon = &icons::PLUS_SMALL;
-    pub static RENAME: &Icon = &icons::PENCIL_LINE;
-    pub static FORK: &Icon = &icons::FORK;
-    pub static BRANCH: &Icon = &icons::BRANCH;
-    pub static COMPACT: &Icon = &icons::COLLAPSE;
-    pub static CONNECTED: &Icon = &CONNECTED_ICON;
-    pub static DISCONNECTED: &Icon = &DISCONNECTED_ICON;
-    pub static FOLDER: &Icon = &icons::FOLDER;
-    pub static FILE: &Icon = &icons::FILE_DOCUMENT;
-    pub static REMOVE: &Icon = &icons::CLOSE_SMALL;
-    pub static MODEL: &Icon = &icons::MODELS;
-    pub static PROMPT: &Icon = &icons::PROMPT;
-    pub static THOUGHT: &Icon = &icons::BRAIN;
-    pub static DISCLOSE: &Icon = &icons::CHEVRON_RIGHT;
-    pub static CURRENT: &Icon = &icons::CHECK_SMALL;
-    pub static INSPECTOR: &Icon = &icons::LAYOUT_RIGHT;
-    pub static ARCHIVE: &Icon = &icons::ARCHIVE;
-    pub static RESTORE: &Icon = &icons::OUTLINE_UNDO;
-    pub static DELETE: &Icon = &icons::OUTLINE_TRASH;
-    pub static INBOX: &Icon = &icons::BUBBLE_5;
-    pub static EXPAND: &Icon = &icons::OUTLINE_MAXIMIZE;
-    pub static ZOOM_IN: &Icon = &icons::OUTLINE_MAGNIFIER_PLUS;
-    pub static ZOOM_OUT: &Icon = &icons::OUTLINE_MAGNIFIER_MINUS;
-    pub static FIT: &Icon = &icons::OUTLINE_EXPAND;
-
-    static CONNECTED_ICON: Icon = Icon {
-        name: "armada-connected",
-        view: 24.0,
-        body: r#"<path d="M16.3 7.7L22 2M2 22L7.7 16.3M9.3 17.3a2.4 2.4 0 0 0 3.4 0L15 15l-6-6-2.3 2.3a2.4 2.4 0 0 0 0 3.4ZM9 9l6 6 2.3-2.3a2.4 2.4 0 0 0 0-3.4l-2.6-2.6a2.4 2.4 0 0 0-3.4 0Z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
-    };
-
-    static DISCONNECTED_ICON: Icon = Icon {
-        name: "armada-disconnected",
-        view: 24.0,
-        body: r#"<path d="M19 5L22 2M2 22L5 19M6.3 20.3a2.4 2.4 0 0 0 3.4 0L12 18l-6-6-2.3 2.3a2.4 2.4 0 0 0 0 3.4ZM7.5 13.5L10 11M10.5 16.5L13 14M12 6l6 6 2.3-2.3a2.4 2.4 0 0 0 0-3.4l-2.6-2.6a2.4 2.4 0 0 0-3.4 0Z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
-    };
-}
+use crate::glyph;
 
 /// The light palette, sampled from the reference screenshot (`image_1.png`): yellow-tinted warm
 /// surfaces and cool near-black ink. The accent is the user's choice: see [`crate::accent`].
@@ -133,6 +89,7 @@ pub fn kit(dark: bool, color: AccentColor) -> Rc<Kit> {
         // The sidebar paints its selected row in `pressed`.
         k.c.pressed = accent.selection;
         k.set_ext(accent);
+        k.glyph = glyph::kit_glyphs(k.glyph);
         k.roles.link = Some(k.c.text_base);
         k.metrics.dialog = Some(DialogMetrics {
             radius: 12.0,
