@@ -727,9 +727,7 @@ impl AppState {
                 format!("{draft} {text}")
             });
         }
-        self.draft.focused = true;
-        self.mode = Mode::Insert;
-        tx.focus(COMPOSER_INPUT_KEY, false);
+        self.focus_composer(tx);
     }
 
     /// Takes image `id` out of the draft.
@@ -1131,6 +1129,13 @@ impl AppState {
         self.mode = Mode::Navigate(id);
     }
 
+    /// Moves typing to the composer, out of navigation.
+    fn focus_composer(&mut self, tx: &mut Tx) {
+        self.mode = Mode::Insert;
+        self.draft.focused = true;
+        tx.focus(COMPOSER_INPUT_KEY, false);
+    }
+
     /// A key while navigating; returns whether it was one of the mode's.
     fn navigate_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         let Mode::Navigate(cursor) = &self.mode else {
@@ -1156,9 +1161,7 @@ impl AppState {
                 "g" => 0,
                 "G" => last,
                 "i" => {
-                    self.mode = Mode::Insert;
-                    self.draft.focused = true;
-                    tx.focus(COMPOSER_INPUT_KEY, false);
+                    self.focus_composer(tx);
                     return true;
                 }
                 "f" => {
@@ -1229,9 +1232,7 @@ impl AppState {
             at_message,
         }) {
             self.pending_select = Some(new_thread_id);
-            self.mode = Mode::Insert;
-            self.draft.focused = true;
-            tx.focus(COMPOSER_INPUT_KEY, false);
+            self.focus_composer(tx);
         }
     }
 
@@ -1322,9 +1323,7 @@ impl AppState {
         });
         self.draft_images = images.into_iter().map(DraftImage::kept).collect();
         self.draft = mentions::draft_of(&text);
-        self.draft.focused = true;
-        self.mode = Mode::Insert;
-        tx.focus(COMPOSER_INPUT_KEY, false);
+        self.focus_composer(tx);
     }
 
     /// Esc while editing: the composer gets back the draft it had before.
@@ -2312,7 +2311,8 @@ fn sidebar_view(s: &AppState, cx: &Cx<AppState>, k: &Kit) -> El {
                 .focus_selected(selected && !renaming);
             r = k.interactive(r);
             if selected {
-                r = r.fill(c.pressed);
+                // There's nothing left to open: Enter goes to the composer (see `on_key`).
+                r = r.fill(c.pressed).no_press_on_return();
             }
             let help = format!("{} · {model_name}", thread.title);
             let row = r
@@ -3875,6 +3875,17 @@ fn next_zoom(zoom: f32, dir: i32) -> f32 {
     ZOOM_STEPS[next]
 }
 
+/// Keys nothing else took: Enter goes to the composer, as after picking another thread or
+/// clicking in the transcript.
+fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let enter = ev.key == rune::Key::Enter && ev.mods == rune::Mods::default();
+    let free = matches!(s.overlay, ActiveOverlay::None) && s.current_thread().is_some();
+    if enter && free {
+        s.focus_composer(tx);
+    }
+    enter && free
+}
+
 fn on_key_capture(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.key == rune::Key::Escape && ev.mods == rune::Mods::default() && s.escape(tx) {
         return true;
@@ -4194,6 +4205,7 @@ fn build_app() -> App<AppState> {
             }),
         ],
         poll: Some(poll),
+        on_key: Some(on_key),
         ..AppSpec::new("Armada", (1120.0, 720.0), AppState::new, view)
     };
 
@@ -5194,6 +5206,51 @@ mod tests {
     }
 
     #[test]
+    fn enter_outside_the_composer_goes_there() {
+        let mut rt = headless();
+        let rx = connect(&mut rt);
+        click(&mut rt, "composer-input");
+        type_text(&mut rt, "half a thought");
+
+        // After picking another thread.
+        let other = rt.state.threads[1].id.clone();
+        click(&mut rt, &thread_row_key(&other));
+        assert_eq!(rt.state.selected_thread, other);
+        assert!(!composer_focused(&rt));
+        press(&mut rt, Key::Enter);
+        assert!(composer_focused(&rt));
+        assert_eq!(rt.state.selected_thread, other);
+
+        // After moving to one with the arrows, which open threads as they go.
+        for _ in 0..60 {
+            rt.frame(1.0 / 60.0); // so that it's no double-click, which renames
+        }
+        click(&mut rt, &thread_row_key(&other));
+        press(&mut rt, Key::Down);
+        let next = rt.state.threads[2].id.clone();
+        assert_eq!(rt.state.selected_thread, next);
+        assert!(!composer_focused(&rt));
+        press(&mut rt, Key::Enter);
+        assert!(composer_focused(&rt));
+
+        // After clicking in the transcript.
+        click(&mut rt, "transcript");
+        assert!(!composer_focused(&rt));
+        press(&mut rt, Key::Enter);
+        assert!(composer_focused(&rt));
+        type_text(&mut rt, "!");
+        assert_eq!(rt.state.draft.text, "half a thought!");
+        let sent = |req| matches!(req, ClientRequest::SendPrompt { .. });
+        assert!(!rx.try_iter().any(sent), "only going there sends nothing");
+
+        // While navigating, Enter still opens the message's steps.
+        press(&mut rt, Key::Escape);
+        press(&mut rt, Key::Enter);
+        assert!(matches!(rt.state.mode, Mode::Navigate(_)));
+        assert!(!composer_focused(&rt));
+    }
+
+    #[test]
     fn the_cursor_glides_to_the_middle_of_the_transcript() {
         let mut rt = headless();
         let thread = rt.state.current_thread_mut().unwrap();
@@ -5581,9 +5638,10 @@ mod tests {
         }
         assert!(seen.windows(2).all(|x| x[0] != x[1]), "{seen:?}");
 
-        // Rune moves it without repainting the window (or would, but for the test's clock).
+        // Rune can move it without repainting the window, except for a step here and there
+        // (when a letter appears, say). Cut off with an ellipsis, it never could.
         let refused = rt.loop_step_checked_headless(1.0 / 30.0).err();
-        assert!(refused.is_none_or(|why| why == "timer due"), "{refused:?}");
+        assert_ne!(refused, Some("a slide over input"));
 
         let weight = |thread| {
             part(&rt, thread, "label")

@@ -22,6 +22,7 @@
 - [x] Interrupt with ESC
 - [x] ESC enters navigation mode (j, k) for going up and down messages
   - [x] I enters insert mode
+  - [x] Outside it, Enter goes to the composer from anywhere in a thread
   - [x] e edits, f forks, r rolls back to the message under the cursor
   - [x] Go back to turns from before an armadad restart (needs per-turn checkpoints on disk)
 - [x] Stop hardcoding context window
