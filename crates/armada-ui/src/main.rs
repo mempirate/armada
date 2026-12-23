@@ -244,7 +244,7 @@ impl AppState {
             mode: Mode::Insert,
             editing: None,
             confirm_rollback: None,
-            zoom: 1.0,
+            zoom: DEFAULT_ZOOM,
             sidebar: PaneState::new(260.0).range(180.0, 420.0),
             inspector: PaneState::new(296.0).range(230.0, 440.0).collapsed(),
             collapsed: HashSet::new(),
@@ -3874,6 +3874,9 @@ static TOGGLE_SUBAGENTS: LazyLock<Chord> =
 /// The zoom levels ⌘+ and ⌘- step through, as in Chromium.
 const ZOOM_STEPS: [f32; 11] = [0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0];
 
+/// The zoom Armada starts at and ⌘0 goes back to, one of [`ZOOM_STEPS`].
+const DEFAULT_ZOOM: f32 = 1.1;
+
 /// The zoom step after `zoom` in direction `dir` (+1 in, -1 out), staying at the ends.
 fn next_zoom(zoom: f32, dir: i32) -> f32 {
     let at = ZOOM_STEPS
@@ -3914,7 +3917,7 @@ fn on_key_capture(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if !ev.mods.alt && !ev.mods.shift && ev.is_command('0') {
-        s.zoom = 1.0;
+        s.zoom = DEFAULT_ZOOM;
         return true;
     }
     if TOGGLE_STEPS.matches_tx(ev, tx) {
@@ -5571,7 +5574,7 @@ mod tests {
         let before = width(&rt);
         rt.key(cmd_key('='));
         rt.frame(1.0 / 60.0);
-        assert_eq!(rt.state.zoom, 1.1);
+        assert_eq!(rt.state.zoom, 1.25);
         rt.key(KeyEvent {
             key: Key::Command('='),
             mods: Mods {
@@ -5581,7 +5584,7 @@ mod tests {
             },
         });
         rt.frame(1.0 / 60.0);
-        assert_eq!(rt.state.zoom, 1.25);
+        assert_eq!(rt.state.zoom, 1.5);
         for _ in 0..20 {
             rt.key(cmd_key('-'));
         }
@@ -5589,7 +5592,7 @@ mod tests {
         assert_eq!(rt.state.zoom, 0.5, "zooming out stops at the last step");
         rt.key(cmd_key('0'));
         rt.frame(1.0 / 60.0);
-        assert_eq!(rt.state.zoom, 1.0);
+        assert_eq!(rt.state.zoom, DEFAULT_ZOOM);
         assert_eq!(width(&rt), before);
         assert_eq!(next_zoom(2.0, 1), 2.0);
     }
@@ -5990,6 +5993,7 @@ mod tests {
         };
 
         let mut rt = headless();
+        rt.state.zoom = 1.0; // it looks for the underline in points
         rt.state.threads[0].messages = vec![ChatMessage::new(
             "styled-link".into(),
             MessageRole::Assistant,
@@ -6846,7 +6850,7 @@ mod tests {
 
     #[test]
     fn wide_diagrams_take_the_pane_and_small_ones_keep_the_column() {
-        let rt = diagrams_scene((1600.0, 1000.0));
+        let rt = diagrams_scene((1600.0 * DEFAULT_ZOOM, 1000.0 * DEFAULT_ZOOM));
         let [small, big] = rects_of(&rt, "diagram-0")[..] else {
             panic!("two diagram cards");
         };
@@ -6854,7 +6858,11 @@ mod tests {
             panic!("one transcript");
         };
         let inner = pane[2] - 2.0 * TRANSCRIPT_PAD_X;
-        assert_eq!(small[2], diagrams::COLUMN_MAX_W - 2.0 * REPLY_PAD_X);
+        let column = diagrams::COLUMN_MAX_W - 2.0 * REPLY_PAD_X;
+        assert!(
+            (small[2] - column).abs() < 0.1,
+            "{small:?} fills the column"
+        );
         assert!(big[2] > small[2] + 400.0, "{big:?} breaks out of {small:?}");
         assert!(big[2] <= inner, "{big:?} stays in the pane {pane:?}");
         let centre = |r: [f32; 4]| r[0] + r[2] / 2.0;
