@@ -25,15 +25,15 @@ rune-kit = { git = "https://github.com/anomalyco/rune", rev = "0d3b016b85bc78ebe
 rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "0d3b016b85bc78ebecd6634d0bed019a9b364b83" }
 
 # Pinned Nanocode (nanocodexyz/nanocode)
-nanocode = { git = "https://github.com/nanocodexyz/nanocode", rev = "324fba62ad2ad0a99fc364310b66ef7439ad1b1b", default-features = false, features = ["codex", "code-mode", "pi", "antigravity", "subagents"] }
-nanocode-executor = { git = "https://github.com/nanocodexyz/nanocode", rev = "324fba62ad2ad0a99fc364310b66ef7439ad1b1b" }
-nanocode-http = { git = "https://github.com/nanocodexyz/nanocode", rev = "324fba62ad2ad0a99fc364310b66ef7439ad1b1b" }
-nanocode-home = { git = "https://github.com/nanocodexyz/nanocode", rev = "324fba62ad2ad0a99fc364310b66ef7439ad1b1b" }
-nanocode-sync = { git = "https://github.com/nanocodexyz/nanocode", rev = "324fba62ad2ad0a99fc364310b66ef7439ad1b1b" }
+nanocode = { git = "https://github.com/nanocodexyz/nanocode", rev = "a6962dbb97247153f2f9ee490d364783ecc4a866", default-features = false, features = ["codex", "code-mode", "pi", "antigravity", "subagents"] }
+nanocode-executor = { git = "https://github.com/nanocodexyz/nanocode", rev = "a6962dbb97247153f2f9ee490d364783ecc4a866" }
+nanocode-http = { git = "https://github.com/nanocodexyz/nanocode", rev = "a6962dbb97247153f2f9ee490d364783ecc4a866" }
+nanocode-home = { git = "https://github.com/nanocodexyz/nanocode", rev = "a6962dbb97247153f2f9ee490d364783ecc4a866" }
+nanocode-sync = { git = "https://github.com/nanocodexyz/nanocode", rev = "a6962dbb97247153f2f9ee490d364783ecc4a866" }
 # psh: the shell nanocode runs agent commands through; the host executable serves it.
-nanocode-psh = { git = "https://github.com/nanocodexyz/nanocode", rev = "324fba62ad2ad0a99fc364310b66ef7439ad1b1b" }
-nanocode-psh-embedded = { git = "https://github.com/nanocodexyz/nanocode", rev = "324fba62ad2ad0a99fc364310b66ef7439ad1b1b" }
-psh = { package = "nanocode-psh-shell", git = "https://github.com/nanocodexyz/nanocode", rev = "324fba62ad2ad0a99fc364310b66ef7439ad1b1b" }
+nanocode-psh = { git = "https://github.com/nanocodexyz/nanocode", rev = "a6962dbb97247153f2f9ee490d364783ecc4a866" }
+nanocode-psh-embedded = { git = "https://github.com/nanocodexyz/nanocode", rev = "a6962dbb97247153f2f9ee490d364783ecc4a866" }
+psh = { package = "nanocode-psh-shell", git = "https://github.com/nanocodexyz/nanocode", rev = "a6962dbb97247153f2f9ee490d364783ecc4a866" }
 
 [profile.dev]
 debug = "line-tables-only"

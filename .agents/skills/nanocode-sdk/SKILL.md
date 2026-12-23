@@ -9,7 +9,7 @@ description: >-
 
 # Nanocode SDK Skill (`nanocodexyz/nanocode`)
 
-Pinned revision: `324fba62ad2ad0a99fc364310b66ef7439ad1b1b` (`https://github.com/nanocodexyz/nanocode`).
+Pinned revision: `a6962dbb97247153f2f9ee490d364783ecc4a866` (`https://github.com/nanocodexyz/nanocode`).
 
 ## Look Up the API Before Reading Source
 
@@ -122,6 +122,6 @@ let mut result = std::pin::pin!(turn.result());
 ## Durability & Architectural Notes
 
 - **GateLog is linear append-only:** Each session is a single append-only log with periodic snapshots (no in-place tree branching). Implement **fork/handoff** by creating a new session seeded from a checkpoint/snapshot or handoff summary (`ForkRequest` / `ForkPoint` / `Lineage`).
-- **`Agent::fork` alone is never stored** (nanocode #1613), though `flush` succeeds: resume the fork from its own checkpoint, as `ForkStore::keep` does (`forks.rs`).
+- **`Agent::fork` stores its own turns** (nanocode #1613 fixed in #1616), so the forked `Agent` can be used directly; nothing is written until its first turn, so `ForkStore::save_checkpoint` keeps a checkpoint for restarts before then (`forks.rs`).
 - **Credentials:** `OpenAi::default()` and `ClaudeClient::default()` use Nanocode's standard SDK credential discovery (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or saved Nanocode auth). Support a clean local/demo fallback in Armada when no API key is configured so the prototype runs immediately out of the box.
 - **Hands & Tailscale:** `nanocode::hand` (`Hand::connect`, `Hand::listen`) and `HandTailscale` / `RemoteCodeModeHost` connect remote execution environments to the brain over WebSocket without requiring open inbound ports.

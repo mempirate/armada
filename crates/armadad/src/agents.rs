@@ -946,7 +946,15 @@ impl ForkJob {
             },
         };
         let fork = match source.agent.fork(self.point).await {
-            Ok((fork, _)) => self.runtime.forks.keep(&runtime, fork).await,
+            Ok((fork, events)) => {
+                if let Err(err) = self.runtime.forks.save_checkpoint(&fork).await {
+                    send(TaskUpdate::Notice(format!(
+                        "Could not save the fork before its first turn, so it won't survive a \
+                         restart until you prompt it: {err}"
+                    )));
+                }
+                Ok((fork, events))
+            }
             Err(err) => Err(err.to_string()),
         };
         let (harness, model, effort) = (source.harness, source.model.clone(), source.effort);
@@ -1075,8 +1083,8 @@ pub(crate) const ONLY_READ: &str = "\n\nFor now, use no tools and answer only \"
 /// so they go into the conversation for whoever writes the summary to find. Codex sees a
 /// developer message there. Claude only gets one with its next turn, so there it takes one:
 /// a prompt, out of the user's sight (https://github.com/nanocodexyz/nanocode/issues/1618). A
-/// fork takes it too when it has had no turn (`unstarted`): Nanocode can't compact Claude's
-/// yet, and doesn't store what's left of Codex's
+/// fork takes it too when it has had no turn (`unstarted`): Nanocode rejects manual
+/// compaction until a session has recorded a rendering template on its first turn
 /// (https://github.com/nanocodexyz/nanocode/issues/1619).
 async fn compact(
     bound: &BoundAgent,

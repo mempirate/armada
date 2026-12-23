@@ -1,15 +1,10 @@
-//! Keeps forked sessions, which Nanocode doesn't store by itself
-//! (https://github.com/nanocodexyz/nanocode/issues/1613).
+//! Keeps what a thread shows that Nanocode's store doesn't have on its own.
 //!
-//! A session [`Agent::fork`] makes is never written to the gate log, though everything about
-//! it reports success: it is gone when armadad exits. A session *resumed* from a checkpoint
-//! is written, so each fork is resumed from its own ([`ForkStore::keep`]). That still leaves
-//! two things out, kept in files under `$ARMADA_HOME/forks`:
+//! A session [`Agent::fork`] makes stores its own turns in the gate log, but two things are
+//! still kept in files under `$ARMADA_HOME/forks`:
 //! - Nothing is written before the fork's first turn: `<session>.checkpoint.json` is what to
-//!   resume it from until then.
+//!   resume it from if armadad restarts before then ([`ForkStore::save_checkpoint`]).
 //! - Its transcript starts at the fork: `<session>.json` holds the messages before it.
-//!
-//! Once a fork is stored like any other session, that part can go.
 //!
 //! A session's transcript also starts over when it's compacted, by the user or by itself:
 //! `<session>.json` then holds what the thread showed by then ([`Kept`]).
@@ -21,7 +16,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use armada_proto::{ChatMessage, new_id};
+use armada_proto::ChatMessage;
 use nanocode::{Agent, AgentEvents, Nanocode, SessionCheckpoint};
 use serde::{Deserialize, Serialize};
 
@@ -108,29 +103,19 @@ impl ForkStore {
         crate::write_atomic(&path, bytes)
     }
 
-    /// Replaces the just forked `fork` with the same conversation in a session that lasts.
-    pub(crate) async fn keep(
-        &self,
-        runtime: &Nanocode,
-        fork: Agent,
-    ) -> Result<(Agent, AgentEvents), String> {
-        let checkpoint = fork.checkpoint().await;
-        let forked = fork.session_id().to_owned();
-        crate::agents::close_agent(fork).await;
-        let checkpoint = checkpoint
+    /// Saves a checkpoint of the just forked `fork`, so it comes back if armadad restarts
+    /// before its first turn.
+    pub(crate) async fn save_checkpoint(&self, fork: &Agent) -> Result<(), String> {
+        let checkpoint = fork
+            .checkpoint()
+            .await
             .and_then(|checkpoint| checkpoint.to_json())
             .map_err(|err| err.to_string())?;
-        // Under an id of its own: Nanocode has the fork's log open already, and won't take
-        // it up again. The id is new, so nothing in the conversation has it.
-        let session = new_id();
-        let checkpoint = checkpoint.replace(&forked, &session);
-        self.write(self.checkpoint_path(&session), checkpoint.as_bytes())
-            .map_err(|err| format!("saving the fork: {err}"))?;
-        let resumed = resume(runtime, &checkpoint).await;
-        if resumed.is_err() {
-            self.started(&session);
-        }
-        resumed
+        self.write(
+            self.checkpoint_path(fork.session_id()),
+            checkpoint.as_bytes(),
+        )
+        .map_err(|err| format!("saving the fork: {err}"))
     }
 
     /// Resumes the fork `session`, when it was kept and has had no finished turn.
@@ -207,4 +192,253 @@ async fn resume(runtime: &Nanocode, checkpoint: &str) -> Result<(Agent, AgentEve
     let checkpoint = SessionCheckpoint::from_json(checkpoint).map_err(|err| err.to_string())?;
     let resumed = runtime.resume(checkpoint).await;
     resumed.map_err(|err| err.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use armada_proto::new_id;
+    use nanocode::claude::transport::{
+        HttpError, HttpFuture, HttpRequest, HttpResponse, HttpTransport,
+    };
+    use nanocode::codex::transport::host::{
+        ConnectedHost, HostConnectRequest, HostConnectionMetadata, HostError, HostFuture,
+        HostHttpBody, HostHttpResponse, HostTransport,
+    };
+    use nanocode::codex::{OpenAiAuth, ResponsesTransport};
+    use nanocode::{
+        Claude, ClaudeClient, ClaudeHarness, ClaudeModel, Codex, CodexHarness, ForkRequest, Model,
+        OpenAi, PromptRequest, Thinking, gates,
+    };
+    use nanocode_http::types::{HeaderMap, StatusCode};
+
+    use crate::extract::AnyExtract;
+
+    struct FakeClaude(AtomicUsize);
+    impl HttpTransport for FakeClaude {
+        fn post(&self, _req: HttpRequest) -> HttpFuture<'_, Result<HttpResponse, HttpError>> {
+            let n = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+            let sse = format!(
+                concat!(
+                    "event: message_start\n",
+                    "data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"msg_{n}\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude-sonnet-5-5\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{{\"input_tokens\":10,\"output_tokens\":1}}}}}}\n\n",
+                    "event: content_block_start\n",
+                    "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n",
+                    "event: content_block_delta\n",
+                    "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"reply {n}\"}}}}\n\n",
+                    "event: content_block_stop\n",
+                    "data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n",
+                    "event: message_delta\n",
+                    "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\",\"stop_sequence\":null}},\"usage\":{{\"output_tokens\":2}}}}\n\n",
+                    "event: message_stop\n",
+                    "data: {{\"type\":\"message_stop\"}}\n\n"
+                ),
+                n = n
+            );
+            let mut headers = HeaderMap::new();
+            headers.insert("content-type", "text/event-stream".parse().unwrap());
+            let body = Box::pin(nanocode_sync::stream::once(
+                async move { Ok(sse.into_bytes()) },
+            ));
+            Box::pin(async move { Ok(HttpResponse::new(StatusCode::OK, headers, body)) })
+        }
+    }
+
+    struct OnceBody(Option<Vec<u8>>);
+    impl HostHttpBody for OnceBody {
+        fn next(&mut self) -> HostFuture<'_, Result<Option<Vec<u8>>, HostError>> {
+            let bytes = self.0.take();
+            Box::pin(async move { Ok(bytes) })
+        }
+    }
+
+    struct FakeCodex(AtomicUsize);
+    impl HostTransport for FakeCodex {
+        fn connect<'a>(
+            &'a self,
+            _request: HostConnectRequest<'a>,
+        ) -> HostFuture<'a, Result<ConnectedHost, HostError>> {
+            Box::pin(async { Err(HostError::new("ws disabled")) })
+        }
+        fn http<'a>(
+            &'a self,
+            _request: HostConnectRequest<'a>,
+            _body: &'a str,
+        ) -> HostFuture<'a, Result<HostHttpResponse, HostError>> {
+            let n = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+            let sse = format!(
+                concat!(
+                    "event: response.created\n",
+                    "data: {{\"type\":\"response.created\",\"response\":{{\"id\":\"resp_{n}\",\"object\":\"response\",\"status\":\"in_progress\",\"output\":[]}}}}\n\n",
+                    "event: response.output_item.added\n",
+                    "data: {{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{{\"id\":\"item_{n}\",\"type\":\"message\",\"status\":\"in_progress\",\"role\":\"assistant\",\"content\":[]}}}}\n\n",
+                    "event: response.output_text.delta\n",
+                    "data: {{\"type\":\"response.output_text.delta\",\"item_id\":\"item_{n}\",\"output_index\":0,\"content_index\":0,\"delta\":\"reply {n}\"}}\n\n",
+                    "event: response.output_item.done\n",
+                    "data: {{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{{\"id\":\"item_{n}\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"reply {n}\",\"annotations\":[]}}]}}}}\n\n",
+                    "event: response.completed\n",
+                    "data: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"resp_{n}\",\"object\":\"response\",\"status\":\"completed\",\"output\":[{{\"id\":\"item_{n}\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"reply {n}\",\"annotations\":[]}}]}}],\"usage\":{{\"input_tokens\":10,\"output_tokens\":2,\"total_tokens\":12}}}}}}\n\n"
+                ),
+                n = n
+            );
+            Box::pin(async move {
+                Ok(HostHttpResponse {
+                    body: Box::new(OnceBody(Some(sse.into_bytes()))),
+                    metadata: HostConnectionMetadata::new(200),
+                })
+            })
+        }
+        fn sleep<'a>(&'a self, _session_id: &'a str, _duration: Duration) -> HostFuture<'a, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    async fn test_runtime(
+        dir: &std::path::Path,
+        gate_store: gates::SharedGates,
+    ) -> (
+        Nanocode,
+        nanocode::durability::SessionStore,
+        gates::GateLogs,
+    ) {
+        let (store, logs) = gates::gate_sessions(gate_store, AnyExtract::shared());
+        let store = nanocode::session_store(store).unwrap();
+        let claude = ClaudeClient::with_api_key("https://example.invalid/v1/messages", "sk-test")
+            .with_transport(FakeClaude(AtomicUsize::new(0)));
+        let openai = OpenAi::builder(OpenAiAuth::api_key("sk-test"))
+            .api_base_url("https://example.invalid/v1")
+            .transport(ResponsesTransport::Https)
+            .host_transport(FakeCodex(AtomicUsize::new(0)))
+            .build()
+            .unwrap();
+        let runtime = Nanocode::builder()
+            .workspace(dir)
+            .claude(ClaudeHarness::from(claude).direct_tools_for(|_| true))
+            .openai(CodexHarness::from(openai).direct_tools_for(|_| true))
+            .without_cua()
+            .runner_management(false)
+            .durability(store.clone())
+            .gate_turns(Arc::clone(logs.facts()))
+            .thinking(Thinking::Low)
+            .build_async()
+            .await
+            .unwrap();
+        (runtime, store, logs)
+    }
+
+    #[test]
+    fn forks_persist_directly_and_unstarted_forks_reopen_from_checkpoint() {
+        let exec = nanocode_executor::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        exec.block_on(async {
+            for is_claude in [true, false] {
+                let name = if is_claude { "claude" } else { "codex" };
+                let dir =
+                    std::env::temp_dir().join(format!("armada-fork-test-{name}-{}", new_id()));
+                std::fs::create_dir_all(&dir).unwrap();
+                let forks = ForkStore::new(dir.join("forks"));
+                let gate_store = gates::home_gates(&dir).await.unwrap();
+
+                // 1) A forked agent stores its own turns directly without close+resume.
+                let (rt, store, logs) = test_runtime(&dir, Arc::clone(&gate_store)).await;
+                let (parent, _ev) = if is_claude {
+                    rt.spawn()
+                        .backend::<Claude>()
+                        .model(ClaudeModel::Sonnet55)
+                        .build()
+                        .await
+                        .unwrap()
+                } else {
+                    rt.spawn()
+                        .backend::<Codex>()
+                        .model(Model::Luna)
+                        .build()
+                        .await
+                        .unwrap()
+                };
+                let t1 = parent
+                    .prompt(PromptRequest::new("hello parent").request_id(new_id()))
+                    .await
+                    .unwrap();
+                parent.acknowledge().await.unwrap();
+                let res1 = t1.result().await.unwrap();
+                parent.flush().await.unwrap();
+
+                let (fork, _fev) = parent.fork(ForkRequest::at_turn(&res1)).await.unwrap();
+                let fork_id = fork.session_id().to_owned();
+                forks.save_checkpoint(&fork).await.unwrap();
+                assert!(forks.unstarted_since(&fork_id).is_some());
+                // Manual compaction before a first turn is rejected without losing the fork.
+                assert!(fork.compact().await.is_err());
+
+                let t2 = fork
+                    .prompt(PromptRequest::new("hello fork").request_id(new_id()))
+                    .await
+                    .unwrap();
+                fork.acknowledge().await.unwrap();
+                t2.result().await.unwrap();
+                fork.flush().await.unwrap();
+                forks.started(&fork_id);
+                assert!(logs.holds(&fork_id).await.unwrap());
+                assert!(forks.unstarted_since(&fork_id).is_none());
+
+                // 2) An unstarted fork survives a restart via its saved checkpoint under its own id.
+                let (unstarted, _uev) = parent.fork(ForkRequest::latest()).await.unwrap();
+                let unstarted_id = unstarted.session_id().to_owned();
+                forks.save_checkpoint(&unstarted).await.unwrap();
+                unstarted.flush().await.unwrap();
+                rt.shutdown().await.unwrap();
+                drop((rt, store, logs));
+
+                let (rt2, store2, _logs2) = test_runtime(&dir, Arc::clone(&gate_store)).await;
+                let listed = store2.list().await.unwrap();
+                assert!(listed.iter().any(|s| s.record.session_id == fork_id));
+                assert!(!listed.iter().any(|s| s.record.session_id == unstarted_id));
+                let (reopened_fork, _) = rt2.open_session(&fork_id).await.unwrap();
+                assert_eq!(reopened_fork.session_id(), fork_id);
+
+                // Unstarted fork isn't in gate_store yet, so ForkStore::reopen resumes it.
+                assert!(
+                    gate_store
+                        .tip(&gates::log::Session::new(&unstarted_id))
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                let (resumed, _) = forks.reopen(&rt2, &unstarted_id).await.unwrap().unwrap();
+                assert_eq!(resumed.session_id(), unstarted_id);
+                let t3 = resumed
+                    .prompt(PromptRequest::new("after restart").request_id(new_id()))
+                    .await
+                    .unwrap();
+                resumed.acknowledge().await.unwrap();
+                t3.result().await.unwrap();
+                resumed.flush().await.unwrap();
+                forks.started(&unstarted_id);
+                rt2.shutdown().await.unwrap();
+                drop((rt2, store2));
+
+                // After that turn, the resumed unstarted fork is stored and opens normally.
+                let (rt3, store3, _logs3) = test_runtime(&dir, Arc::clone(&gate_store)).await;
+                assert!(
+                    store3
+                        .list()
+                        .await
+                        .unwrap()
+                        .iter()
+                        .any(|s| s.record.session_id == unstarted_id)
+                );
+                assert!(rt3.open_session(&unstarted_id).await.is_ok());
+                rt3.shutdown().await.unwrap();
+
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        });
+    }
 }
