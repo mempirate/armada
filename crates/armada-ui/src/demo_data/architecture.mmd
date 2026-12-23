@@ -1,0 +1,72 @@
+flowchart LR
+    subgraph UI["armada-ui · native GPU app (rune + rune-kit)"]
+        direction TB
+        App["main.rs<br/>AppState · views · keymap<br/>(insert / nav mode, fork, rollback)"]
+        UIMods["transcript · palette · fuzzy<br/>images · theme (opencode)"]
+        Demo["demo.rs<br/>--scene demo / --snap / --tree<br/>(headless only)"]
+        Conn["Connection thread<br/>TcpStream + mpsc&lt;ClientRequest&gt;<br/>auto-reconnect"]
+        App --- UIMods
+        App -. tests/headless .- Demo
+        App <--> Conn
+    end
+    Proto[["armada-proto<br/>ClientRequest / ServerEvent<br/>ThreadSnapshot · ChatMessage · MessagePart<br/>HarnessKind · ModelEntry · UsageLimits<br/>images (base64 over the wire)"]]
+    Conn <== "JSON lines over TCP<br/>(ARMADA_ADDR)" ==> Clients
+    subgraph D["armadad · headless runner (one per machine, many workspaces)"]
+        direction TB
+        Main["main.rs<br/>also serves as psh shell<br/>(armadad psh-shell …)"]
+        Accept["Accept thread<br/>TcpListener"]
+        Clients["clients.rs<br/>per-client read/write threads"]
+        Inbox(["Inbox channel<br/>Connected · Request · Task · Sessions<br/>History · Usage · UsageTick · Shutdown"])
+        State["DaemonState main loop (lib.rs)<br/>single owner of all state"]
+        subgraph Tasks["Off-loop tasks (nanocode_executor)"]
+            direction TB
+            Agents["agents.rs<br/>Runtimes → RuntimeHandle per workspace<br/>turn & fork tasks → TaskUpdate"]
+            Parts["parts.rs<br/>agent events → MessageParts"]
+            Usage["usage.rs<br/>subscription limits fetch"]
+            Sessions["sessions.rs<br/>SessionCatalog: threads ⇄ sessions"]
+        end
+        Models["models.rs<br/>model catalog · harness→model mapping"]
+        Registry["registry.rs<br/>Registry + RegistryWriter"]
+        Attach["attachments.rs<br/>AttachmentStore"]
+        Web["web_search.rs<br/>Codex web search shim (#1584)"]
+        Main --> Accept --> Clients
+        Clients -- requests --> Inbox
+        Inbox --> State
+        State -- events --> Clients
+        State --> Agents & Usage & Sessions
+        Agents --> Parts
+        Agents & Usage & Sessions -- results --> Inbox
+        State --- Models & Registry & Attach
+        Agents --- Web
+    end
+    Proto -. shared types .- UI
+    Proto -. shared types .- D
+    subgraph NC["nanocode (pinned)"]
+        direction TB
+        Runtime["Runtime / agents<br/>subagents · code-mode"]
+        Harness{{"Harness backends<br/>Claude · Codex · Antigravity · Pi<br/>(LocalEcho in debug)"}}
+        Gates["GateLog session store"]
+        PSH["psh shell<br/>(agent commands)"]
+        Runtime --> Harness
+        Runtime --> Gates
+        Runtime --> PSH
+    end
+    Agents --> Runtime
+    Sessions --> Gates
+    PSH -. spawns .-> Main
+    subgraph Home["$ARMADA_HOME (~/.armada)"]
+        GatesDB[("gates.sqlite")]
+        Threads[("threads.json")]
+        AttDir[("attachments/")]
+        Shown[("shown/")]
+    end
+    Gates --> GatesDB
+    Registry --> Threads
+    Attach --> AttDir
+    Agents --> Shown
+    Providers(("Model providers<br/>Anthropic · OpenAI · Google · …"))
+    Harness --> Providers
+    Usage -- "oauth usage APIs" --> Providers
+    WS[/"Workspaces (repos)<br/>skills discovered per workspace"/]
+    Runtime --> WS
+    State -. discover_skills .-> WS

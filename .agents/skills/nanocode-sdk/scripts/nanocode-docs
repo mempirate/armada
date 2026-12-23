@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""nanocode-docs: query Nanocode's API docs, generated from the exact revision JARVIS pins.
+"""nanocode-docs: query Nanocode's API docs, generated from the exact revision Armada pins.
 
-Answers "what does Nanocode offer for X, and how do I reach it from jarvisd" without
+Answers "what does Nanocode offer for X, and how do I reach it from armadad" without
 grepping the dependency's source. Docs come from rustdoc's JSON output for every Nanocode
-crate in JARVIS's dependency graph, built with JARVIS's own features and toolchain, and are
+crate in Armada's dependency graph, built with Armada's own features and toolchain, and are
 rebuilt automatically whenever Cargo.lock, a Cargo.toml, the toolchain or this script
 changes. Every command checks that first, so answers always match the pinned revision.
 
@@ -70,7 +70,7 @@ def pinned_rev():
 
 
 def nanocode_packages():
-    """The Nanocode library crates JARVIS's workspace builds on this platform."""
+    """The Nanocode library crates Armada's workspace builds on this platform."""
     host = subprocess.run(["rustc", "-vV"], cwd=ROOT, capture_output=True, text=True).stdout
     host = re.search(r"^host: (\S+)", host, re.M).group(1)
     meta = json.loads(subprocess.run(
@@ -504,7 +504,7 @@ def score(entry, terms):
         else:
             return 0
     if entry["facade"]:
-        total += 1  # reachable from the `nanocode` crate jarvisd depends on
+        total += 1  # reachable from the `nanocode` crate armadad depends on
     if entry["kind"] == "method":
         total -= 0.5
     if entry.get("hidden"):
@@ -528,8 +528,8 @@ def cmd_search(a):
     header(index)
     if not hits:
         print("No matches. Try fewer or shorter terms, or drop --kind/--crate.")
-        print("Only public items of crates JARVIS builds are indexed. For private code or "
-              f"crates JARVIS doesn't use, grep the checkout: {checkout(index)}")
+        print("Only public items of crates Armada builds are indexed. For private code or "
+              f"crates Armada doesn't use, grep the checkout: {checkout(index)}")
         return
     for _, _, e in hits[: a.limit]:
         print(f"\n{e['kind']:<10} {e['path']}" + ("  [hidden]" if e.get("hidden") else ""))

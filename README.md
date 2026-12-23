@@ -1,6 +1,6 @@
-# JARVIS
+# Armada
 
-JARVIS is a customizable agent harness built on top of Nanocode, with a [Rune] GUI.
+Armada is a customizable agent harness built on top of Nanocode, with a [Rune] GUI.
 
 ## Features
 - [ ] Skills, MCP and other context additions such as code mode
@@ -25,7 +25,7 @@ Other:
 - [x] ESC enters navigation mode (j, k) for going up and down messages
   - [x] I enters insert mode
   - [x] e edits, f forks, r rolls back to the message under the cursor
-  - [x] Go back to turns from before a jarvisd restart (needs per-turn checkpoints on disk)
+  - [x] Go back to turns from before an armadad restart (needs per-turn checkpoints on disk)
 - [x] Stop hardcoding context window
 - [x] Duplicated skill discovery: the daemon's discover_skills and the UI's discover_local_skills contain the same code.
 - [x] Two model lists: the UI shows default_model_catalog() until the daemon's list arrives. The Antigravity entries (Gemini 3 and 2.5) are the outdated placeholders the plan says to replace.

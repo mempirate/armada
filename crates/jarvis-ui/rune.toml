@@ -1,3 +1,0 @@
-[dev]
-patch = ["src/**/*.rs"]
-bin = "jarvis-ui"

@@ -1,7 +1,7 @@
 ---
 name: rune-ui
 description: >-
-  Guide for building and headlessly verifying JARVIS's native GPU UI with
+  Guide for building and headlessly verifying Armada's native GPU UI with
   anomalyco/rune and rune-kit. Activate whenever creating or editing Rune views,
   components, layout, state, keyboard shortcuts, or running headless PNG/tree checks.
 ---
@@ -32,7 +32,7 @@ Rune requires **zero `[patch.crates-io]` entries**; keep the exact same git URL 
 - **Centering:** `.items_center()` / `.center_y()` maps to CSS `align-items: center` (cross axis — vertical in `row()`, **horizontal** in `col()`). Use `.justify_center()` for main axis or `.center()` for both.
 - **Borders** paint inside the box with `0 pt` layout width unless `.border_layout()` is set.
 
-## Key `rune-kit` Primitives Used by JARVIS
+## Key `rune-kit` Primitives Used by Armada
 
 - **Theme / tokens:** `let k = Kit::neutral(cx.system_dark());` (or `Kit::from_palette(PaletteSeed { bg, fg, accent })`).
 - **Overlays:** Pass `&mut layer: Vec<El>` to overlay builders (`Select`, `Popover`, `Menu`, `Dialog`) via `.build(&k, &mut layer)` and wrap the root view in `rune_kit::root(body, layer)`.
@@ -45,7 +45,7 @@ Rune requires **zero `[patch.crates-io]` entries**; keep the exact same git URL 
 
 ## Live Reload (`rune dev`)
 
-`crates/jarvis-ui` is set up for Rune's guarded hot patching: `[features] hot = ["rune/hot"]` in its `Cargo.toml` and `rune.toml` (`[dev] patch = ["src/**/*.rs"]`). Keep both when editing those files.
+`crates/armada-ui` is set up for Rune's guarded hot patching: `[features] hot = ["rune/hot"]` in its `Cargo.toml` and `rune.toml` (`[dev] patch = ["src/**/*.rs"]`). Keep both when editing those files.
 
 One-time setup (match `--rev` to the pinned Rune revision above; `dx` must be exactly `0.7.10`):
 
@@ -54,7 +54,7 @@ cargo install --locked --git https://github.com/anomalyco/rune --rev <pinned rev
 cargo binstall -y --root ~/.local/share/rune-dx dioxus-cli@0.7.10
 ```
 
-Run from `crates/jarvis-ui`:
+Run from `crates/armada-ui`:
 
 ```sh
 RUNE_DX=~/.local/share/rune-dx/bin/dx rune dev --mode hot
@@ -72,17 +72,17 @@ Every debug Rune binary automatically supports headless rendering and tree inspe
 
 ```sh
 # 1. Render a PNG snapshot at 2x scale after settling springs
-# (`--scene demo` loads the demo threads; without a scene the app waits for jarvisd)
-target/debug/jarvis-ui --snap /tmp/jarvis-ui.png --settle --size 1120x720 --scale 2 --scene demo
+# (`--scene demo` loads the demo threads; without a scene the app waits for armadad)
+target/debug/armada-ui --snap /tmp/armada-ui.png --settle --size 1120x720 --scale 2 --scene demo
 
 # 2. Dump layout rects, styles, and accessibility tree
-target/debug/jarvis-ui --tree /tmp/jarvis-ui-tree.json --settle --size 1120x720 --scene demo
+target/debug/armada-ui --tree /tmp/armada-ui-tree.json --settle --size 1120x720 --scene demo
 
 # 3. Replay scripted input (always focus before `type` via `tap` or `focus_key`)
-target/debug/jarvis-ui --script scripts/demo.json --snap /tmp/after.png --settle
+target/debug/armada-ui --script scripts/demo.json --snap /tmp/after.png --settle
 
 # 4. In-process headless unit tests via `rune::Runtime`
-cargo test -p jarvis-ui
+cargo test -p armada-ui
 ```
 
 After rendering a `--snap` PNG, inspect it with `read_file` to verify spacing, alignment, text contrast, truncation, and scrollbounds visually.
