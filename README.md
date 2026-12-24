@@ -47,7 +47,32 @@ cargo run --release -p armada-ui -- ~/my/repo  # opens a workspace; default: thi
 Sign in to the agents you want first. Claude and Codex use Nanocode's saved login or
 `ANTHROPIC_API_KEY` and `OPENAI_API_KEY`. Antigravity needs its `agy` command on the `PATH`.
 
+### OpenRouter
+
+To run models from [OpenRouter], list them in `$ARMADA_HOME/openrouter.json` and start `armadad`
+with `OPENROUTER_API_KEY` set. They show up among the Codex models, as they run in its harness.
+
+```json
+{
+  "base_url": "https://eu.openrouter.ai/api/v1",
+  "models": [
+    {
+      "id": "deepseek/deepseek-v4.1-flash-1214",
+      "provider": { "sort": "throughput", "quantizations": ["fp8"], "data_collection": "deny" }
+    }
+  ]
+}
+```
+
+- `base_url` defaults to `https://openrouter.ai/api/v1`.
+- `provider` is optional, and takes any of OpenRouter's [routing preferences]. Every request for
+  the model carries them.
+- `armadad` reads the file when it starts.
+- Web search in these threads uses your OpenAI login.
+
 [AGENTS.md](AGENTS.md) has the commands for development, tests and UI snapshots.
 
 [Nanocode]: https://github.com/nanocodexyz/nanocode
 [Rune]: https://github.com/anomalyco/rune
+[OpenRouter]: https://openrouter.ai
+[routing preferences]: https://openrouter.ai/docs/guides/routing/provider-selection

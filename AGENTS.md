@@ -5,7 +5,7 @@ Armada is a customizable, multi-harness agent workspace built in Rust on top of 
 ## Workspace Layout
 
 - `crates/armada-proto`: Shared wire protocol types between `armadad` and clients (`armada-ui`, future ACP/Tailscale/web clients).
-- `crates/armadad`: Headless agent runner, not tied to one workspace: owns a Nanocode runtime per workspace, the SQLite GateLog (`$ARMADA_HOME/gates.sqlite`), the thread registry (`$ARMADA_HOME/threads.json`), and a JSON-lines TCP API. `ARMADA_HOME` defaults to `~/.armada`; set `ARMADA_HOME=.armada` to keep sessions from a per-repo store.
+- `crates/armadad`: Headless agent runner, not tied to one workspace: owns a Nanocode runtime per workspace, the SQLite GateLog (`$ARMADA_HOME/gates.sqlite`), the thread registry (`$ARMADA_HOME/threads.json`), and a JSON-lines TCP API. OpenRouter models come from `$ARMADA_HOME/openrouter.json` (see the README). `ARMADA_HOME` defaults to `~/.armada`; set `ARMADA_HOME=.armada` to keep sessions from a per-repo store.
 - `crates/armada-ui`: Native GPU desktop app built on `rune` + `rune-kit`. It only shows what `armadad` sends and never makes up threads or replies; without armadad it says so and keeps the draft. Its own settings (the accent color) are in `$ARMADA_HOME/ui.json`. It opens its first argument, `$ARMADA_WORKSPACE`, or its working directory as a workspace on connect. Demo data exists only for headless scenes (`--scene demo`) and tests.
 
 ## Local Skills

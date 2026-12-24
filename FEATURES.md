@@ -5,6 +5,7 @@
 - [ ] MCP and other context additions such as code mode
 - [x] Web search
 - [x] Cross-model, cross-harness: a thread can move between Claude, Codex and Antigravity
+- [x] OpenRouter models, with its provider routing (README)
 - [x] Threads and inter-thread communication, also across workspaces
 - [ ] Canvas conversations
 - [x] Fork (handoff) and rollback

@@ -78,7 +78,7 @@ async fn fetch_codex() -> Result<UsageLimits, String> {
 }
 
 /// Sends `request` and reads its JSON body, failing on any non-2xx status.
-async fn get(request: nanocode_http::RequestBuilder) -> Result<Value, String> {
+pub(crate) async fn get(request: nanocode_http::RequestBuilder) -> Result<Value, String> {
     let response = request
         .header("accept", "application/json")
         .timeout(TIMEOUT)
@@ -94,7 +94,7 @@ async fn get(request: nanocode_http::RequestBuilder) -> Result<Value, String> {
     if !status.is_success() {
         return Err(format!("HTTP {}", status.as_u16()));
     }
-    serde_json::from_str(&text).map_err(|err| format!("unreadable usage reply: {err}"))
+    serde_json::from_str(&text).map_err(|err| format!("unreadable reply: {err}"))
 }
 
 /// Claude's `/api/oauth/usage` reply: a utilization and reset time per limit window.

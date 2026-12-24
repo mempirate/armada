@@ -20,6 +20,7 @@ use crate::context;
 use crate::extract::AnyExtract;
 use crate::forks::ForkStore;
 use crate::models::{effort_from_thinking, thinking_from_effort};
+use crate::openrouter::OpenRouter;
 use crate::parts::{TurnEvent, background_notices, decode_event};
 use crate::sessions::{SessionCatalog, harness_of};
 use crate::skills;
@@ -183,13 +184,14 @@ pub(crate) struct Runtimes {
     threads: threads::Requests,
     /// The requests Claude's agents send, weighed.
     requests: context::Requests,
+    openrouter: OpenRouter,
     cells: HashMap<PathBuf, Arc<OnceCell<Nanocode>>>,
 }
 
 impl Runtimes {
     /// Runtimes whose agents keep images they show in `shown`, whose subagents' news go to
-    /// `report`, whose agents reach other threads through `threads`, and whose requests are
-    /// weighed into `requests`.
+    /// `report`, whose agents reach other threads through `threads`, whose requests are
+    /// weighed into `requests`, and which run `openrouter`'s models too.
     pub(crate) fn new(
         gates: gates::SharedGates,
         forks: ForkStore,
@@ -197,6 +199,7 @@ impl Runtimes {
         report: SubagentReports,
         threads: threads::Requests,
         requests: context::Requests,
+        openrouter: OpenRouter,
     ) -> Self {
         Self {
             gates,
@@ -205,6 +208,7 @@ impl Runtimes {
             report,
             threads,
             requests,
+            openrouter,
             cells: HashMap::new(),
         }
     }
@@ -217,6 +221,7 @@ impl Runtimes {
             report: Arc::clone(&self.report),
             threads: Arc::clone(&self.threads),
             requests: self.requests.clone(),
+            openrouter: self.openrouter.clone(),
             workspace: workspace.to_path_buf(),
             cell: Arc::clone(self.cells.entry(workspace.to_path_buf()).or_default()),
         }
@@ -232,6 +237,7 @@ pub(crate) struct RuntimeHandle {
     report: SubagentReports,
     threads: threads::Requests,
     requests: context::Requests,
+    openrouter: OpenRouter,
     workspace: PathBuf,
     cell: Arc<OnceCell<Nanocode>>,
 }
@@ -247,6 +253,7 @@ impl RuntimeHandle {
                     &self.instructions,
                     tools,
                     self.requests.clone(),
+                    &self.openrouter,
                 )
                 .await?;
                 if let Some(mut updates) = runtime.take_subagent_updates() {
@@ -336,21 +343,31 @@ one diagram for each part that needs detail, each with a sentence on what it sho
 
 /// The harnesses as Armada runs them. Their system prompts stay their own: the runtime's
 /// `instructions` would replace them, so `instructions` only go to Codex here, which can add
-/// to its own. Claude can't, and is told by [`brief`].
+/// to its own. Claude can't, and is told by [`brief`]. Codex runs `openrouter`'s models too.
 pub(crate) fn harnesses<F>(
     openai: OpenAi<F>,
     claude: ClaudeClient,
+    openrouter: &OpenRouter,
     instructions: &Arc<str>,
 ) -> (CodexHarness, ClaudeHarness)
 where
     CodexHarness: From<OpenAi<F>>,
 {
     let instructions = Arc::clone(instructions);
+    let (clients, windows) = (openrouter.clone(), openrouter.clone());
     // Native tools rather than code mode: the models call their harness's own tools
     // directly, in parallel, instead of wrapping each call in an `exec` script. Direct
     // mode drops the subagent tools unless they're asked for. See plans/NATIVE-TOOLS.md.
     let codex = CodexHarness::from(openai)
-        .configure(move |codex| Ok(codex.additional_instructions(Arc::clone(&instructions))))
+        .client_for(move |request| clients.client(request.model.as_str()))
+        .configure(move |codex| {
+            let window = windows.context_window(codex.selected_model().as_str());
+            let codex = codex.additional_instructions(Arc::clone(&instructions));
+            Ok(match window {
+                Some(tokens) => codex.context_window_tokens(tokens),
+                None => codex,
+            })
+        })
         .direct_tools_for(|_| true)
         .direct_subagents(true);
     let claude = ClaudeHarness::from(claude)
@@ -397,6 +414,7 @@ async fn build_runtime(
     instructions: &Arc<str>,
     thread_tools: ThreadTools,
     requests: context::Requests,
+    openrouter: &OpenRouter,
 ) -> crate::Result<Nanocode> {
     let (store, logs) = gates::gate_sessions(Arc::clone(gate_store), AnyExtract::shared());
     let store = nanocode::session_store(store)?;
@@ -407,7 +425,7 @@ async fn build_runtime(
         .tool(WebSearch::new(&openai))
         .build()?;
     let claude = ClaudeClient::default().with_http_layer(requests);
-    let (codex, claude) = harnesses(openai, claude, instructions);
+    let (codex, claude) = harnesses(openai, claude, openrouter, instructions);
     Ok(Nanocode::builder()
         .workspace(workspace)
         .openai(codex.tools(codex_tools))

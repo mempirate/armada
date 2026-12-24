@@ -10,13 +10,19 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use nanocode::OpenAi;
 use nanocode::codex_tools::web_search::WebSearchHandler;
 use nanocode::codex_tools::{Tool, ToolContext, ToolInput, ToolResult, WebSearchConfig};
 use nanocode::tool_contract::ToolDefinition;
+use nanocode::{Model, OpenAi};
+
+use crate::openrouter;
 
 /// The tool's name: one word, so it stays a plain function rather than a namespace.
 pub(crate) const NAME: &str = "web_search";
+
+/// The model a search is said to be for when the agent's isn't OpenAI's: OpenAI rejects a
+/// search that names one it doesn't have.
+const STAND_IN: Model = Model::Luna;
 
 /// Nanocode's standalone web search, renamed.
 pub(crate) struct WebSearch {
@@ -67,6 +73,17 @@ impl Tool for WebSearch {
         'life1: 'async_trait,
         Self: 'async_trait,
     {
+        let context = if openrouter::serves(context.model()) {
+            ToolContext::new(
+                STAND_IN.as_str(),
+                context.session_id(),
+                context.call_id(),
+                context.history(),
+                context.output_token_budget(),
+            )
+        } else {
+            context
+        };
         self.inner.execute(input, context)
     }
 }

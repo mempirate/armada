@@ -69,7 +69,8 @@ pub(crate) fn model_selection(harness: HarnessKind, model: &str) -> Result<Model
 }
 
 /// Nanocode's Claude and Codex models, plus the offline Local Echo stub in debug builds.
-/// Antigravity's come from `agy` (see [`crate::agy::fetch_models`]).
+/// Antigravity's come from `agy` (see [`crate::agy::fetch_models`]), and OpenRouter's from its
+/// own list (see [`crate::openrouter`]).
 pub fn build_model_catalog() -> Vec<ModelEntry> {
     let mut entries: Vec<ModelEntry> = model_catalog(ModelTransport::Native)
         .filter_map(|info| {

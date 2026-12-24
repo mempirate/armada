@@ -35,6 +35,7 @@ use files::FileIndex;
 use forks::{ForkStore, Keep};
 use mcp::ThreadServer;
 use models::{default_model, model_entry, model_name, model_selection};
+use openrouter::OpenRouter;
 use parts::{
     TurnEvent, apply_event, distinct_ids, finish_message, replay_id, replay_steered, tool_mut,
 };
@@ -56,6 +57,7 @@ mod mcp;
 #[cfg(test)]
 mod mock_agy;
 mod models;
+mod openrouter;
 mod parts;
 mod registry;
 mod sessions;
@@ -199,6 +201,8 @@ pub(crate) enum Inbox {
     },
     /// The models Antigravity offers, fetched (or not) off the main loop.
     AntigravityModels(std::result::Result<Vec<ModelEntry>, String>),
+    /// OpenRouter's models that Armada lists, described (or not) off the main loop.
+    OpenRouterModels(std::result::Result<Vec<ModelEntry>, String>),
     /// A harness's usage limits, fetched (or not) off the main loop.
     Usage(HarnessKind, std::result::Result<UsageLimits, String>),
     /// Time to refresh usage limits that have gone stale.
@@ -220,7 +224,8 @@ const USAGE_MIN_AGE: Duration = Duration::from_secs(20);
 /// The least time between two looks at workspaces' files while turns run.
 const TOOL_RESCAN: Duration = Duration::from_secs(2);
 
-/// The least time between two fetches of Antigravity's models, checked as clients connect.
+/// The least time between two fetches of Antigravity's or OpenRouter's models, checked as
+/// clients connect.
 const MODELS_MIN_AGE: Duration = Duration::from_secs(60 * 60);
 
 /// Something fetched off the main loop now and then, like one harness's usage limits.
@@ -766,6 +771,7 @@ struct Backend {
     catalog: Option<SessionCatalog>,
     /// `None` in tests.
     antigravity: Option<Antigravity>,
+    openrouter: OpenRouter,
     /// Whether to fetch subscription usage limits from the providers.
     fetch_usage: bool,
     /// Where the runtimes weigh Claude's requests.
@@ -792,6 +798,8 @@ struct DaemonState {
     /// Reads threads back from Nanocode's session store.
     catalog: Option<SessionCatalog>,
     antigravity: Option<Antigravity>,
+    openrouter: OpenRouter,
+    openrouter_fetch: Fetch,
     fetch_usage: bool,
     requests: context::Requests,
     /// The usage limits last fetched, by harness.
@@ -839,6 +847,8 @@ impl DaemonState {
             runtimes: backend.runtimes,
             catalog: backend.catalog,
             antigravity: backend.antigravity,
+            openrouter: backend.openrouter,
+            openrouter_fetch: Fetch::default(),
             fetch_usage: backend.fetch_usage,
             requests: backend.requests,
             usage: BTreeMap::new(),
@@ -862,6 +872,7 @@ impl DaemonState {
             let kept = agy::load_models(&antigravity.cache);
             state.models.extend(kept);
         }
+        state.models.extend(state.openrouter.undescribed());
         state.add_sessions(sessions);
         state
     }
@@ -946,6 +957,29 @@ impl DaemonState {
         self.antigravity_models_changed();
         // On the very first start, nothing was known to ask about before.
         self.refresh_usage(HarnessKind::Antigravity, USAGE_INTERVAL / 5);
+    }
+
+    /// Fetches how OpenRouter describes its models off the main loop, unless that's fresh or
+    /// already on its way.
+    fn refresh_openrouter_models(&mut self) {
+        if self.openrouter.is_empty() || !self.openrouter_fetch.begin(MODELS_MIN_AGE) {
+            return;
+        }
+        let (inbox, openrouter) = (self.inbox.clone(), self.openrouter.clone());
+        nanocode_executor::spawn(async move {
+            let _ = inbox.send(Inbox::OpenRouterModels(openrouter.fetch().await));
+        });
+    }
+
+    fn record_openrouter_models(&mut self, fetched: std::result::Result<Vec<ModelEntry>, String>) {
+        let what = "OpenRouter's model list";
+        if let Some(described) = self.openrouter_fetch.end(what, fetched) {
+            self.models.retain(|m| !openrouter::serves(&m.id));
+            self.models.extend(described);
+            self.clients.broadcast(&ServerEvent::ModelsUpdated {
+                models: self.models.clone(),
+            });
+        }
     }
 
     fn antigravity_models(&self) -> impl Iterator<Item = &ModelEntry> {
@@ -1132,6 +1166,7 @@ impl DaemonState {
                 self.clients.send(id, &snapshot);
                 self.refresh_all_usage(USAGE_INTERVAL / 5);
                 self.refresh_antigravity_models();
+                self.refresh_openrouter_models();
             }
             Inbox::Disconnected(client) => self.clients.remove(client),
             Inbox::Request(client, req) => self.handle_request(client, req),
@@ -1207,6 +1242,7 @@ impl DaemonState {
             } => self.show_history(&thread_id, messages, points),
             Inbox::Notice { thread_id, text } => self.notice(thread_id, text),
             Inbox::AntigravityModels(fetched) => self.record_antigravity_models(fetched),
+            Inbox::OpenRouterModels(fetched) => self.record_openrouter_models(fetched),
             Inbox::Usage(harness, fetched) => self.record_usage(harness, fetched),
             Inbox::UsageTick => {
                 if !self.clients.is_empty() {
@@ -2073,6 +2109,7 @@ impl DaemonState {
         if thread.history_pending {
             return Err(LOADING.into());
         }
+        self.openrouter.check(&thread.snapshot.model)?;
         let instructions = instructions
             .map(|text| text.trim().to_owned())
             .filter(|text| !text.is_empty());
@@ -2905,7 +2942,8 @@ impl DaemonState {
         let prompt = self
             .attachments
             .prompt(&prompt.agent_text(), &prompt.attachments, harness);
-        let selection = match model_selection(harness, &model) {
+        let checked = self.openrouter.check(&model);
+        let selection = match checked.and_then(|()| model_selection(harness, &model)) {
             Ok(selection) => selection,
             Err(err) => return self.settle(idx, Err(err), None),
         };
@@ -3537,6 +3575,7 @@ pub fn run_daemon(addr: &str, home: PathBuf) -> Result<()> {
             cache: home.join("antigravity.json"),
             fetch: Fetch::default(),
         });
+        let openrouter = OpenRouter::load(&home);
         let (backend, sessions) = match gates::home_gates(&home).await {
             Ok(gate_store) => {
                 let catalog = SessionCatalog::new(std::sync::Arc::clone(&gate_store));
@@ -3557,10 +3596,12 @@ pub fn run_daemon(addr: &str, home: PathBuf) -> Result<()> {
                         }),
                         thread_calls,
                         requests.clone(),
+                        openrouter.clone(),
                     )),
                     forks,
                     catalog: Some(catalog),
                     antigravity,
+                    openrouter,
                     fetch_usage: true,
                 };
                 (backend, sessions)
@@ -3573,6 +3614,7 @@ pub fn run_daemon(addr: &str, home: PathBuf) -> Result<()> {
                     runtimes: Err(format!("Nanocode's session store failed to open: {err}")),
                     catalog: None,
                     antigravity,
+                    openrouter,
                     fetch_usage: true,
                     requests: context::Requests::default(),
                 };
@@ -3594,6 +3636,8 @@ pub fn run_daemon(addr: &str, home: PathBuf) -> Result<()> {
 
         let writer = RegistryWriter::spawn(registry_path);
         let mut state = DaemonState::new(backend, registry, writer, sessions, inbox_tx);
+        // Before a client connects: a thread's agent keeps the context window it starts with.
+        state.refresh_openrouter_models();
         while let Some(msg) = inbox.recv().await {
             state.handle(msg);
             if state.exiting() {
@@ -3671,6 +3715,7 @@ mod tests {
             runtimes: Err("no runtime in tests".into()),
             catalog: None,
             antigravity: None,
+            openrouter: OpenRouter::default(),
             fetch_usage: false,
             requests: context::Requests::default(),
         };

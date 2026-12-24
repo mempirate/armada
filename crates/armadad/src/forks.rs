@@ -219,6 +219,7 @@ mod tests {
     use crate::agents::{brief, harnesses};
     use crate::context::Requests;
     use crate::extract::AnyExtract;
+    use crate::openrouter::OpenRouter;
     use crate::parts::{TurnEvent, decode_event};
 
     /// What the stand-ins were sent, oldest first.
@@ -326,7 +327,7 @@ mod tests {
             .host_transport(FakeCodex(AtomicUsize::new(0), sent))
             .build()
             .unwrap();
-        let (codex, claude) = harnesses(openai, claude, &SURFACE.into());
+        let (codex, claude) = harnesses(openai, claude, &OpenRouter::default(), &SURFACE.into());
         let runtime = Nanocode::builder()
             .workspace(dir)
             .claude(claude)
