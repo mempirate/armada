@@ -37,7 +37,8 @@ use mcp::ThreadServer;
 use models::{default_model, model_entry, model_name, model_selection};
 use openrouter::OpenRouter;
 use parts::{
-    TurnEvent, apply_event, distinct_ids, finish_message, replay_id, replay_steered, tool_mut,
+    CallTime, TurnEvent, apply_event, distinct_ids, finish_message, replay_id, replay_steered,
+    tool_mut,
 };
 use registry::{Registry, RegistryWriter, ThreadEntry, ThreadSettings};
 use sessions::{SessionCatalog, StoredSession, antigravity_threads, group_threads, new_items};
@@ -573,13 +574,17 @@ impl ThreadRecord {
         self.time(|speed| speed.first_ms = first_ms)
     }
 
-    /// Adds a model call that wrote `output` tokens in `took_ms` to the running turn's speed,
-    /// and returns what tells clients.
-    fn time_call(&mut self, output: u64, took_ms: u64) -> Option<ServerEvent> {
+    /// Adds a model call that wrote `output` tokens in `time` to the running turn's speed, and
+    /// returns what tells clients.
+    fn time_call(&mut self, output: u64, time: CallTime) -> Option<ServerEvent> {
         self.time(|speed| {
             speed.calls += 1;
             speed.output += output;
-            speed.model_ms += took_ms;
+            speed.model_ms += time.took_ms;
+            if let Some(first_ms) = time.first_ms {
+                speed.timed_calls += 1;
+                speed.waits_ms += first_ms;
+            }
         })
     }
 
@@ -3074,13 +3079,13 @@ impl DaemonState {
             TaskUpdate::Event(TurnEvent::Context(tokens)) => self.record_context(idx, tokens),
             TaskUpdate::Event(TurnEvent::Call {
                 call,
-                took_ms,
+                time,
                 response,
             }) => {
                 let weights = response.and_then(|id| self.requests.take(&id));
                 let thread = &mut self.threads[idx];
                 thread.context.add(call, weights.as_ref());
-                if let Some(timed) = took_ms.and_then(|ms| thread.time_call(call.output, ms)) {
+                if let Some(timed) = time.and_then(|time| thread.time_call(call.output, time)) {
                     self.clients.broadcast(&timed);
                 }
                 self.record_context(idx, call.input + call.output);
@@ -4734,20 +4739,23 @@ mod tests {
         let send = |state: &mut DaemonState, event| {
             state.handle_task_update(7, TaskUpdate::Event(event));
         };
-        let call = |output, took_ms| TurnEvent::Call {
+        let call = |output, time: Option<(u64, u64)>| TurnEvent::Call {
             call: armada_proto::CallUse {
                 output,
                 ..Default::default()
             },
-            took_ms,
+            time: time.map(|(first_ms, took_ms)| CallTime {
+                took_ms,
+                first_ms: Some(first_ms),
+            }),
             response: None,
         };
         send(&mut state, TurnEvent::Text("Looking".into()));
         // Only the first thing shown is timed.
         state.threads[0].task.as_mut().unwrap().started = ago(60);
         send(&mut state, TurnEvent::Text(" into it".into()));
-        send(&mut state, call(100, Some(1_000)));
-        send(&mut state, call(500, Some(3_000)));
+        send(&mut state, call(100, Some((600, 1_000))));
+        send(&mut state, call(500, Some((900, 3_000))));
         // Replayed from the session: it says nothing of the model.
         send(&mut state, call(9_000, None));
         let speed = state.threads[0].snapshot.messages[0].speed.expect("timed");
@@ -4764,20 +4772,24 @@ mod tests {
             })
             .collect();
         assert_eq!(told.iter().map(|s| s.calls).collect::<Vec<_>>(), [0, 1, 2]);
-        assert_eq!((told[0].first_ms, told[2]), (Some(first), speed));
+        // The turn's first wait stands in until a call finishes, then it's theirs on average.
+        let waits: Vec<_> = told.iter().map(|s| s.first_token_ms()).collect();
+        assert_eq!(waits, [Some(first), Some(600), Some(750)]);
+        assert_eq!(told[2], speed);
 
-        // A steer splits the reply: what follows counts its own calls, and has no first.
+        // A steer splits the reply: what follows counts its own calls.
         state.threads[0].split_reply([ChatMessage::new(
             new_id(),
             MessageRole::User,
             "And this".into(),
         )]);
         send(&mut state, TurnEvent::Text("Sure".into()));
-        send(&mut state, call(50, Some(500)));
+        send(&mut state, call(50, Some((400, 500))));
         let messages = &state.threads[0].snapshot.messages;
         assert_eq!(messages[0].speed, Some(speed));
         let rest = messages[2].speed.expect("timed");
         assert_eq!((rest.first_ms, rest.calls, rest.output), (None, 1, 50));
+        assert_eq!(rest.first_token_ms(), Some(400));
     }
 
     #[test]
@@ -4796,7 +4808,7 @@ mod tests {
             let response = None;
             let event = TurnEvent::Call {
                 call,
-                took_ms: None,
+                time: None,
                 response,
             };
             state.handle_task_update(7, TaskUpdate::Event(event));

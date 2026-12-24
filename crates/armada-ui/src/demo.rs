@@ -555,6 +555,8 @@ pub(crate) fn finished_turn() -> ChatMessage {
             calls: 9,
             output: 2_410,
             model_ms: 24_800,
+            timed_calls: 9,
+            waits_ms: 7_200,
         }),
         changes: Some(TurnChanges {
             lines: LineChanges {
@@ -597,6 +599,8 @@ pub(crate) fn streaming_turn() -> [ChatMessage; 2] {
             calls: 2,
             output: 310,
             model_ms: 3_400,
+            timed_calls: 2,
+            waits_ms: 1_400,
         }),
         ..assistant("msg-4", parts, true, None)
     };

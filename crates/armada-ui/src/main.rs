@@ -5052,7 +5052,7 @@ mod tests {
                 texts.iter().any(|text| text.contains(what))
             };
             redraw(&mut rt);
-            assert_eq!(shows(&rt, "900ms TTFT · 91 tok/s"), roomy, "{width}");
+            assert_eq!(shows(&rt, "700ms TTFT · 91 tok/s"), roomy, "{width}");
             let timed = ServerEvent::TurnTimed {
                 thread_id,
                 message_id: "msg-4".into(),
@@ -5061,11 +5061,13 @@ mod tests {
                     calls: 3,
                     output: 600,
                     model_ms: 5_000,
+                    timed_calls: 3,
+                    waits_ms: 2_550,
                 },
             };
             assert!(rt.state.apply_server_event(timed));
             redraw(&mut rt);
-            assert_eq!(shows(&rt, "900ms TTFT · 120 tok/s"), roomy, "{width}");
+            assert_eq!(shows(&rt, "850ms TTFT · 120 tok/s"), roomy, "{width}");
         }
     }
 

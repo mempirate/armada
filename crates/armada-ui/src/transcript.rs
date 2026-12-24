@@ -829,7 +829,7 @@ fn footer(msg: &ChatMessage, model: &str, k: &Kit) -> El {
 
 /// "0.8s TTFT" and "97 tok/s", as far as they're known.
 fn speed_meta(speed: TurnSpeed) -> impl Iterator<Item = String> {
-    let first = speed.first_ms.map(format_duration);
+    let first = speed.first_token_ms().map(format_duration);
     let first = first.map(|first| format!("{first} TTFT"));
     let rate = speed.tokens_per_second();
     let rate = rate.map(|rate| format!("{} tok/s", format_rate(rate)));
@@ -915,7 +915,11 @@ mod tests {
             calls: 3,
             output: 550,
             model_ms: 5_700,
+            timed_calls: 3,
+            waits_ms: 2_400,
         };
+        let meta: Vec<_> = speed_meta(speed).collect();
+        assert_eq!(meta, ["800ms TTFT", "96 tok/s"]);
         assert_eq!(
             speed_detail(speed, Some(48_200)).unwrap(),
             "3 model calls wrote 550 tokens in 5.7s · 42s elsewhere"
@@ -926,5 +930,6 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(speed_detail(first_only, Some(48_200)), None);
+        assert_eq!(speed_meta(first_only).collect::<Vec<_>>(), ["1.2s TTFT"]);
     }
 }

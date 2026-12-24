@@ -50,13 +50,20 @@ pub(crate) enum TurnEvent {
     /// session), and the id of its response.
     Call {
         call: CallUse,
-        took_ms: Option<u64>,
+        time: Option<CallTime>,
         response: Option<String>,
     },
     /// The agent read the steer with this id: its prompt belongs in the transcript here.
     Steered(String),
     /// Work in the background finished, and the agent was told of it here.
     Background(Vec<String>),
+}
+
+/// How long a model call took, and how long until its first token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CallTime {
+    pub(crate) took_ms: u64,
+    pub(crate) first_ms: Option<u64>,
 }
 
 /// The part of a `model_call.completed` payload that sizes the context and times the call.
@@ -187,10 +194,13 @@ pub(crate) fn decode_event(
                 written: cache.cache_write_tokens,
                 output: usage.output_tokens,
             };
-            let took_ms = (!payload.timing.replayed).then_some(payload.duration_ns / 1_000_000);
+            let time = (!payload.timing.replayed).then(|| CallTime {
+                took_ms: payload.duration_ns / 1_000_000,
+                first_ms: payload.timing.first_output_ns.map(|ns| ns / 1_000_000),
+            });
             (call.input + call.output > 0).then_some(TurnEvent::Call {
                 call,
-                took_ms,
+                time,
                 response: payload.response_id,
             })
         }
@@ -1098,7 +1108,7 @@ mod tests {
                 "call_index": 2, "model": "claude-opus-5-5", "attempt": 1,
                 "connection_generation": 0, "status": "end_turn", "duration_ns": 2_500_000_000_u64,
                 "time_to_first_event_ns": 1, "tool_calls": 0, "usage": usage,
-                "timing": {"replayed": replayed, "total_ns": 2_500_000_000_u64},
+                "timing": {"replayed": replayed, "first_output_ns": 700_000_000_u64},
             });
             event(1, "model.call.completed", payload)
         };
@@ -1119,14 +1129,17 @@ mod tests {
                     written: 500,
                     output: 1_200,
                 },
-                took_ms: Some(2_500),
+                time: Some(CallTime {
+                    took_ms: 2_500,
+                    first_ms: Some(700),
+                }),
                 ..
             })
         ));
         // It took no time to read back from the session, which says nothing of the model.
         assert!(matches!(
             decode_event(&timed(usage, true), &mut streamed),
-            Some(TurnEvent::Call { took_ms: None, .. })
+            Some(TurnEvent::Call { time: None, .. })
         ));
         assert!(decode_event(&call(Value::Null), &mut streamed).is_none());
     }
