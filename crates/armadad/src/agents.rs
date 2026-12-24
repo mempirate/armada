@@ -16,6 +16,7 @@ use nanocode::{
 use nanocode_sync::mpsc::UnboundedReceiver;
 use nanocode_sync::{OnceCell, oneshot};
 
+use crate::artifact_tools::{self, ArmadaTools};
 use crate::context;
 use crate::extract::AnyExtract;
 use crate::forks::ForkStore;
@@ -182,6 +183,7 @@ pub(crate) struct Runtimes {
     instructions: Arc<str>,
     report: SubagentReports,
     threads: threads::Requests,
+    artifacts: artifact_tools::Requests,
     /// The requests Claude's agents send, weighed.
     requests: context::Requests,
     openrouter: OpenRouter,
@@ -192,12 +194,14 @@ impl Runtimes {
     /// Runtimes whose agents keep images they show in `shown`, whose subagents' news go to
     /// `report`, whose agents reach other threads through `threads`, whose requests are
     /// weighed into `requests`, and which run `openrouter`'s models too.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         gates: gates::SharedGates,
         forks: ForkStore,
         shown: &Path,
         report: SubagentReports,
         threads: threads::Requests,
+        artifacts: artifact_tools::Requests,
         requests: context::Requests,
         openrouter: OpenRouter,
     ) -> Self {
@@ -207,6 +211,7 @@ impl Runtimes {
             instructions: surface_instructions(shown).into(),
             report,
             threads,
+            artifacts,
             requests,
             openrouter,
             cells: HashMap::new(),
@@ -220,6 +225,7 @@ impl Runtimes {
             instructions: Arc::clone(&self.instructions),
             report: Arc::clone(&self.report),
             threads: Arc::clone(&self.threads),
+            artifacts: Arc::clone(&self.artifacts),
             requests: self.requests.clone(),
             openrouter: self.openrouter.clone(),
             workspace: workspace.to_path_buf(),
@@ -236,6 +242,7 @@ pub(crate) struct RuntimeHandle {
     instructions: Arc<str>,
     report: SubagentReports,
     threads: threads::Requests,
+    artifacts: artifact_tools::Requests,
     requests: context::Requests,
     openrouter: OpenRouter,
     workspace: PathBuf,
@@ -246,7 +253,10 @@ impl RuntimeHandle {
     pub(crate) async fn get(&self) -> Result<Nanocode, String> {
         self.cell
             .get_or_try_init(|| async {
-                let tools = ThreadTools(Arc::clone(&self.threads));
+                let tools = ArmadaTools {
+                    threads: ThreadTools(Arc::clone(&self.threads)),
+                    artifacts: Arc::clone(&self.artifacts),
+                };
                 let runtime = build_runtime(
                     &self.workspace,
                     &self.gates,
@@ -326,6 +336,12 @@ request depends on them.
 - `[@title](thread:<id>)` in the user's message names another thread (in this workspace or \
 another), a conversation with another agent. Use read_thread to see what it says and \
 message_thread to reach its agent.
+- `[@title](artifact:<id>)` names a collaborative Markdown artifact (plan, spec, or checklist). \
+Use `read_artifact` to view its latest content and open review comments, `create_artifact` for \
+substantial plans or design documents (omit `path` for a global artifact that keeps git status \
+clean, or pass a workspace-relative `.md` `path` when the user wants a repo-backed/synced file), \
+`update_artifact` with `base_revision` and targeted `edits` to revise it without clobbering user \
+edits or toggled tasks, and `reply_artifact_comment` to answer review comments.
 - Link local files as [label](/absolute/path/file.rs:42); the user can click one to open the \
 file. Inline code naming a file that exists, like `src/main.rs:42`, is clickable too.
 - To show the user an image (a chart, screenshot, plot or diagram you made or found on disk), \
@@ -384,12 +400,16 @@ pub(crate) async fn brief(
     harness: HarnessKind,
     instructions: &str,
     skills: Option<&str>,
+    artifact_notice: Option<&str>,
 ) -> Result<(), String> {
     if harness == HarnessKind::Claude {
         notice(agent, instructions, SURFACE_PREFIX).await?;
     }
     if let Some(skills) = skills {
         notice(agent, skills, skills::PREFIX).await?;
+    }
+    if let Some(updates) = artifact_notice {
+        notice(agent, updates, artifact_tools::NOTICE_PREFIX).await?;
     }
     Ok(())
 }
@@ -412,7 +432,7 @@ async fn build_runtime(
     workspace: &Path,
     gate_store: &gates::SharedGates,
     instructions: &Arc<str>,
-    thread_tools: ThreadTools,
+    tools: ArmadaTools,
     requests: context::Requests,
     openrouter: &OpenRouter,
 ) -> crate::Result<Nanocode> {
@@ -431,7 +451,7 @@ async fn build_runtime(
         .openai(codex.tools(codex_tools))
         .claude(claude)
         // Added to each harness's own tools, which `.tools(…)` would replace on Claude.
-        .tool_provider(thread_tools)
+        .tool_provider(tools)
         .without_cua()
         .runner_management(false)
         .durability(store)
@@ -636,6 +656,8 @@ pub(crate) struct TurnJob {
     pub(crate) prompt: nanocode::backend::Prompt,
     /// What the thread said before, for the session it starts after one in Antigravity.
     pub(crate) recap: Option<String>,
+    /// Compact passive notice when artifacts this thread previously saw changed.
+    pub(crate) artifact_notice: Option<String>,
     /// The thread's title, saved to any session the turn opens or starts.
     pub(crate) title: Option<SessionTitle>,
     /// Resolves with `()` to interrupt the turn, or with an error when the thread is closed.
@@ -654,6 +676,7 @@ impl TurnJob {
             target,
             prompt,
             recap,
+            artifact_notice,
             title,
             mut cancel,
             mut steers,
@@ -719,6 +742,7 @@ impl TurnJob {
             bound.harness,
             &handle.instructions,
             skills.as_deref(),
+            artifact_notice.as_deref(),
         );
         if let Err(err) = told.await {
             send(TaskUpdate::Notice(format!(

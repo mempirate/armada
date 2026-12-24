@@ -1,9 +1,11 @@
 #![forbid(unsafe_code)]
 
 mod accent;
+mod artifact_comments;
 mod context;
 mod demo;
 mod diagrams;
+mod doc_viewer;
 mod fuzzy;
 mod glyph;
 mod images;
@@ -22,12 +24,12 @@ use std::sync::{Arc, LazyLock, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use accent::AccentColor;
-use armada_proto::links::{THREAD_SCHEME, plain_thread_links};
+use armada_proto::links::{ARTIFACT_SCHEME, THREAD_SCHEME, plain_thread_links};
 use armada_proto::{
-    ChatMessage, ClientRequest, DEFAULT_DAEMON_ADDR, EffortLevel, HarnessKind, ImageSource,
-    LineChanges, MessageRole, ModelEntry, ServerEvent, ThreadRef, ThreadSnapshot, ThreadStatus,
-    Unstaged, UsageLimits, UsageWindow, WorkspaceSummary, format_until, new_id, normalize_title,
-    unix_now, workspace_name,
+    ArtifactSnapshot, ArtifactSummary, ChatMessage, ClientRequest, DEFAULT_DAEMON_ADDR, EffortLevel,
+    HarnessKind, ImageSource, LineChanges, MessageRole, ModelEntry, ServerEvent, ThreadRef,
+    ThreadSnapshot, ThreadStatus, Unstaged, UsageLimits, UsageWindow, WorkspaceSummary,
+    format_until, new_id, normalize_title, unix_now, workspace_name,
 };
 use images::{DraftImage, Pictures, attachment_key, picture_key};
 use palette::{ActiveOverlay, COMPOSER_INPUT_KEY, CommandMenuMode, build_overlays, effort_icon};
@@ -37,7 +39,7 @@ use rune::{
 };
 use rune_kit::shell::{
     self, PaneMotion, PaneState, RowStatus, Sidebar, SidebarPeek, SidebarRow, SidebarToggle,
-    SplitView, Toolbar,
+    SplitPane, SplitView, Toolbar,
 };
 use rune_kit::{
     Badge, BadgeVariant, Callout, CalloutVariant, ControlSize, DescriptionList,
@@ -232,6 +234,8 @@ pub(crate) struct AppState {
     pub(crate) workspaces: Vec<WorkspaceSummary>,
     /// Subscription usage limits armadad fetched, one per harness that has them.
     pub(crate) usage: Vec<UsageLimits>,
+    /// Summaries of known Markdown artifacts across workspaces.
+    pub(crate) artifacts: Vec<ArtifactSummary>,
     /// Where a thread starts when none is selected: the workspace last opened.
     pub(crate) active_workspace: Option<String>,
     pub(crate) selected_thread: String,
@@ -285,6 +289,20 @@ pub(crate) struct AppState {
     pending_workspace: Option<(String, bool)>,
     /// The branches the open branch menu lists, once armadad sent them.
     pub(crate) branches: Option<Vec<armada_proto::Branch>>,
+    /// The document currently open in the right-hand split pane (Markdown preview or artifact).
+    pub(crate) open_doc: Option<doc_viewer::OpenDoc>,
+    /// Horizontal split ratio between thread (left) and document pane (right).
+    pub(crate) doc_split_ratio: f32,
+    /// When true, the open document fills `main_pane` instead of splitting beside the thread.
+    pub(crate) doc_expanded: bool,
+    /// Full artifact snapshots only populated by `--scene artifact` / tests when offline.
+    pub(crate) demo_artifacts: HashMap<String, ArtifactSnapshot>,
+    /// Globally monotonic generation counter for document memo keys (never resets across reopens).
+    pub(crate) doc_gen: u64,
+    /// Unsaved editor and comment drafts preserved per artifact ID across close/switch.
+    pub(crate) artifact_drafts: HashMap<String, doc_viewer::SavedArtifactDraft>,
+    /// True when `main_pane` is below the `SplitPane::overlay_below(680.0)` threshold.
+    main_pane_narrow: std::cell::Cell<bool>,
 }
 
 impl AppState {
@@ -306,6 +324,7 @@ impl AppState {
             models: Vec::new(),
             workspaces: Vec::new(),
             usage: Vec::new(),
+            artifacts: Vec::new(),
             active_workspace: None,
             selected_thread: String::new(),
             draft: TextEdit::new(""),
@@ -336,6 +355,13 @@ impl AppState {
             pending_select: None,
             pending_workspace: None,
             branches: None,
+            open_doc: None,
+            doc_split_ratio: doc_viewer::DEFAULT_SPLIT_RATIO,
+            doc_expanded: false,
+            demo_artifacts: HashMap::new(),
+            doc_gen: 0,
+            artifact_drafts: HashMap::new(),
+            main_pane_narrow: std::cell::Cell::new(false),
         }
     }
 
@@ -505,6 +531,11 @@ impl AppState {
             effort,
         });
         sent.then(|| {
+            if self.main_pane_narrow.get() {
+                self.close_doc();
+            } else {
+                self.doc_expanded = false;
+            }
             self.pending_select = Some(id.clone());
             id
         })
@@ -619,6 +650,14 @@ impl AppState {
             }
             return;
         }
+        if let Some(id) = url.strip_prefix(ARTIFACT_SCHEME) {
+            if self.artifacts.iter().any(|a| a.id == id) || self.demo_artifacts.contains_key(id) {
+                self.open_artifact(id);
+            } else {
+                self.last_notice = Some("That artifact was deleted".into());
+            }
+            return;
+        }
         let lower = url.to_ascii_lowercase();
         let result = if ["http://", "https://", "mailto:"]
             .iter()
@@ -628,6 +667,10 @@ impl AppState {
         } else if lower.starts_with("www.") {
             tx.open_url(&format!("https://{url}"))
                 .map_err(|e| e.to_string())
+        } else if doc_viewer::is_markdown_link(url) {
+            let base = self.new_thread_workspace();
+            self.open_markdown_link(base, url, false);
+            return;
         } else {
             match self.link_path(url) {
                 Some(path) if runs_when_opened(&path) => {
@@ -653,6 +696,11 @@ impl AppState {
     pub(crate) fn select_thread(&mut self, id: &str) {
         let before = self.new_thread_workspace();
         id.clone_into(&mut self.selected_thread);
+        if self.main_pane_narrow.get() {
+            self.close_doc();
+        } else {
+            self.doc_expanded = false;
+        }
         self.transcript_scroll.aim = None;
         self.mark_seen();
         self.fetch_pictures();
@@ -1145,6 +1193,10 @@ impl AppState {
         if self.dismiss_mention() {
             return true;
         }
+        if self.open_doc.is_some() && self.doc_expanded && !self.editing_artifact() {
+            self.close_doc();
+            return true;
+        }
         if self.turn_running() {
             // One press is easy to make by accident: it takes two to stop the turn.
             if self
@@ -1512,12 +1564,14 @@ impl AppState {
                 workspaces,
                 models,
                 usage,
+                artifacts,
             } => {
                 self.connection = ConnectionState::Connected;
                 self.threads = threads;
                 self.workspaces = workspaces;
                 self.models = models;
                 self.usage = usage;
+                self.artifacts = artifacts;
                 if let Some(active) = &self.active_workspace
                     && !self.workspaces.iter().any(|w| &w.path == active)
                 {
@@ -1530,6 +1584,7 @@ impl AppState {
                         .map(|t| t.id.clone())
                         .unwrap_or_default();
                 }
+                self.reload_doc();
                 true
             }
             ServerEvent::WorkspaceUpdated { workspace } => {
@@ -1633,6 +1688,29 @@ impl AppState {
             ServerEvent::ContextInspected { thread_id, report } => {
                 self.context_inspected(&thread_id, report)
             }
+            ServerEvent::MarkdownFileLoaded {
+                requested,
+                path,
+                content,
+                error,
+            } => self.markdown_file_loaded(requested, path, content, error),
+            ServerEvent::ArtifactSummaryUpdated { summary } => {
+                match self.artifacts.iter_mut().find(|a| a.id == summary.id) {
+                    Some(known) => *known = summary,
+                    None => self.artifacts.push(summary),
+                }
+                true
+            }
+            ServerEvent::ArtifactDeleted { artifact_id } => self.artifact_deleted(&artifact_id),
+            ServerEvent::ArtifactLoaded {
+                artifact_id,
+                artifact,
+                error,
+            } => self.artifact_loaded(artifact_id, artifact, error),
+            ServerEvent::ArtifactUpdated { artifact } => self.artifact_updated(artifact),
+            ServerEvent::ArtifactConflict { artifact, message } => {
+                self.artifact_conflict(artifact, message)
+            }
             ServerEvent::Pong { .. } => false,
             ServerEvent::ContextUpdated { thread_id, tokens } => {
                 self.refresh_context(&thread_id);
@@ -1716,6 +1794,7 @@ impl AppState {
                 true
             }
             ServerEvent::Error { message, .. } => {
+                self.on_daemon_error_doc();
                 self.last_notice = Some(format!("Error: {message}"));
                 true
             }
@@ -1842,33 +1921,16 @@ fn sidebar_workspaces(s: &AppState) -> Vec<&str> {
 /// The local file `link` names, if it exists: `file://`, absolute, or relative to
 /// `workspace`, without a `#fragment` or a trailing `:line` or `:line:column`.
 pub(crate) fn local_link_path(workspace: Option<&Path>, link: &str) -> Option<PathBuf> {
-    let link = link.strip_prefix("file://").unwrap_or(link);
-    let link = link.split(['#', '?']).next()?.replace("%20", " ");
-    let resolve = |p: &str| {
-        let p = Path::new(p);
-        if p.as_os_str().is_empty() {
-            return None;
-        }
+    let candidates = armada_proto::links::local_link_candidates(link)?;
+    candidates.into_iter().find_map(|candidate| {
+        let p = Path::new(&candidate);
         let full = if p.is_absolute() {
             p.to_path_buf()
         } else {
             workspace?.join(p)
         };
         full.exists().then_some(full)
-    };
-    let mut path = link.as_str();
-    // `src/main.rs:42:7` names a place in the file: the file is what opens.
-    for _ in 0..3 {
-        if let Some(found) = resolve(path) {
-            return Some(found);
-        }
-        let (head, tail) = path.rsplit_once(':')?;
-        if tail.is_empty() || !tail.chars().all(|c| c.is_ascii_digit()) {
-            return None;
-        }
-        path = head;
-    }
-    None
+    })
 }
 
 /// Whether opening `path` in its default app would run something: an executable, an app
@@ -2526,6 +2588,88 @@ fn sidebar_view(s: &AppState, cx: &Cx<AppState>, k: &Kit) -> El {
         );
         rune::memo(thread_row_key(&thread.id), version, build)
     };
+    let artifact_row = |artifact: &ArtifactSummary, depth: u8| {
+        let selected = s.open_artifact_id() == Some(artifact.id.as_str());
+        let tasks = doc_viewer::format_task_badge(artifact.tasks);
+        let open_comments = artifact.open_comments;
+        let detached = artifact.thread_id.is_none();
+        let version = (
+            artifact.title.as_str(),
+            tasks.as_deref(),
+            open_comments,
+            detached,
+            depth,
+            selected,
+            s.dark,
+            theme::accent(k).color,
+            k.text_size(1.0).to_bits(),
+        );
+        let key = format!("sidebar-artifact-{}", artifact.id);
+        let id = artifact.id.clone();
+        let title = artifact.title.clone();
+        let tasks_owned = tasks.clone();
+        rune::memo(key.clone(), version, move || {
+            let c = &k.c;
+            let ink = if selected { c.text_base } else { c.text_muted };
+            let icon_ink = if selected { c.text_base } else { c.icon_faint };
+            let nav_id = id.clone();
+            let mut r = row()
+                .key(key.clone())
+                .role("listitem")
+                .label(format!("Artifact: {title}"))
+                .w_full()
+                .h(k.text_size(30.0))
+                .pl(12.0 + depth.min(MAX_INDENT) as f32 * 16.0)
+                .pr(8.0)
+                .gap(6.0)
+                .center_y()
+                .radius(k.radius.md)
+                .motion(k.motion.control)
+                .focusable(true)
+                .focus_selected(selected);
+            r = k.interactive(r);
+            if selected {
+                r = r.fill(c.pressed);
+            }
+            let trailing = (tasks_owned.is_some() || open_comments > 0).then(|| {
+                row()
+                    .gap(5.0)
+                    .center_y()
+                    .children(tasks_owned.clone().map(|t| {
+                        text(t)
+                            .font(k.ty.text_xsmall)
+                            .color(c.text_faint)
+                            .a11y_hidden()
+                    }))
+                    .children((open_comments > 0).then(|| {
+                        let d = k.text_size(6.0);
+                        el().size(d, d)
+                            .radius(d / 2.0)
+                            .fill(c.bg_accent)
+                            .a11y_hidden()
+                    }))
+            });
+            let help = if detached {
+                format!("{title} · Detached artifact")
+            } else {
+                format!("{title} · Artifact")
+            };
+            r.child(icon(glyph::FILE, 13.0).color(icon_ink).a11y_hidden())
+                .child(
+                    text(title.clone())
+                        .font(k.ty.small)
+                        .color(ink)
+                        .truncate()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .a11y_hidden(),
+                )
+                .children(trailing)
+                .on_press(move |s: &mut AppState| s.navigate_to_artifact(&nav_id))
+                .help(help)
+        })
+    };
     let rows_in = |shelf_kind: Shelf,
                    workspace: Option<&str>,
                    row: &mut dyn FnMut(&ThreadSnapshot, Shelf, u8) -> El| {
@@ -2533,10 +2677,34 @@ fn sidebar_view(s: &AppState, cx: &Cx<AppState>, k: &Kit) -> El {
             shelves[i] == shelf_kind && workspace.is_none_or(|w| s.threads[i].workspace == w)
         };
         let members: Vec<usize> = (0..s.threads.len()).filter(listed).collect();
-        family_tree(&s.threads, &members)
-            .into_iter()
-            .map(|(i, depth)| row(&s.threads[i], shelf_kind, depth))
-            .collect::<Vec<El>>()
+        let mut out = Vec::new();
+        for (i, depth) in family_tree(&s.threads, &members) {
+            let thread = &s.threads[i];
+            out.push(row(thread, shelf_kind, depth));
+            let mut kids: Vec<&ArtifactSummary> = s
+                .artifacts
+                .iter()
+                .filter(|a| a.thread_id.as_deref() == Some(thread.id.as_str()))
+                .collect();
+            kids.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
+            for kid in kids {
+                out.push(artifact_row(kid, (depth + 1).min(MAX_INDENT)));
+            }
+        }
+        if shelf_kind == Shelf::Workspace
+            && let Some(ws) = workspace
+        {
+            let mut detached: Vec<&ArtifactSummary> = s
+                .artifacts
+                .iter()
+                .filter(|a| a.thread_id.is_none() && a.workspace == ws)
+                .collect();
+            detached.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
+            for art in detached {
+                out.push(artifact_row(art, 0));
+            }
+        }
+        out
     };
 
     let mut sections = Vec::new();
@@ -3153,11 +3321,16 @@ fn inspector_view(s: &AppState, k: &Kit) -> El {
             let scope_badge = Badge::new(skill.scope.clone())
                 .variant(BadgeVariant::Subtle)
                 .build(k);
+            let skill_path = skill.path.clone();
+            let skill_ws = workspace.clone();
             list = list.child(
                 ListRow::new(skill.name.clone())
                     .control_size(ControlSize::Small)
                     .description(skill.path.clone())
                     .trailing_accessory(scope_badge)
+                    .on_press(move |s: &mut AppState| {
+                        s.open_markdown_link(skill_ws.clone(), &skill_path, false);
+                    })
                     .build(k)
                     .key(format!("skill-{}", skill.name)),
             );
@@ -3269,11 +3442,19 @@ impl UsageRoom {
     }
 }
 
-/// The width of the composer footer: the main pane (the window less its open side panes),
-/// less the composer's margins and padding, capped like the composer.
-fn composer_footer_width(s: &AppState, window_width: f32) -> f32 {
-    let side = |pane: &PaneState| if pane.is_open() { pane.width() } else { 0.0 };
-    let pane = window_width - side(&s.sidebar) - side(&s.inspector) - 16.0;
+/// The width of the composer footer: the thread pane (measured when laid out, else derived from
+/// the window minus open side panes and document split), less the composer's margins and padding,
+/// capped like the composer.
+fn composer_footer_width(s: &AppState, cx: &Cx<AppState>) -> f32 {
+    let pane = cx.layout_with("thread-pane", |r| r[2]).unwrap_or_else(|| {
+        let side = |pane: &PaneState| if pane.is_open() { pane.width() } else { 0.0 };
+        let main = cx.window_size().0 - side(&s.sidebar) - side(&s.inspector) - 16.0;
+        if s.open_doc.is_some() && !s.doc_expanded {
+            main * s.doc_split_ratio
+        } else {
+            main
+        }
+    });
     (pane - 48.0).min(780.0) - 28.0
 }
 
@@ -3764,6 +3945,8 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                 images: s.pictures.shown_in(&thread.id),
                 workspace: Some(Rc::from(Path::new(&thread.workspace))),
                 room,
+                artifacts: &s.artifacts,
+                open_artifact: s.open_artifact_id(),
             };
             let running = running_turn(&thread.messages);
             let turn = running.map_or(&[][..], |start| &thread.messages[start..]);
@@ -3798,7 +3981,7 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                     // Only a running turn shows the clock, so only it rebuilds as it ticks.
                     now: if msg.streaming { s.now } else { 0 },
                     live_speed: msg.streaming
-                        && composer_footer_width(s, cx.window_size().0) >= transcript::LIVE_SPEED_MIN_W,
+                        && composer_footer_width(s, cx) >= transcript::LIVE_SPEED_MIN_W,
                     copied_code,
                 };
                 // A message with images rebuilds as they arrive and decode.
@@ -3807,6 +3990,8 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                 // A message with diagrams rebuilds when the room for them changes.
                 let shows_diagrams =
                     msg.role == MessageRole::Assistant && transcript::has_diagram(msg);
+                let art_ver =
+                    transcript::artifact_card_version(msg, &s.artifacts, s.open_artifact_id());
                 let card = rune::memo(
                     format!("msg-{}", msg.id),
                     (
@@ -3818,6 +4003,7 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                         (s.dark, shown_accent),
                         shows_images.then_some(s.pictures.rev),
                         shows_diagrams.then_some(room),
+                        art_ver,
                     ),
                     || message_card(msg, open, &model, header, view, &s.pictures, &reply, k),
                 );
@@ -3901,7 +4087,7 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let context_ring = selection
         .and_then(|(harness, model, _)| s.model_context_window(harness, model))
         .map(|window| context_ring(active, &s.draft.text, window, k));
-    let room = UsageRoom::for_footer(composer_footer_width(s, cx.window_size().0));
+    let room = UsageRoom::for_footer(composer_footer_width(s, cx));
     let usage_meters = current_harness
         .and_then(|harness| s.usage_for(harness))
         .and_then(|usage| {
@@ -4048,8 +4234,8 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .children(s.stop_hint_shown().then(|| stop_hint(k)))
         .child(composer_box);
 
-    let main_pane = col()
-        .key("main-pane")
+    let thread_pane = col()
+        .key("thread-pane")
         .w_full()
         .h_full()
         .min_h(0.0)
@@ -4058,6 +4244,31 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .child(transcript)
         .child(composer_wrap)
         .children(nav_mode);
+
+    let main_w = cx.layout_with("doc-split", |r| r[2]).unwrap_or_else(|| {
+        let side = |pane: &PaneState| if pane.is_open() { pane.width() } else { 0.0 };
+        (cx.window_size().0 - side(&s.sidebar) - side(&s.inspector) - 16.0).max(0.0)
+    });
+    s.main_pane_narrow.set(main_w > 0.0 && main_w < 680.0);
+
+    let main_pane = match &s.open_doc {
+        None => thread_pane,
+        Some(doc) if s.doc_expanded => doc_viewer::view(s, doc, cx, k),
+        Some(doc) => SplitPane::horizontal(
+            s.doc_split_ratio,
+            thread_pane,
+            doc_viewer::view(s, doc, cx, k),
+        )
+        .key("doc-split")
+        .min_sizes(320.0, 320.0)
+        .overlay_below(680.0)
+        .overlay_scrim(c.scrim)
+        .on_overlay_dismiss(|s: &mut AppState| s.close_doc())
+        .label("Resize thread and document panes")
+        .on_change(|s: &mut AppState, ratio| s.doc_split_ratio = ratio)
+        .on_double_press(|s: &mut AppState| s.doc_split_ratio = doc_viewer::DEFAULT_SPLIT_RATIO)
+        .build(k),
+    };
 
     let body = SplitView::new(main_pane)
         .sidebar(
@@ -4102,6 +4313,8 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .build(k);
 
     mentions::build_list(s, k, &mut layer);
+    artifact_comments::build_selection_pill(s, cx, k, &mut layer);
+    doc_viewer::build_share_popover(s, k, &mut layer);
     build_overlays(s, k, &mut layer);
     diagrams::build_viewer(s, cx, k, &mut layer);
     images::build_viewer(s, cx, k, &mut layer);
@@ -4123,6 +4336,7 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     rune_kit::root(body, layer).on_window_focus(|s: &mut AppState, focused, _: &mut Tx| {
         if focused {
             s.refresh_workspace();
+            s.reload_doc();
         }
     })
 }
@@ -4244,6 +4458,13 @@ fn on_key_capture(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if TOGGLE_SUBAGENTS.matches_tx(ev, tx) {
         s.toggle_subagents();
+        return true;
+    }
+    if ev.is_command('s') && !ev.mods.shift && !ev.mods.alt && s.editing_artifact() {
+        s.save_edit_artifact(false);
+        return true;
+    }
+    if ev.is_command('e') && ev.mods.shift && !ev.mods.alt && s.toggle_doc_expand() {
         return true;
     }
     if ev.is_command('p') && !ev.mods.shift && !ev.mods.alt {
@@ -4420,6 +4641,7 @@ fn start_daemon_bridge(addr: String, workspace: Option<String>, handle: AppHandl
                 s.cmd_tx = None;
                 s.pending_select = None;
                 s.pending_workspace = None;
+                s.on_disconnect_doc();
             });
             std::thread::sleep(Duration::from_millis(1000));
         }
@@ -4495,6 +4717,24 @@ fn build_app() -> App<AppState> {
                 s.overlay = ActiveOverlay::Diagram {
                     source: demo::BIG_DIAGRAM.into(),
                 };
+            }),
+            ("markdown", demo::with_markdown),
+            ("markdown-expanded", |s: &mut AppState| {
+                demo::with_markdown(s);
+                s.doc_expanded = true;
+            }),
+            ("markdown-dark", |s: &mut AppState| {
+                demo::with_markdown(s);
+                s.dark = true;
+            }),
+            ("artifact", demo::with_artifact),
+            ("artifact-expanded", |s: &mut AppState| {
+                demo::with_artifact(s);
+                s.doc_expanded = true;
+            }),
+            ("artifact-dark", |s: &mut AppState| {
+                demo::with_artifact(s);
+                s.dark = true;
             }),
             ("shelves", |s: &mut AppState| {
                 *s = demo::state();
@@ -6506,7 +6746,8 @@ mod tests {
     fn links_in_replies_open_web_pages_and_workspace_files() {
         let workspace = std::env::temp_dir().join(format!("armada-links-{}", new_id()));
         std::fs::create_dir_all(workspace.join("src")).unwrap();
-        std::fs::write(workspace.join("src/notes.md"), "notes").unwrap();
+        std::fs::write(workspace.join("src/notes.txt"), "notes").unwrap();
+        std::fs::write(workspace.join("src/guide.md"), "# Guide").unwrap();
         let script = workspace.join("run.sh");
         std::fs::write(&script, "echo hi").unwrap();
 
@@ -6516,8 +6757,8 @@ mod tests {
         thread.messages = vec![ChatMessage::new(
             "links".into(),
             MessageRole::Assistant,
-            "[the docs](https://example.com/docs)\n\n[notes](src/notes.md:3)\n\n\
-             [script](run.sh)\n\n[gone](src/missing.rs)"
+            "[the docs](https://example.com/docs)\n\n[notes](src/notes.txt:3)\n\n\
+             [guide](src/guide.md)\n\n[script](run.sh)\n\n[gone](src/missing.rs)"
                 .into(),
         )];
         redraw(&mut rt);
@@ -6548,11 +6789,18 @@ mod tests {
         assert_eq!(
             opened,
             [
-                (rune::PathAction::Open, workspace.join("src/notes.md")),
+                (rune::PathAction::Open, workspace.join("src/notes.txt")),
                 // Opening a script would run it: it's shown in Finder instead.
                 (rune::PathAction::Reveal, script.clone()),
             ]
         );
+
+        // Local Markdown links open inside Armada's document pane rather than externally.
+        click_text(&mut rt, "guide");
+        assert!(rt.take_path_requests().is_empty());
+        assert!(rt.state.open_doc.is_some());
+        rt.update(|s, _| s.close_doc());
+        redraw(&mut rt);
 
         click_text(&mut rt, "gone");
         assert!(rt.take_path_requests().is_empty());
@@ -6565,7 +6813,7 @@ mod tests {
         thread.messages = vec![ChatMessage::new(
             "cited".into(),
             MessageRole::Assistant,
-            "See `src/notes.md:3`, not `src/missing.rs:9`, `cargo test` or `v1.2`.".into(),
+            "See `src/notes.txt:3`, not `src/missing.rs:9`, `cargo test` or `v1.2`.".into(),
         )];
         redraw(&mut rt);
         let links: Vec<String> = rt
@@ -6574,14 +6822,14 @@ mod tests {
             .filter(|e| e.role == "link")
             .filter_map(|e| e.text)
             .collect();
-        assert_eq!(links, ["src/notes.md:3"]);
-        click_text(&mut rt, "src/notes.md:3");
+        assert_eq!(links, ["src/notes.txt:3"]);
+        click_text(&mut rt, "src/notes.txt:3");
         let opened: Vec<_> = rt
             .take_path_requests()
             .into_iter()
             .map(|r| r.path)
             .collect();
-        assert_eq!(opened, [workspace.join("src/notes.md")]);
+        assert_eq!(opened, [workspace.join("src/notes.txt")]);
         std::fs::remove_dir_all(&workspace).unwrap();
     }
 
@@ -7388,6 +7636,7 @@ mod tests {
             workspaces: state.workspaces.clone(),
             models: demo::models(),
             usage: Vec::new(),
+            artifacts: Vec::new(),
         });
         assert_eq!(state.connection, ConnectionState::Connected);
         assert_eq!(state.threads.len(), threads.len() - 1);
@@ -7971,5 +8220,666 @@ mod tests {
                 .any(|e| e.key.as_deref() == Some("copy-code")),
             "no copy button while code fence is still streaming"
         );
+    }
+
+    #[test]
+    fn markdown_viewer_opens_splits_navigates_and_expands() {
+        let mut rt = build_app().headless_runtime((1120.0, 720.0), rune::Env::default());
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        rt.update(|s, _| {
+            *s = demo::state();
+            s.connection = ConnectionState::Connected;
+            s.cmd_tx = Some(cmd_tx);
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Clicking a local Markdown link requests it from armadad and opens the split pane.
+        rt.update(|s, tx| s.open_link("plans/ARTIFACTS.md", tx));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            cmd_rx.try_recv().unwrap(),
+            ClientRequest::ReadMarkdownFile {
+                base: Some(demo::WORKSPACE.into()),
+                path: "plans/ARTIFACTS.md".into(),
+            }
+        );
+        let els = rt.elements();
+        assert!(els.iter().any(|e| e.key.as_deref() == Some("doc-split")));
+        assert!(els.iter().any(|e| e.key.as_deref() == Some("doc-pane")));
+        assert!(els.iter().any(|e| e.key.as_deref() == Some("thread-pane")));
+
+        // A stale reply for another file is ignored; the matching reply loads the document.
+        rt.update(|s, _| {
+            assert!(!s.apply_server_event(ServerEvent::MarkdownFileLoaded {
+                requested: "README.md".into(),
+                path: Some(format!("{}/README.md", demo::WORKSPACE)),
+                content: Some("# Wrong".into()),
+                error: None,
+            }));
+            assert!(s.apply_server_event(ServerEvent::MarkdownFileLoaded {
+                requested: "plans/ARTIFACTS.md".into(),
+                path: Some(format!("{}/plans/ARTIFACTS.md", demo::WORKSPACE)),
+                content: Some("# Artifacts Plan\n\nSee [Git](GIT.md).".into()),
+                error: None,
+            }));
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Following a relative Markdown link resolves against the current doc's directory and
+        // pushes Back history.
+        rt.update(|s, tx| s.open_doc_link("GIT.md", tx));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            cmd_rx.try_recv().unwrap(),
+            ClientRequest::ReadMarkdownFile {
+                base: Some(format!("{}/plans", demo::WORKSPACE)),
+                path: "GIT.md".into(),
+            }
+        );
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("doc-back")),
+            "back button should show after following a relative markdown link"
+        );
+
+        // Back navigates to the previous document.
+        rt.update(|s, _| s.doc_back());
+        let back_path = format!("{}/plans/ARTIFACTS.md", demo::WORKSPACE);
+        assert_eq!(
+            cmd_rx.try_recv().unwrap(),
+            ClientRequest::ReadMarkdownFile {
+                base: Some(format!("{}/plans", demo::WORKSPACE)),
+                path: back_path.clone(),
+            }
+        );
+        rt.update(|s, _| {
+            s.apply_server_event(ServerEvent::MarkdownFileLoaded {
+                requested: back_path.clone(),
+                path: Some(back_path),
+                content: Some("# Artifacts Plan\n\nRestored.".into()),
+                error: None,
+            });
+        });
+        rt.frame(1.0 / 60.0);
+
+        let split_doc_w = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("doc-pane"))
+            .expect("doc-pane in split mode")
+            .rect[2];
+
+        // ⌘⇧E expands full-width (hiding the thread pane); Esc closes the expanded document.
+        rt.key(KeyEvent {
+            key: Key::Command('e'),
+            mods: Mods {
+                cmd: true,
+                shift: true,
+                ..Mods::default()
+            },
+        });
+        for _ in 0..32 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.state.doc_expanded);
+        let expanded_doc_w = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("doc-pane"))
+            .expect("doc-pane in expanded mode")
+            .rect[2];
+        assert!(
+            expanded_doc_w > split_doc_w + 200.0,
+            "expanded doc pane ({expanded_doc_w}) should be much wider than split ({split_doc_w})"
+        );
+        assert!(
+            !rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("thread-pane")),
+            "thread pane should hide in full-width expanded mode"
+        );
+
+        // Switching threads while expanded leaves expanded mode so the new thread is visible.
+        rt.update(|s, _| s.select_thread("thread-2"));
+        for _ in 0..32 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(!rt.state.doc_expanded);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("thread-pane")),
+            "selecting another thread should exit expanded document mode"
+        );
+
+        // Failed reload keeps existing content visible and shows the inline reload-error banner.
+        rt.update(|s, _| {
+            s.reload_doc();
+            let req = match &s.open_doc {
+                Some(doc_viewer::OpenDoc::MarkdownFile(d)) => d.requested.clone(),
+                _ => panic!("expected open Markdown doc"),
+            };
+            s.apply_server_event(ServerEvent::MarkdownFileLoaded {
+                requested: req,
+                path: None,
+                content: None,
+                error: Some("file removed".into()),
+            });
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("doc-reload-error")),
+            "failed reload should surface a warning banner over the stale content"
+        );
+
+        // Re-expand, then Esc closes the expanded document.
+        rt.key(KeyEvent {
+            key: Key::Command('e'),
+            mods: Mods {
+                cmd: true,
+                shift: true,
+                ..Mods::default()
+            },
+        });
+        for _ in 0..32 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.state.doc_expanded);
+
+        rt.key(KeyEvent {
+            key: rune::Key::Escape,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.open_doc.is_none());
+        assert!(!rt.state.doc_expanded);
+    }
+
+    #[test]
+    fn artifact_pane_sidebar_picker_mentions_edit_conflict_and_tasks() {
+        let (tx, rx) = mpsc::channel();
+        let art_id = new_id();
+        let summary = ArtifactSummary {
+            id: art_id.clone(),
+            thread_id: Some("thread-1".into()),
+            workspace: demo::WORKSPACE.into(),
+            title: "Phase 2 Plan".into(),
+            storage: armada_proto::ArtifactStorage::Repo {
+                path: "plans/PHASE2.md".into(),
+            },
+            revision: 1,
+            tasks: armada_proto::TaskCounts {
+                active: 0,
+                done: 1,
+                total: 2,
+            },
+            open_comments: 1,
+            unsent_messages: 0,
+            shared: false,
+            updated_at: 200,
+        };
+        let snap = ArtifactSnapshot {
+            summary: summary.clone(),
+            content: "# Phase 2\n\n- [x] Done\n- [ ] Next\n".into(),
+            comments: Vec::new(),
+            missing_on_disk: false,
+            share_url: None,
+            share_include_comments: false,
+        };
+
+        let mut rt = build_app().headless_runtime((1120.0, 720.0), rune::Env::default());
+        rt.update(|s, _| {
+            *s = demo::state();
+            s.cmd_tx = Some(tx);
+            s.connection = ConnectionState::Connected;
+            s.artifacts.push(summary);
+        });
+        rt.frame(1.0 / 60.0);
+
+        // 1. Sidebar displays the artifact child row under its owning thread.
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some(format!("sidebar-artifact-{art_id}").as_str())),
+            "artifact child row should appear in sidebar"
+        );
+
+        // 2. Clicking a markdown link matching a tracked repo artifact auto-opens Artifact mode.
+        rt.update(|s, _| {
+            s.open_markdown_link(Some(demo::WORKSPACE.into()), "plans/PHASE2.md", false);
+        });
+        assert_eq!(rt.state.open_artifact_id(), Some(art_id.as_str()));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ClientRequest::GetArtifact { ref artifact_id }) if artifact_id == &art_id
+        ));
+
+        // Load snapshot into the open artifact pane.
+        rt.update(|s, _| {
+            s.apply_server_event(ServerEvent::ArtifactLoaded {
+                artifact_id: art_id.clone(),
+                artifact: Some(snap.clone()),
+                error: None,
+            });
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("artifact-tasks-badge")),
+            "artifact header should display task progress badge"
+        );
+
+        // 3. Toggling a task sends ToggleArtifactTask with exact offset, expected, and next.
+        let offset = snap.content.find("[ ]").unwrap();
+        rt.update(|s, _| s.toggle_artifact_task(offset, true));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ClientRequest::ToggleArtifactTask {
+                ref artifact_id,
+                base_revision: 1,
+                marker_offset,
+                expected: armada_proto::TaskState::Open,
+                next: armada_proto::TaskState::Done,
+            }) if artifact_id == &art_id && marker_offset == offset
+        ));
+
+        // 4. Raw edit mode + dirty-buffer conflict preserves user draft and shows conflict banner.
+        rt.update(|s, _| {
+            s.start_edit_artifact(None);
+            if let Some(doc_viewer::OpenDoc::Artifact(doc)) = &mut s.open_doc {
+                doc.draft_body.replace_text("# My local edit\n");
+            }
+            let mut latest = snap.clone();
+            latest.summary.revision = 2;
+            latest.content = "# Agent edit\n".into();
+            s.apply_server_event(ServerEvent::ArtifactUpdated { artifact: latest });
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("artifact-conflict-banner")),
+            "dirty editor must show conflict banner instead of overwriting user draft"
+        );
+        // Overwrite anyway uses latest revision (2), keeping editor open in saving state
+        // until daemon confirms.
+        rt.update(|s, _| s.save_edit_artifact(true));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ClientRequest::UpdateArtifact {
+                ref artifact_id,
+                base_revision: 2,
+                ref content,
+                ..
+            }) if artifact_id == &art_id && content == "# My local edit\n"
+        ));
+        assert!(rt.state.editing_artifact(), "editor stays open while saving");
+        rt.update(|s, _| {
+            let mut confirmed = snap.clone();
+            confirmed.summary.revision = 3;
+            confirmed.content = "# My local edit\n".into();
+            s.apply_server_event(ServerEvent::ArtifactUpdated {
+                artifact: confirmed,
+            });
+        });
+        assert!(
+            !rt.state.editing_artifact(),
+            "confirmed save closes editor cleanly"
+        );
+
+        // 5. Closing the artifact unsubscribes from armadad.
+        rt.update(|s, _| s.close_doc());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ClientRequest::CloseArtifact { ref artifact_id }) if artifact_id == &art_id
+        ));
+
+        // 6. ⌘P picker finds and opens the artifact by title.
+        rt.update(|s, tx| s.open_thread_picker(tx));
+        rt.update(|s, _| {
+            if let ActiveOverlay::ThreadPicker { query, active } = &mut s.overlay {
+                query.replace_text("Phase 2");
+                *active = 0;
+            }
+        });
+        rt.update(|s, tx| {
+            s.handle_thread_picker_key(
+                &KeyEvent {
+                    key: Key::Enter,
+                    mods: Mods::default(),
+                },
+                tx,
+            );
+        });
+        assert_eq!(rt.state.open_artifact_id(), Some(art_id.as_str()));
+        let _ = rx.try_recv(); // GetArtifact
+
+        // 7. Track button on an untracked workspace Markdown preview sends CreateArtifact(attach: true).
+        rt.update(|s, _| {
+            s.open_markdown_link(Some(demo::WORKSPACE.into()), "README.md", false);
+        });
+        let _ = rx.try_recv(); // CloseArtifact
+        let _ = rx.try_recv(); // ReadMarkdownFile
+        rt.update(|s, _| s.track_open_markdown_as_artifact());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ClientRequest::CreateArtifact {
+                attach: true,
+                storage: armada_proto::ArtifactStorage::Repo { ref path },
+                ..
+            }) if path == "README.md"
+        ));
+    }
+
+    #[test]
+    fn artifact_comments_selection_batch_and_responsive_rail() {
+        let (tx, rx) = mpsc::channel();
+        let mut rt = build_app().headless_runtime((1120.0, 720.0), rune::Env::default());
+        rt.update(|s, _| {
+            demo::with_artifact(s);
+            s.cmd_tx = Some(tx);
+            s.connection = ConnectionState::Connected;
+        });
+        // Settle initial split layout.
+        for _ in 0..8 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        // In default split width (~450 pt < 720 pt), the header shows the Send 1 batch button
+        // and comments toggle, while the wide margin rail stays hidden.
+        let els = rt.elements();
+        assert!(
+            els.iter()
+                .any(|e| e.key.as_deref() == Some("artifact-send-comments")),
+            "unsent comment count should surface Send 1 batch button in header"
+        );
+        assert!(
+            !els.iter()
+                .any(|e| e.key.as_deref() == Some("artifact-comments-rail")),
+            "wide rail should not mount in narrow split pane"
+        );
+
+        // Expanding to full width (>= 720 pt) automatically shows the Notion-style margin rail.
+        rt.update(|s, _| {
+            s.toggle_doc_expand();
+        });
+        for _ in 0..8 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("artifact-comments-rail")),
+            "expanded artifact pane (>= 720 pt) should display right-hand comment rail"
+        );
+
+        // Snapshotting a settled selection (dragging = false) opens an inline comment composer
+        // and submits AddArtifactComment(send_now = false) on Comment, or send_now = true on Send now.
+        let sel = rune::TextSelection {
+            texts: vec![rune::SelectedText {
+                path: "doc/t0".into(),
+                key: Some("t0".into()),
+                range: 0..15,
+                len: 15,
+                whole: true,
+                text: "Tailscale Serve".into(),
+                content: "Tailscale Serve".into(),
+            }],
+            text: "Tailscale Serve".into(),
+            backward: false,
+            truncated: false,
+        };
+        let change = rune::SelectionChange {
+            selection: Some(std::rc::Rc::new(sel)),
+            lazy: None,
+            was: false,
+            dragging: false,
+        };
+        rt.update(|s, tx| {
+            s.on_artifact_selection_change(&change);
+            s.begin_selection_comment(tx);
+            if let Some(doc_viewer::OpenDoc::Artifact(doc)) = &mut s.open_doc
+                && let Some(draft) = &mut doc.composing
+            {
+                draft.body.replace_text("Add CSP headers note.");
+            }
+            s.submit_new_comment(false);
+        });
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ClientRequest::AddArtifactComment {
+                send_now: false,
+                ref body,
+                anchor: armada_proto::CommentAnchor::Quote { ref display_quote, .. },
+                ..
+            }) if body == "Add CSP headers note." && display_quote == "Tailscale Serve"
+        ));
+
+        // Clicking Send batch dispatches all unsent comments via SendArtifactComments.
+        rt.update(|s, _| s.send_artifact_comments_batch());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ClientRequest::SendArtifactComments {
+                ref message_ids,
+                ..
+            }) if message_ids.is_empty()
+        ));
+
+        // Toggling Share opens the share popover and sends SetArtifactSharing.
+        rt.update(|s, _| s.toggle_share_popover());
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("artifact-share-toggle")),
+            "share popover should render its toggle switch"
+        );
+        rt.update(|s, _| s.set_artifact_sharing(true, false));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ClientRequest::SetArtifactSharing {
+                enabled: true,
+                include_comments: false,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn artifact_editor_safety_drafts_offline_reopen_and_narrow_pane() {
+        let (tx, rx) = mpsc::channel();
+        let art_id = new_id();
+        let summary = ArtifactSummary {
+            id: art_id.clone(),
+            thread_id: None, // Detached artifact (Item 12)
+            workspace: demo::WORKSPACE.into(),
+            title: "Rollout Plan".into(),
+            storage: armada_proto::ArtifactStorage::Repo {
+                path: "plans/ROLLOUT.md".into(),
+            },
+            revision: 1,
+            tasks: armada_proto::TaskCounts::default(),
+            open_comments: 0,
+            unsent_messages: 0,
+            shared: false,
+            updated_at: 300,
+        };
+        let snap = ArtifactSnapshot {
+            summary: summary.clone(),
+            content: "# Rollout Plan\n\nInitial body.\n".into(),
+            comments: Vec::new(),
+            missing_on_disk: false,
+            share_url: None,
+            share_include_comments: false,
+        };
+
+        let mut rt = build_app().headless_runtime((1120.0, 720.0), rune::Env::default());
+        rt.update(|s, _| {
+            *s = demo::state();
+            s.cmd_tx = Some(tx);
+            s.connection = ConnectionState::Connected;
+            s.artifacts.push(summary);
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Item 12: A path with `..` (`sub/../plans/ROLLOUT.md`) matches the tracked repo artifact.
+        rt.update(|s, _| {
+            s.open_markdown_link(
+                Some(demo::WORKSPACE.into()),
+                "sub/../plans/ROLLOUT.md",
+                false,
+            );
+        });
+        assert_eq!(rt.state.open_artifact_id(), Some(art_id.as_str()));
+        let _ = rx.try_recv(); // GetArtifact
+        rt.update(|s, _| {
+            s.apply_server_event(ServerEvent::ArtifactLoaded {
+                artifact_id: art_id.clone(),
+                artifact: Some(snap.clone()),
+                error: None,
+            });
+        });
+        let first_gen = match &rt.state.open_doc {
+            Some(doc_viewer::OpenDoc::Artifact(d)) => d.load_gen,
+            _ => panic!("expected open artifact"),
+        };
+
+        // Item 2: A comment update at the same revision never wipes an unsaved editor draft.
+        rt.update(|s, _| {
+            s.mode = Mode::Navigate("msg-1".into());
+            s.start_edit_artifact(None);
+            assert_eq!(s.mode, Mode::Insert, "Item 5: editing switches to Insert mode");
+            if let Some(doc_viewer::OpenDoc::Artifact(doc)) = &mut s.open_doc {
+                doc.draft_body.replace_text("# Unsaved user draft\n");
+            }
+            let mut commented = snap.clone();
+            commented.summary.open_comments = 1;
+            commented.comments.push(armada_proto::CommentThread {
+                id: new_id(),
+                anchor: armada_proto::CommentAnchor::Document,
+                resolved: false,
+                created_at: 301,
+                messages: vec![armada_proto::CommentMessage {
+                    id: new_id(),
+                    author: armada_proto::CommentAuthor::Agent {
+                        thread_id: "thread-1".into(),
+                    },
+                    body: "Agent note".into(),
+                    created_at: 301,
+                    dispatched_at: Some(301),
+                }],
+            });
+            s.apply_server_event(ServerEvent::ArtifactUpdated {
+                artifact: commented,
+            });
+        });
+        if let Some(doc_viewer::OpenDoc::Artifact(doc)) = &rt.state.open_doc {
+            assert_eq!(doc.draft_body.text, "# Unsaved user draft\n");
+            assert!(doc.editing);
+            assert!(doc.conflict.is_none());
+        } else {
+            panic!("expected open artifact");
+        }
+
+        // Item 1: Failed save (ServerEvent::Error) keeps editor open and draft intact.
+        rt.update(|s, _| s.save_edit_artifact(false));
+        let _ = rx.try_recv(); // UpdateArtifact
+        rt.update(|s, _| {
+            s.apply_server_event(ServerEvent::Error {
+                thread_id: None,
+                message: "disk full".into(),
+            });
+        });
+        if let Some(doc_viewer::OpenDoc::Artifact(doc)) = &rt.state.open_doc {
+            assert!(doc.editing && !doc.saving);
+            assert_eq!(doc.draft_body.text, "# Unsaved user draft\n");
+        } else {
+            panic!("expected open artifact");
+        }
+
+        // Item 3: Esc outside the editor does not drop the dirty draft; closing & reopening
+        // stashes and restores it; Item 6: reopening bumps global doc_gen.
+        press(&mut rt, Key::Escape);
+        assert!(rt.state.editing_artifact(), "Esc outside editor keeps draft");
+        rt.update(|s, _| s.close_doc());
+        let _ = rx.try_recv(); // CloseArtifact
+        rt.update(|s, _| s.open_artifact(&art_id));
+        let _ = rx.try_recv(); // GetArtifact
+        rt.update(|s, _| {
+            s.apply_server_event(ServerEvent::ArtifactLoaded {
+                artifact_id: art_id.clone(),
+                artifact: Some(snap.clone()),
+                error: None,
+            });
+        });
+        if let Some(doc_viewer::OpenDoc::Artifact(doc)) = &rt.state.open_doc {
+            assert!(doc.editing);
+            assert_eq!(doc.draft_body.text, "# Unsaved user draft\n");
+            assert!(doc.load_gen > first_gen, "Item 6: global doc_gen advances");
+        } else {
+            panic!("expected open artifact");
+        }
+        rt.update(|s, _| s.cancel_edit_artifact());
+
+        // Item 8 & 12: Send now on a detached artifact sends target_thread_id, and keeps draft
+        // until daemon echoes the comment back (and preserves it on error).
+        rt.update(|s, tx| {
+            s.begin_document_comment(tx);
+            if let Some(doc_viewer::OpenDoc::Artifact(doc)) = &mut s.open_doc
+                && let Some(draft) = &mut doc.composing
+            {
+                draft.body.replace_text("Please check this.");
+            }
+            s.submit_new_comment(true);
+        });
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ClientRequest::AddArtifactComment {
+                send_now: true,
+                target_thread_id: Some(ref tid),
+                ..
+            }) if tid == "thread-1"
+        ));
+        assert!(
+            matches!(
+                &rt.state.open_doc,
+                Some(doc_viewer::OpenDoc::Artifact(d)) if d.composing.is_some()
+            ),
+            "draft stays until daemon echoes it"
+        );
+        rt.update(|s, _| {
+            s.apply_server_event(ServerEvent::Error {
+                thread_id: None,
+                message: "rejected".into(),
+            });
+        });
+        assert!(
+            matches!(
+                &rt.state.open_doc,
+                Some(doc_viewer::OpenDoc::Artifact(d)) if d.composing.is_some()
+            ),
+            "rejected comment keeps user text"
+        );
+
+        // Item 4: Disconnecting on a real (non-demo) artifact does not pretend writes succeed.
+        rt.update(|s, _| {
+            s.cmd_tx = None;
+            s.connection = ConnectionState::Reconnecting;
+            s.submit_new_comment(false);
+        });
+        assert_eq!(
+            rt.state.last_notice.as_deref(),
+            Some("Not connected to armadad")
+        );
+
+        // Item 12: Picking another thread in a narrow window (< 680 pt main pane) closes the
+        // overlaid document pane so the newly selected thread is visible.
+        rt.state.main_pane_narrow.set(true);
+        rt.update(|s, _| s.select_thread("thread-2"));
+        assert!(rt.state.open_doc.is_none());
     }
 }

@@ -8,7 +8,10 @@ use std::collections::BTreeSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
 
-use armada_proto::{ChatMessage, MessagePart, ToolKind, ToolPart, ToolState, TurnSpeed};
+use armada_proto::{
+    ArtifactStorage, ArtifactSummary, ChatMessage, MessagePart, ToolKind, ToolPart, ToolState,
+    TurnSpeed,
+};
 use rune::{Color, El, ScrollSpec, col, el, icon, row, spacer, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, Collapsible, ControlSize, CopyButton, Kit,
@@ -49,10 +52,47 @@ pub(crate) fn fingerprint(msg: &ChatMessage) -> u64 {
                 t.state as u8,
                 t.title.len(),
                 t.subject.len(),
+                t.artifact_id.as_deref(),
                 t.output.as_ref().map(String::len),
                 t.duration_ms,
             )
                 .hash(&mut h),
+        }
+    }
+    h.finish()
+}
+
+/// A cheap version hash of any live artifact metadata referenced by `msg`'s `ToolKind::Artifact`
+/// parts, so inline artifact cards update live when titles, tasks, or comments change without
+/// forcing unrelated messages to rebuild.
+pub(crate) fn artifact_card_version(
+    msg: &ChatMessage,
+    artifacts: &[ArtifactSummary],
+    open_artifact: Option<&str>,
+) -> u64 {
+    let mut ids = msg.parts.iter().filter_map(|p| match p {
+        MessagePart::Tool(t) if t.kind == ToolKind::Artifact => t.artifact_id.as_deref(),
+        _ => None,
+    });
+    let Some(first) = ids.next() else {
+        return 0;
+    };
+    let mut h = DefaultHasher::new();
+    for id in std::iter::once(first).chain(ids) {
+        id.hash(&mut h);
+        (open_artifact == Some(id)).hash(&mut h);
+        if let Some(a) = artifacts.iter().find(|a| a.id == id) {
+            (
+                &a.title,
+                a.revision,
+                a.tasks.done,
+                a.tasks.active,
+                a.tasks.total,
+                a.open_comments,
+                a.unsent_messages,
+                &a.storage,
+            )
+                .hash(&mut h);
         }
     }
     h.finish()
@@ -190,6 +230,20 @@ pub(crate) fn assistant_body(
             k,
         ));
     }
+    // Surface clickable inline cards for artifacts created or updated during this turn so they
+    // stay one click away even after steps fold into "Used N tools".
+    let mut seen_artifacts = Vec::new();
+    for part in steps {
+        if let MessagePart::Tool(t) = part
+            && t.kind == ToolKind::Artifact
+            && matches!(t.tool.as_str(), "create_artifact" | "update_artifact")
+            && let Some(aid) = t.artifact_id.as_deref()
+            && !seen_artifacts.contains(&aid)
+        {
+            seen_artifacts.push(aid);
+            body = body.child(artifact_inline_card(aid, &t.subject, reply, k));
+        }
+    }
     body.child(footer(msg, model, k))
 }
 
@@ -316,13 +370,15 @@ fn part_view(
     })
 }
 
-/// What a reply's Markdown needs from its thread: the pictures it shows, and the workspace
-/// its relative file names are in.
-pub(crate) struct Reply {
+/// What a reply's Markdown needs from its thread: the pictures it shows, the workspace
+/// its relative file names are in, and live artifact summaries for inline artifact cards.
+pub(crate) struct Reply<'a> {
     pub(crate) images: ReplyImages,
     pub(crate) workspace: Option<Rc<Path>>,
     /// How wide its diagrams may be.
     pub(crate) room: DiagramRoom,
+    pub(crate) artifacts: &'a [ArtifactSummary],
+    pub(crate) open_artifact: Option<&'a str>,
 }
 
 /// The Markdown texts an assistant message shows: its text parts, or its content without parts.
@@ -342,7 +398,7 @@ pub(crate) fn has_diagram(msg: &ChatMessage) -> bool {
 }
 
 /// How Markdown links look in Armada: bold primary text with an accent underline.
-fn link_look(k: &Kit) -> (rune::Span, rune::LinkPaint) {
+pub(crate) fn link_look(k: &Kit) -> (rune::Span, rune::LinkPaint) {
     let accent = crate::theme::accent(k);
     let resting = rune::Span::new(0, 0)
         .color(k.c.text_base)
@@ -410,7 +466,7 @@ fn code_frame(
 
 /// Attaches copy buttons to all fenced code and diff blocks in `md`, keeping settled code
 /// blocks memoized unless this part's copied confirmation changes.
-fn with_code_copy(
+pub(crate) fn with_code_copy(
     md: Markdown,
     msg_id: &str,
     part_index: usize,
@@ -515,7 +571,7 @@ fn muted_markdown(
 
 /// Whether inline `code` names a file that exists: a path (with a `/` or an extension, maybe
 /// a `:line`), absolute or in `workspace`.
-fn names_file(workspace: Option<&Path>, code: &str) -> bool {
+pub(crate) fn names_file(workspace: Option<&Path>, code: &str) -> bool {
     let looks_like_path = (code.contains('/') || code.contains('.'))
         && !code.contains("://")
         && !code.chars().any(char::is_whitespace);
@@ -614,14 +670,105 @@ fn tool_title(t: &ToolPart, k: &Kit) -> El {
     };
     let code = !matches!(
         t.kind,
-        ToolKind::Subagent | ToolKind::Thread | ToolKind::Todo
+        ToolKind::Subagent | ToolKind::Thread | ToolKind::Todo | ToolKind::Artifact
     );
     marked(Some(t.state), label(&t.title, &t.subject, code, meta, k), k)
 }
 
 /// A tool call without its output.
 pub(crate) fn tool_line(t: &ToolPart, k: &Kit) -> El {
-    row().w_full().h(ROW_H).center_y().child(tool_title(t, k))
+    let line = row().w_full().h(ROW_H).center_y().child(tool_title(t, k));
+    if t.kind == ToolKind::Artifact
+        && let Some(aid) = t.artifact_id.clone()
+    {
+        return k
+            .interactive(line.px(4.0).radius(k.radius.sm))
+            .on_press(move |s: &mut AppState| s.open_artifact(&aid))
+            .help("Open artifact");
+    }
+    line
+}
+
+/// Compact clickable card rendered directly in the transcript for artifacts created or updated in
+/// a turn, showing live title, storage badge, and task progress.
+fn artifact_inline_card(id: &str, fallback_title: &str, reply: &Reply, k: &Kit) -> El {
+    let c = &k.c;
+    let summary = reply.artifacts.iter().find(|a| a.id == id);
+    let title = summary.map_or_else(
+        || {
+            if fallback_title.is_empty() {
+                "Artifact".to_owned()
+            } else {
+                fallback_title.to_owned()
+            }
+        },
+        |a| a.title.clone(),
+    );
+    let storage = summary.map(|a| match &a.storage {
+        ArtifactStorage::Global => "Global".to_owned(),
+        ArtifactStorage::Repo { path } => path.clone(),
+    });
+    let tasks = summary.and_then(|a| crate::doc_viewer::format_task_badge(a.tasks));
+    let comments = summary
+        .map(|a| a.open_comments)
+        .filter(|&n| n > 0)
+        .map(|n| if n == 1 { "1 comment".to_owned() } else { format!("{n} comments") });
+    let is_open = reply.open_artifact == Some(id);
+    let open_id = id.to_owned();
+
+    let mut card = row()
+        .key(format!("artifact-card-{id}"))
+        .w_full()
+        .max_w(480.0)
+        .my(4.0)
+        .px(12.0)
+        .py(9.0)
+        .gap(10.0)
+        .center_y()
+        .radius(k.radius.md)
+        .fill(if is_open { c.layer_03 } else { c.layer_02 })
+        .border(1.0, if is_open { c.border_strong } else { c.border_weak })
+        .focusable(true);
+    card = k.interactive(card);
+
+    let meta_parts: Vec<String> = [storage, comments].into_iter().flatten().collect();
+    let subtitle = (!meta_parts.is_empty()).then(|| meta_parts.join(" · "));
+
+    card.child(
+        icon(glyph::FILE, 16.0)
+            .color(if is_open { c.text_base } else { c.icon_muted })
+            .a11y_hidden(),
+    )
+    .child(
+        col()
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .gap(1.0)
+            .child(
+                text(title.clone())
+                    .font(k.ty.ui_medium)
+                    .color(c.text_base)
+                    .truncate()
+                    .w_full(),
+            )
+            .children(subtitle.map(|sub| {
+                text(sub)
+                    .font(k.ty.text_xsmall)
+                    .color(c.text_faint)
+                    .truncate()
+                    .w_full()
+            })),
+    )
+    .children(tasks.map(|t| Badge::new(t).variant(BadgeVariant::Neutral).build(k)))
+    .child(
+        text(if is_open { "Open" } else { "View" })
+            .font(k.ty.small)
+            .color(if is_open { c.text_base } else { c.text_muted }),
+    )
+    .on_press(move |s: &mut AppState| s.open_artifact(&open_id))
+    .label(format!("Open artifact {title}"))
+    .help(format!("Open artifact \"{title}\""))
 }
 
 fn tool_row(
@@ -741,6 +888,7 @@ pub(crate) fn activity(reply: Option<&ChatMessage>) -> &'static str {
             ToolKind::Shell => "Running commands…",
             ToolKind::Subagent => "Delegating…",
             ToolKind::Thread => "Checking other threads…",
+            ToolKind::Artifact => "Updating artifact…",
             ToolKind::Todo | ToolKind::Other => "Working…",
         },
         Some(_) => "Working…",

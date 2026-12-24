@@ -375,7 +375,7 @@ mod tests {
                     ("prompt-3", Some("## Skills\n- new")),
                     ("prompt-4", None),
                 ] {
-                    brief(&agent, harness, SURFACE, skills).await.unwrap();
+                    brief(&agent, harness, SURFACE, skills, None).await.unwrap();
                     let turn = agent.prompt(PromptRequest::new(prompt)).await.unwrap();
                     turn.result().await.unwrap();
                 }

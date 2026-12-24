@@ -424,6 +424,7 @@ fn tool(
         duration_ms,
         output: (!output.is_empty()).then(|| output.into()),
         approval: None,
+        artifact_id: None,
     })
 }
 
@@ -1107,6 +1108,7 @@ pub(crate) fn with_threads(s: &mut AppState) {
         duration_ms: Some(12),
         output: Some("Which files are you changing? I'm about to edit `lib.rs`.".into()),
         approval: None,
+        artifact_id: None,
     }));
     asked.push_text("I asked; it will answer here.");
     let messages = &mut s.threads[0].messages;
@@ -1227,4 +1229,272 @@ And the patch:
             ..ChatMessage::new("code-reply".into(), MessageRole::Assistant, content.into())
         },
     ];
+}
+
+/// The `markdown` scene: side-by-side thread and general Markdown document preview.
+pub(crate) fn with_markdown(s: &mut AppState) {
+    use std::path::PathBuf;
+
+    use crate::doc_viewer::{MarkdownDoc, OpenDoc};
+
+    *s = state();
+    let doc = "\
+# Artifacts Plan
+
+Collaborative Markdown plans bound to Armada threads, with Notion-style commenting and read-only sharing via Tailscale Serve.
+
+## Architecture
+
+```mermaid
+flowchart TD
+    UI[armada-ui: SplitPane] <--> D[armadad]
+    D --> Store[$ARMADA_HOME/artifacts]
+    D --> Repo[Workspace Repo Files]
+    D --> Share[Tailscale Serve HTML]
+```
+
+## Milestones
+
+- [x] Phase 0 — General Markdown viewer & shared split pane
+- [~] Phase 1a — Artifact protocol & storage engine
+- [ ] Phase 1b — Agent tools, MCP bridge & turn sync
+- [ ] Phase 2 — Sidebar hierarchy & interactive tasklists
+- [ ] Phase 3 — Notion-style inline comments & review batching
+
+## Storage Modes
+
+| Mode | Canonical Body | Comments & Meta |
+|---|---|---|
+| Global | `$ARMADA_HOME/artifacts/<id>/body.md` | `meta.json` |
+| Repo | `<workspace>/<path>` | `meta.json` |
+
+```rust
+pub enum OpenDoc {
+    MarkdownFile(MarkdownDoc),
+}
+```
+";
+    let path = PathBuf::from(format!("{WORKSPACE}/plans/ARTIFACTS.md"));
+    s.open_doc = Some(OpenDoc::MarkdownFile(MarkdownDoc {
+        requested: "plans/ARTIFACTS.md".into(),
+        base: Some(WORKSPACE.into()),
+        path,
+        content: Some(doc.into()),
+        load_gen: 1,
+        error: None,
+        loading: false,
+        history: vec![PathBuf::from(format!("{WORKSPACE}/README.md"))],
+    }));
+}
+
+/// The `artifact` scene: side-by-side thread with an inline artifact card, sidebar child
+/// artifacts (including a detached workspace artifact), interactive tasklist, and Mermaid diagram.
+pub(crate) fn with_artifact(s: &mut AppState) {
+    use armada_proto::{
+        ArtifactSnapshot, ArtifactStorage, ArtifactSummary, CommentAnchor, CommentAuthor,
+        CommentMessage, CommentThread, SourceSegment, TaskCounts, ToolKind, ToolPart, ToolState,
+    };
+
+    *s = state();
+    let art_id = "01948b00-0000-7000-8000-000000000001".to_owned();
+    let scratch_id = "01948b00-0000-7000-8000-000000000002".to_owned();
+    let detached_id = "01948b00-0000-7000-8000-000000000003".to_owned();
+
+    let body = "\
+# Rollout Plan: Artifacts v1
+
+Collaborative Markdown plans bound to Armada threads, with interactive tasklists, raw source editing, and Notion-style review comments.
+
+## Architecture
+
+```mermaid
+flowchart TD
+    UI[armada-ui: SplitPane] <--> D[armadad]
+    D --> Store[Global Store]
+    D --> Repo[Repo Markdown Files]
+    D --> MCP[Agent Tools & MCP]
+```
+
+## Checklist
+
+- [x] Phase 0 — General Markdown viewer & shared split pane
+- [x] Phase 1a — Artifact protocol & storage engine
+- [x] Phase 1b — Agent tools, MCP bridge & revision notices
+- [~] Phase 2 — Sidebar hierarchy, `@` mentions & interactive tasks
+- [ ] Phase 3 — Notion-style inline comments & review batching
+- [ ] Phase 4 — Read-only sharing via Tailscale Serve
+
+## Open Questions
+
+1. Should detached artifacts stay visible under their workspace or in a collapsible section?
+2. Default to `include_comments: false` when sharing read-only snapshots.
+";
+
+    let summary = ArtifactSummary {
+        id: art_id.clone(),
+        thread_id: Some("thread-1".into()),
+        workspace: WORKSPACE.into(),
+        title: "Rollout Plan: Artifacts v1".into(),
+        storage: ArtifactStorage::Repo {
+            path: "plans/ARTIFACTS.md".into(),
+        },
+        revision: 4,
+        tasks: TaskCounts {
+            active: 1,
+            done: 3,
+            total: 6,
+        },
+        open_comments: 2,
+        unsent_messages: 1,
+        shared: false,
+        updated_at: 1_700_001_200,
+    };
+    let scratch_summary = ArtifactSummary {
+        id: scratch_id.clone(),
+        thread_id: Some("thread-1".into()),
+        workspace: WORKSPACE.into(),
+        title: "Benchmark Notes".into(),
+        storage: ArtifactStorage::Global,
+        revision: 2,
+        tasks: TaskCounts {
+            active: 0,
+            done: 2,
+            total: 3,
+        },
+        open_comments: 0,
+        unsent_messages: 0,
+        shared: false,
+        updated_at: 1_700_000_900,
+    };
+    let detached_summary = ArtifactSummary {
+        id: detached_id.clone(),
+        thread_id: None,
+        workspace: WORKSPACE.into(),
+        title: "Legacy Migration Notes".into(),
+        storage: ArtifactStorage::Global,
+        revision: 1,
+        tasks: TaskCounts::default(),
+        open_comments: 0,
+        unsent_messages: 0,
+        shared: false,
+        updated_at: 1_699_999_500,
+    };
+
+    let quote1 = "Notion-style review comments";
+    let q1_start = body.find(quote1).unwrap();
+    let quote2 = "Tailscale Serve";
+    let q2_start = body.find(quote2).unwrap();
+    let comments = vec![
+        CommentThread {
+            id: "01948b00-0000-7000-8000-000000000101".into(),
+            anchor: CommentAnchor::Quote {
+                display_quote: quote1.into(),
+                segments: vec![SourceSegment {
+                    range: q1_start..(q1_start + quote1.len()),
+                    text: quote1.into(),
+                }],
+                source_prefix: "raw source editing, and ".into(),
+                source_suffix: ".".into(),
+                detached: false,
+            },
+            messages: vec![
+                CommentMessage {
+                    id: "01948b00-0000-7000-8000-000000000201".into(),
+                    author: CommentAuthor::User,
+                    body: "Make sure every composer has both a batch button and Send now.".into(),
+                    created_at: 1_700_000_600,
+                    dispatched_at: Some(1_700_000_650),
+                },
+                CommentMessage {
+                    id: "01948b00-0000-7000-8000-000000000202".into(),
+                    author: CommentAuthor::Agent {
+                        thread_id: "thread-1".into(),
+                    },
+                    body: "Added Comment (⌘↵) and Send now (⇧⌘↵) to both new comments and replies."
+                        .into(),
+                    created_at: 1_700_000_800,
+                    dispatched_at: None,
+                },
+            ],
+            resolved: false,
+            created_at: 1_700_000_600,
+        },
+        CommentThread {
+            id: "01948b00-0000-7000-8000-000000000102".into(),
+            anchor: CommentAnchor::Quote {
+                display_quote: quote2.into(),
+                segments: vec![SourceSegment {
+                    range: q2_start..(q2_start + quote2.len()),
+                    text: quote2.into(),
+                }],
+                source_prefix: "Read-only sharing via ".into(),
+                source_suffix: "\n".into(),
+                detached: false,
+            },
+            messages: vec![CommentMessage {
+                id: "01948b00-0000-7000-8000-000000000203".into(),
+                author: CommentAuthor::User,
+                body: "Double-check that revoking the last share tears down `/a` cleanly.".into(),
+                created_at: 1_700_001_100,
+                dispatched_at: None,
+            }],
+            resolved: false,
+            created_at: 1_700_001_100,
+        },
+    ];
+
+    let snap = ArtifactSnapshot {
+        summary: summary.clone(),
+        content: body.into(),
+        comments,
+        missing_on_disk: false,
+        share_url: None,
+        share_include_comments: false,
+    };
+    let scratch_snap = ArtifactSnapshot {
+        summary: scratch_summary.clone(),
+        content: "# Benchmark Notes\n\n- [x] Measure redraw time\n- [x] Memoize viewer\n- [ ] Profile 500 KB file\n".into(),
+        comments: Vec::new(),
+        missing_on_disk: false,
+        share_url: None,
+        share_include_comments: false,
+    };
+    let detached_snap = ArtifactSnapshot {
+        summary: detached_summary.clone(),
+        content: "# Legacy Migration Notes\n\nRetained after the original thread was closed.\n".into(),
+        comments: Vec::new(),
+        missing_on_disk: false,
+        share_url: None,
+        share_include_comments: false,
+    };
+
+    s.artifacts = vec![summary, scratch_summary, detached_summary];
+    s.demo_artifacts.insert(art_id.clone(), snap);
+    s.demo_artifacts.insert(scratch_id, scratch_snap);
+    s.demo_artifacts.insert(detached_id, detached_snap);
+
+    // Add a `create_artifact` tool call to thread-1's assistant reply so the inline card shows.
+    if let Some(thread) = s.threads.iter_mut().find(|t| t.id == "thread-1")
+        && let Some(reply) = thread
+            .messages
+            .iter_mut()
+            .rev()
+            .find(|m| m.role == MessageRole::Assistant)
+    {
+        let tool = MessagePart::Tool(ToolPart {
+            call_id: "call-artifact-1".into(),
+            tool: "create_artifact".into(),
+            kind: ToolKind::Artifact,
+            title: "Created artifact".into(),
+            subject: "Rollout Plan: Artifacts v1".into(),
+            state: ToolState::Completed,
+            duration_ms: Some(18),
+            output: None,
+            approval: None,
+            artifact_id: Some(art_id.clone()),
+        });
+        reply.parts.insert(0, tool);
+    }
+
+    s.open_artifact(&art_id);
 }

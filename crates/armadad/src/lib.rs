@@ -12,12 +12,14 @@ use std::time::{Duration, Instant};
 
 use antigravity::{AntigravityCompact, AntigravityFork, AntigravityTurn, Conversation, Setup};
 use armada_proto::{
-    Attachment, ChatMessage, ClientRequest, EffortLevel, HarnessKind, ImageSource, LineChanges,
+    ArtifactSnapshot, ArtifactStorage, Attachment, ChatMessage, ClientRequest, CommentAuthor,
+    EffortLevel, HarnessKind, ImageSource, LineChanges, MAX_MARKDOWN_FILE_BYTES,
     MAX_SHOWN_IMAGE_BYTES, MessagePart, MessageRole, ModelEntry, QueuedPrompt, ServerEvent,
-    SkillSummary, ThreadRef, ThreadSnapshot, ThreadStatus, ToolState, TurnChanges, TurnSpeed,
-    Unstaged, UsageLimits, WorkspaceSummary, b64, image_mime, is_id, new_id, normalize_title,
-    prompt_title, unix_now, workspace_name,
+    SkillSummary, ThreadRef, ThreadSnapshot, ThreadStatus, ToolKind, ToolState, TurnChanges,
+    TurnSpeed, Unstaged, UsageLimits, WorkspaceSummary, b64, image_mime, is_id, is_markdown_path,
+    new_id, normalize_title, prompt_title, unix_now, workspace_name,
 };
+use artifacts::{ArtifactStore, UpdateError};
 use attachments::AttachmentStore;
 use nanocode::durability::{SessionRecord, SessionSummary, TranscriptItem};
 use nanocode::{Agent, ForkRequest, SessionTitle, gates};
@@ -46,6 +48,9 @@ mod acp;
 mod agents;
 mod agy;
 mod antigravity;
+mod artifact_share;
+mod artifact_tools;
+mod artifacts;
 mod attachments;
 mod clients;
 mod context;
@@ -67,7 +72,7 @@ mod threads;
 mod usage;
 mod web_search;
 
-pub use mcp::serve_thread_tools;
+pub use mcp::{serve_artifact_tools, serve_thread_tools};
 pub use models::build_model_catalog;
 pub use skills::discover_skills;
 
@@ -186,6 +191,14 @@ pub(crate) enum Inbox {
     Subagent(subagents::Report),
     /// A thread's agent lists, reads or messages other threads.
     Threads(threads::Request),
+    /// A thread's agent creates, reads, updates, lists or replies to comments on artifacts.
+    Artifacts(artifact_tools::Request),
+    /// Tailscale Serve finished configuring `/a` for artifact sharing off the main loop.
+    TailscaleShareReady {
+        client: Option<ClientId>,
+        artifact_id: Option<String>,
+        result: std::result::Result<String, String>,
+    },
     /// A fresh listing of Nanocode's sessions.
     Sessions(Vec<SessionSummary>),
     /// A restored thread's history, read from its sessions' transcripts.
@@ -321,6 +334,12 @@ struct ThreadRecord {
     /// messages cover once the task ends (see [`TaskUpdate::Covered`]).
     covered: Option<usize>,
     context: ContextLog,
+    /// Queued prompts that carry pending artifact comment messages (`prompt_id -> (artifact_id,
+    /// message_ids)`). Messages are marked dispatched ONLY when a turn actually starts or a steer
+    /// is read, so removing/interrupting/shutting down never loses comments.
+    queued_dispatches: HashMap<String, (String, Vec<String>)>,
+    /// Last revision of each artifact this thread's agent has seen or been notified of.
+    seen_artifacts: HashMap<String, u64>,
 }
 
 impl ThreadRecord {
@@ -343,6 +362,8 @@ impl ThreadRecord {
             history_pending: false,
             covered: None,
             context: ContextLog::default(),
+            queued_dispatches: HashMap::new(),
+            seen_artifacts: HashMap::new(),
         }
     }
 
@@ -503,6 +524,7 @@ impl ThreadRecord {
         self.snapshot.context_tokens = None;
         self.context.changed();
         self.snapshot.subagents.clear();
+        self.seen_artifacts.clear();
         let mut left = std::mem::take(&mut self.sessions);
         self.dropped.extend(left.iter().cloned());
         left.extend(self.antigravity.take());
@@ -700,12 +722,14 @@ enum TaskKind {
     Compact,
 }
 
-/// A prompt as the user (or thread `from`) sent it: its text and images.
+/// A prompt as the user (or thread `from`) sent it: its text, images, and optional pending
+/// artifact comment dispatch metadata (marked dispatched only when a turn actually starts).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct UserPrompt {
     text: String,
     attachments: Vec<Attachment>,
     from: Option<ThreadRef>,
+    dispatch: Option<(String, Vec<String>)>,
 }
 
 impl UserPrompt {
@@ -737,6 +761,7 @@ impl From<QueuedPrompt> for UserPrompt {
             text: queued.text,
             attachments: queued.attachments,
             from: queued.from,
+            dispatch: None,
         }
     }
 }
@@ -747,6 +772,7 @@ impl From<&str> for UserPrompt {
             text: text.to_owned(),
             attachments: Vec::new(),
             from: None,
+            dispatch: None,
         }
     }
 }
@@ -787,6 +813,47 @@ fn read_shown_image(
     }
 }
 
+/// Reads a local Markdown file (`.md`, `.markdown`, `.mdx`) for the in-app viewer: `file://`,
+/// absolute, or relative to `base`, stripping `#fragment`, `?query`, and trailing `:line` /
+/// `:line:col`. Returns `(resolved_path, utf8_content)`.
+fn read_markdown_file(
+    base: Option<&Path>,
+    link: &str,
+) -> std::result::Result<(String, String), String> {
+    let raw = link.trim();
+    let Some(candidates) = armada_proto::links::local_link_candidates(raw) else {
+        return Err("Web addresses aren't read as local Markdown files".into());
+    };
+    let path = candidates
+        .iter()
+        .find_map(|candidate| {
+            let p = Path::new(candidate);
+            let full = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                base?.join(p)
+            };
+            full.exists().then_some(full)
+        })
+        .ok_or_else(|| format!("{raw}: file not found"))?;
+    if !is_markdown_path(&path) {
+        return Err(format!("{raw} isn't a Markdown file"));
+    }
+    let meta = std::fs::metadata(&path).map_err(|err| format!("{raw}: {err}"))?;
+    if !meta.is_file() {
+        return Err(format!("{raw} isn't a file"));
+    }
+    if meta.len() > MAX_MARKDOWN_FILE_BYTES as u64 {
+        let kib = MAX_MARKDOWN_FILE_BYTES / 1024;
+        return Err(format!("{raw} is larger than {kib} KiB"));
+    }
+    let bytes = std::fs::read(&path).map_err(|err| format!("{raw}: {err}"))?;
+    let content =
+        String::from_utf8(bytes).map_err(|_| format!("{raw} isn't valid UTF-8 text"))?;
+    let canonical = std::fs::canonicalize(&path).unwrap_or(path);
+    Ok((canonical.display().to_string(), content))
+}
+
 /// The notice a thread shows where it moved to `label` from a harness whose sessions it can't
 /// continue.
 fn recap_notice(label: &str) -> String {
@@ -804,6 +871,8 @@ fn switch_notice(label: &str) -> String {
 /// The Nanocode pieces the daemon runs threads with; absent when the store failed to open.
 struct Backend {
     runtimes: std::result::Result<Runtimes, String>,
+    /// Where Markdown artifacts and their comments are kept.
+    artifacts: ArtifactStore,
     /// Where the images sent with prompts are kept.
     attachments: AttachmentStore,
     forks: ForkStore,
@@ -813,6 +882,8 @@ struct Backend {
     openrouter: OpenRouter,
     /// Whether to fetch subscription usage limits from the providers.
     fetch_usage: bool,
+    /// Whether Tailscale Serve sharing CLI/listener operations are enabled (`false` in tests).
+    allow_tailscale: bool,
     /// Where the runtimes weigh Claude's requests.
     requests: context::Requests,
 }
@@ -846,6 +917,8 @@ struct DaemonState {
     usage_fetches: HashMap<HarnessKind, Fetch>,
     registry: Registry,
     writer: RegistryWriter,
+    artifacts: ArtifactStore,
+    share: artifact_share::ShareHub,
     attachments: AttachmentStore,
     /// What forked sessions start with, which Nanocode doesn't keep.
     forks: ForkStore,
@@ -894,6 +967,8 @@ impl DaemonState {
             usage_fetches: HashMap::new(),
             registry,
             writer,
+            artifacts: backend.artifacts,
+            share: artifact_share::ShareHub::new(backend.allow_tailscale, inbox.clone()),
             attachments: backend.attachments,
             forks: backend.forks,
             threads: Vec::new(),
@@ -913,6 +988,16 @@ impl DaemonState {
         }
         state.models.extend(state.openrouter.undescribed());
         state.add_sessions(sessions);
+        // Pre-warm the read-only share cache for any artifacts persisted as shared.
+        let persisted_shares = state.artifacts.shared_snapshots();
+        if !persisted_shares.is_empty() {
+            for (token, snap, include_comments) in persisted_shares {
+                state.share.put(&token, &snap, include_comments);
+            }
+            if let Err(err) = state.start_share_setup(None, None) {
+                eprintln!("armadad: could not restore artifact sharing on startup: {err}");
+            }
+        }
         state
     }
 
@@ -926,6 +1011,176 @@ impl DaemonState {
                 .collect(),
             models: self.models.clone(),
             usage: self.usage.values().cloned().collect(),
+            artifacts: self.artifacts.summaries(),
+        }
+    }
+
+    fn enrich_share(&self, snapshot: &mut ArtifactSnapshot) {
+        snapshot.share_url = self
+            .artifacts
+            .share_token(&snapshot.summary.id)
+            .and_then(|tok| self.share.url_for(tok));
+    }
+
+    /// Starts the loopback share HTTP listener (aborting if the port is already occupied so we
+    /// never expose another process) and queues a serialized Tailscale Serve enable.
+    fn start_share_setup(
+        &mut self,
+        client: Option<ClientId>,
+        artifact_id: Option<String>,
+    ) -> std::result::Result<(), String> {
+        if !self.share.tailscale_enabled() {
+            return Ok(());
+        }
+        self.share.ensure_listener()?;
+        if !self.share.serve_active() {
+            self.share.request_enable(client, artifact_id);
+        }
+        Ok(())
+    }
+
+    /// Tears down Tailscale Serve `/a` once no shared artifacts remain.
+    fn stop_share_if_unused(&mut self) {
+        if self.share.active_count() == 0 && self.share.serve_active() {
+            self.share.set_serve_inactive();
+            self.share.request_disable();
+        }
+    }
+
+    fn publish_artifact(&mut self, snapshot: &ArtifactSnapshot) {
+        let mut enriched = snapshot.clone();
+        self.enrich_share(&mut enriched);
+        if let Some(tok) = self.artifacts.share_token(&enriched.summary.id) {
+            self.share
+                .put(tok, &enriched, enriched.share_include_comments);
+        }
+        self.clients.broadcast(&ServerEvent::ArtifactSummaryUpdated {
+            summary: enriched.summary.clone(),
+        });
+        self.clients.send_artifact_update(&enriched);
+    }
+
+    fn refresh_workspace_artifacts(&mut self, workspace: &Path) {
+        for snapshot in self.artifacts.refresh_workspace(workspace) {
+            self.publish_artifact(&snapshot);
+        }
+    }
+
+    fn handle_artifact_result(
+        &mut self,
+        client: ClientId,
+        result: std::result::Result<ArtifactSnapshot, String>,
+    ) -> Option<ArtifactSnapshot> {
+        match result {
+            Ok(snapshot) => {
+                self.publish_artifact(&snapshot);
+                Some(snapshot)
+            }
+            Err(message) => {
+                self.reply_error(client, None, message);
+                None
+            }
+        }
+    }
+
+    fn handle_artifact_update(
+        &mut self,
+        client: ClientId,
+        result: std::result::Result<ArtifactSnapshot, UpdateError>,
+    ) -> Option<ArtifactSnapshot> {
+        match result {
+            Ok(snapshot) => {
+                self.publish_artifact(&snapshot);
+                Some(snapshot)
+            }
+            Err(UpdateError::Conflict { snapshot, message }) => {
+                self.publish_artifact(&snapshot);
+                self.clients.send(
+                    client,
+                    &ServerEvent::ArtifactConflict {
+                        artifact: *snapshot,
+                        message,
+                    },
+                );
+                None
+            }
+            Err(UpdateError::Failed(message)) => {
+                self.reply_error(client, None, message);
+                None
+            }
+        }
+    }
+
+    /// Marks comment messages as dispatched once a turn actually starts or a steer is read.
+    fn commit_comment_dispatch(&mut self, dispatch: Option<(String, Vec<String>)>) {
+        let Some((artifact_id, message_ids)) = dispatch else {
+            return;
+        };
+        if let Ok(snapshot) = self.artifacts.mark_dispatched(&artifact_id, &message_ids) {
+            self.publish_artifact(&snapshot);
+        }
+    }
+
+    /// Message IDs currently waiting in any thread's queued prompts (skipped by `collect_dispatch`
+    /// so double-clicking Send never queues duplicates).
+    fn pending_dispatch_ids(&self) -> HashSet<String> {
+        self.threads
+            .iter()
+            .flat_map(|t| t.queued_dispatches.values())
+            .flat_map(|(_, ids)| ids.iter().cloned())
+            .collect()
+    }
+
+    /// Dispatches selected (or all unsent) user comment messages on `artifact_id` to its owning
+    /// thread (or `target_thread_id`). Comments are marked dispatched ONLY when a turn actually
+    /// starts or a steer is read, never at queue time.
+    fn dispatch_artifact_comments(
+        &mut self,
+        client: ClientId,
+        artifact_id: &str,
+        message_ids: &[String],
+        target_thread_id: Option<&str>,
+    ) {
+        let Some(target_id) = target_thread_id
+            .map(str::to_owned)
+            .or_else(|| self.artifacts.owner_thread(artifact_id).map(str::to_owned))
+        else {
+            return self.reply_error(
+                client,
+                None,
+                "This artifact's thread was closed; pick another thread to send comments to",
+            );
+        };
+        let Some(idx) = self.thread_index(&target_id) else {
+            return self.reply_error(client, Some(target_id), "Target thread not found");
+        };
+        if self.threads[idx].history_pending {
+            return self.reply_error(client, Some(target_id), LOADING);
+        }
+        let pending = self.pending_dispatch_ids();
+        let (title, items) = match self
+            .artifacts
+            .collect_dispatch(artifact_id, message_ids, &pending)
+        {
+            Ok(collected) => collected,
+            Err(msg) => return self.reply_error(client, None, msg),
+        };
+        let dispatched_ids: Vec<String> = items.iter().map(|i| i.message_id.clone()).collect();
+        let text = ArtifactStore::format_dispatch_prompt(artifact_id, &title, &items);
+        let prompt = UserPrompt {
+            text,
+            attachments: Vec::new(),
+            from: None,
+            dispatch: Some((artifact_id.to_owned(), dispatched_ids.clone())),
+        };
+        self.unarchive(idx);
+        self.threads[idx].hops = 0;
+        // Idle starts immediately (and marks dispatched only if turn start succeeds); busy queues
+        // without marking dispatched until the prompt is actually taken by an agent.
+        if let Some(queued_id) = self.deliver(idx, prompt, false) {
+            self.threads[idx]
+                .queued_dispatches
+                .insert(queued_id, (artifact_id.to_owned(), dispatched_ids));
         }
     }
 
@@ -1273,6 +1528,41 @@ impl DaemonState {
                 let answer = self.thread_call(&request.caller, request.call);
                 let _ = request.reply.send(answer);
             }
+            Inbox::Artifacts(request) => {
+                let answer = self.artifact_call(&request.caller, request.call);
+                let _ = request.reply.send(answer);
+            }
+            Inbox::TailscaleShareReady {
+                client,
+                artifact_id,
+                result,
+            } => match result {
+                Ok(dns_name) => {
+                    self.share.set_tailscale_ready(dns_name);
+                    // Republish all shared artifacts (handles both freshly shared and restored).
+                    let ids: Vec<String> = self
+                        .artifacts
+                        .summaries()
+                        .into_iter()
+                        .filter(|s| s.shared)
+                        .map(|s| s.id)
+                        .collect();
+                    for id in ids {
+                        if let Ok((snap, _)) = self.artifacts.get(&id) {
+                            self.publish_artifact(&snap);
+                        }
+                    }
+                    let _ = artifact_id;
+                }
+                Err(message) => {
+                    self.share.set_serve_inactive();
+                    if let Some(client) = client {
+                        self.reply_error(client, None, message);
+                    } else {
+                        eprintln!("armadad: Tailscale Serve setup failed: {message}");
+                    }
+                }
+            },
             Inbox::Sessions(sessions) => self.add_sessions(sessions),
             Inbox::History {
                 thread_id,
@@ -1348,6 +1638,7 @@ impl DaemonState {
         }
         self.shutdown = Shutdown::Stopping;
         for idx in 0..self.threads.len() {
+            self.threads[idx].queued_dispatches.clear();
             if !self.threads[idx].snapshot.queued.is_empty() {
                 self.threads[idx].snapshot.queued.clear();
                 self.broadcast_queue(idx);
@@ -1476,6 +1767,7 @@ impl DaemonState {
             ClientRequest::RefreshWorkspace { path } => {
                 let path = PathBuf::from(path);
                 if self.workspaces.contains_key(&path) {
+                    self.refresh_workspace_artifacts(&path);
                     self.rescan_workspace(path);
                 }
             }
@@ -1561,6 +1853,7 @@ impl DaemonState {
                     text: text.to_owned(),
                     attachments,
                     from: None,
+                    dispatch: None,
                 };
                 self.unarchive(idx);
                 self.threads[idx].hops = 0;
@@ -1599,6 +1892,7 @@ impl DaemonState {
                 queued.retain(|p| p.id != prompt_id);
                 // A prompt that already started is no longer queued; that's not an error.
                 if queued.len() != before {
+                    self.threads[idx].queued_dispatches.remove(&prompt_id);
                     self.broadcast_queue(idx);
                 }
             }
@@ -1618,8 +1912,16 @@ impl DaemonState {
                     return self.reply_error(client, Some(thread_id), "Thread not found");
                 };
                 // Queued prompts would start in the stopped turn's place: the client keeps the
-                // user's own.
+                // user's own. Keep steering entries until `steered` resolves or the turn ends.
                 let queued = std::mem::take(&mut self.threads[idx].snapshot.queued);
+                let steering_ids: HashSet<String> = queued
+                    .iter()
+                    .filter(|p| p.steering)
+                    .map(|p| p.id.clone())
+                    .collect();
+                self.threads[idx]
+                    .queued_dispatches
+                    .retain(|id, _| steering_ids.contains(id));
                 if !queued.is_empty() {
                     self.broadcast_queue(idx);
                 }
@@ -1753,6 +2055,246 @@ impl DaemonState {
                 let answer = ServerEvent::ContextInspected { thread_id, report };
                 self.clients.send(client, &answer);
             }
+            ClientRequest::ReadMarkdownFile { base, path } => {
+                let inbox = self.inbox.clone();
+                nanocode_executor::spawn_blocking(move || {
+                    let loaded = read_markdown_file(base.as_deref().map(Path::new), &path);
+                    let (resolved, content, error) = match loaded {
+                        Ok((resolved, content)) => (Some(resolved), Some(content), None),
+                        Err(error) => (None, None, Some(error)),
+                    };
+                    let answer = ServerEvent::MarkdownFileLoaded {
+                        requested: path,
+                        path: resolved,
+                        content,
+                        error,
+                    };
+                    let _ = inbox.send(Inbox::Answer(client, answer));
+                });
+            }
+            ClientRequest::GetArtifact { artifact_id } => match self.artifacts.get(&artifact_id) {
+                Ok((mut snapshot, changed)) => {
+                    self.enrich_share(&mut snapshot);
+                    self.clients.subscribe_artifact(client, artifact_id.clone());
+                    self.clients.send(
+                        client,
+                        &ServerEvent::ArtifactLoaded {
+                            artifact_id,
+                            artifact: Some(snapshot.clone()),
+                            error: None,
+                        },
+                    );
+                    if changed {
+                        self.publish_artifact(&snapshot);
+                    }
+                }
+                Err(error) => {
+                    self.clients.send(
+                        client,
+                        &ServerEvent::ArtifactLoaded {
+                            artifact_id,
+                            artifact: None,
+                            error: Some(error),
+                        },
+                    );
+                }
+            },
+            ClientRequest::CloseArtifact { artifact_id } => {
+                self.clients.unsubscribe_artifact(client, &artifact_id);
+            }
+            ClientRequest::CreateArtifact {
+                id,
+                thread_id,
+                title,
+                content,
+                storage,
+                attach,
+            } => {
+                let Some(idx) = self.thread_index(&thread_id) else {
+                    return self.reply_error(client, Some(thread_id), "Thread not found");
+                };
+                let workspace = self.threads[idx].workspace();
+                let res = self.artifacts.create(
+                    id.clone(),
+                    thread_id,
+                    &workspace,
+                    &title,
+                    content,
+                    storage,
+                    attach,
+                );
+                if self.handle_artifact_result(client, res).is_some() {
+                    self.clients.subscribe_artifact(client, id);
+                }
+            }
+            ClientRequest::RecreateArtifactFile { artifact_id } => {
+                let res = self.artifacts.recreate_file(&artifact_id);
+                self.handle_artifact_result(client, res);
+            }
+            ClientRequest::UpdateArtifact {
+                artifact_id,
+                base_revision,
+                title,
+                content,
+            } => {
+                let res = self
+                    .artifacts
+                    .update(&artifact_id, base_revision, title.as_deref(), content);
+                self.handle_artifact_update(client, res);
+            }
+            ClientRequest::ToggleArtifactTask {
+                artifact_id,
+                base_revision,
+                marker_offset,
+                expected,
+                next,
+            } => {
+                let res = self.artifacts.toggle_task(
+                    &artifact_id,
+                    base_revision,
+                    marker_offset,
+                    expected,
+                    next,
+                );
+                self.handle_artifact_update(client, res);
+            }
+            ClientRequest::SetArtifactStorage {
+                artifact_id,
+                storage,
+                overwrite,
+            } => {
+                let res = self
+                    .artifacts
+                    .set_storage(&artifact_id, storage, overwrite);
+                self.handle_artifact_result(client, res);
+            }
+            ClientRequest::DeleteArtifact {
+                artifact_id,
+                delete_file,
+            } => {
+                let old_token = self.artifacts.share_token(&artifact_id).map(str::to_owned);
+                match self.artifacts.delete(&artifact_id, delete_file) {
+                    Ok(()) => {
+                        if let Some(tok) = old_token {
+                            self.share.remove(&tok);
+                            self.stop_share_if_unused();
+                        }
+                        self.clients
+                            .broadcast(&ServerEvent::ArtifactDeleted { artifact_id });
+                    }
+                    Err(msg) => self.reply_error(client, None, msg),
+                }
+            }
+            ClientRequest::AddArtifactComment {
+                artifact_id,
+                comment_id,
+                message_id,
+                anchor,
+                body,
+                send_now,
+                target_thread_id,
+            } => {
+                let res = self.artifacts.add_comment(
+                    &artifact_id,
+                    comment_id,
+                    message_id.clone(),
+                    CommentAuthor::User,
+                    anchor,
+                    body,
+                );
+                if self.handle_artifact_result(client, res).is_some() && send_now {
+                    self.dispatch_artifact_comments(
+                        client,
+                        &artifact_id,
+                        &[message_id],
+                        target_thread_id.as_deref(),
+                    );
+                }
+            }
+            ClientRequest::ReplyArtifactComment {
+                artifact_id,
+                comment_id,
+                message_id,
+                body,
+                send_now,
+                target_thread_id,
+            } => {
+                let res = self.artifacts.reply_comment(
+                    &artifact_id,
+                    &comment_id,
+                    message_id.clone(),
+                    CommentAuthor::User,
+                    body,
+                );
+                if self.handle_artifact_result(client, res).is_some() && send_now {
+                    self.dispatch_artifact_comments(
+                        client,
+                        &artifact_id,
+                        &[message_id],
+                        target_thread_id.as_deref(),
+                    );
+                }
+            }
+            ClientRequest::ResolveArtifactComment {
+                artifact_id,
+                comment_id,
+                resolved,
+            } => {
+                let res = self
+                    .artifacts
+                    .resolve_comment(&artifact_id, &comment_id, resolved, false);
+                self.handle_artifact_result(client, res);
+            }
+            ClientRequest::SendArtifactComments {
+                artifact_id,
+                message_ids,
+                target_thread_id,
+            } => {
+                self.dispatch_artifact_comments(
+                    client,
+                    &artifact_id,
+                    &message_ids,
+                    target_thread_id.as_deref(),
+                );
+            }
+            ClientRequest::SetArtifactSharing {
+                artifact_id,
+                enabled,
+                include_comments,
+            } => {
+                if enabled {
+                    // Verify we own the loopback listener BEFORE persisting or configuring Serve.
+                    if let Err(err) =
+                        self.start_share_setup(Some(client), Some(artifact_id.clone()))
+                    {
+                        return self.reply_error(client, None, err);
+                    }
+                    match self
+                        .artifacts
+                        .set_sharing(&artifact_id, true, include_comments)
+                    {
+                        Ok((snapshot, _, Some(tok))) => {
+                            self.share.put(&tok, &snapshot, include_comments);
+                            self.publish_artifact(&snapshot);
+                        }
+                        Ok((snapshot, _, None)) => self.publish_artifact(&snapshot),
+                        Err(msg) => self.reply_error(client, None, msg),
+                    }
+                } else {
+                    // Take the page down immediately before saving metadata; if persist fails,
+                    // memory retains the token so a retry can still clear disk.
+                    if let Some(tok) = self.artifacts.share_token(&artifact_id).map(str::to_owned) {
+                        self.share.remove(&tok);
+                    }
+                    match self.artifacts.set_sharing(&artifact_id, false, false) {
+                        Ok((snapshot, _, _)) => {
+                            self.stop_share_if_unused();
+                            self.publish_artifact(&snapshot);
+                        }
+                        Err(msg) => self.reply_error(client, None, msg),
+                    }
+                }
+            }
             ClientRequest::ArchiveThreads {
                 thread_ids,
                 archived,
@@ -1800,6 +2342,10 @@ impl DaemonState {
                         self.broadcast_thread(idx);
                     }
                 }
+                for summary in self.artifacts.detach_thread(&thread_id) {
+                    self.clients
+                        .broadcast(&ServerEvent::ArtifactSummaryUpdated { summary });
+                }
                 self.clients
                     .broadcast(&ServerEvent::ThreadClosed { thread_id });
             }
@@ -1827,9 +2373,11 @@ impl DaemonState {
 
     /// Runs `prompt` in thread `idx` now, or while it's busy sends it into the running turn
     /// (`steer`) or queues it for after.
-    fn deliver(&mut self, idx: usize, prompt: UserPrompt, steer: bool) {
+    /// Starts a turn if the thread is free, or queues `prompt` (returning its queued id).
+    fn deliver(&mut self, idx: usize, prompt: UserPrompt, steer: bool) -> Option<String> {
         if self.threads[idx].task.is_none() {
-            return self.start_turn(idx, prompt);
+            self.start_turn(idx, prompt);
+            return None;
         }
         let id = new_id();
         let queued = prompt.queued(id.clone());
@@ -1838,6 +2386,7 @@ impl DaemonState {
             self.steer(idx, &id);
         }
         self.broadcast_queue(idx);
+        Some(id)
     }
 
     /// Answers a call the agent of the thread `caller` names (see [`threads::Request`]) made to
@@ -1903,6 +2452,7 @@ impl DaemonState {
                 title: from.title.clone(),
                 workspace: Some(from.workspace.clone()),
             }),
+            dispatch: None,
         };
         self.unarchive(idx);
         let thread = &mut self.threads[idx];
@@ -1924,18 +2474,222 @@ impl DaemonState {
         Ok(format!("Delivered to \"{title}\": {how}."))
     }
 
-    /// Puts the titles of the threads `part` names in place of their ids, prefixed with the
-    /// workspace name when the target lives in another workspace.
+    /// Answers a call the agent of `caller` made to create, read, update, list, or comment on
+    /// Armada Markdown artifacts.
+    fn artifact_call(
+        &mut self,
+        caller: &str,
+        call: artifact_tools::Call,
+    ) -> std::result::Result<String, String> {
+        let caller_idx = self
+            .threads
+            .iter()
+            .position(|t| t.snapshot.id == caller || t.sessions.iter().any(|s| s == caller))
+            .ok_or("This thread was closed")?;
+        let thread_id = self.threads[caller_idx].snapshot.id.clone();
+        let workspace = self.threads[caller_idx].snapshot.workspace.clone();
+
+        match call {
+            artifact_tools::Call::Create(args) => {
+                if args.path.is_none() && (args.attach || args.content.is_none()) {
+                    return Err(
+                        "Provide `content` for a global artifact, or a workspace-relative `path` \
+                         to attach an existing repo file"
+                            .into(),
+                    );
+                }
+                if args.attach && args.content.is_some() {
+                    return Err(
+                        "Cannot pass both `attach: true` and `content`; omit `content` to attach \
+                         an existing repo file, or set `attach: false` to create a new file"
+                            .into(),
+                    );
+                }
+                let attach_existing = args.attach || args.content.is_none();
+                let storage = match args.path {
+                    Some(path) => ArtifactStorage::Repo { path },
+                    None => ArtifactStorage::Global,
+                };
+                let snapshot = self.artifacts.create(
+                    new_id(),
+                    thread_id,
+                    Path::new(&workspace),
+                    &args.title,
+                    args.content.unwrap_or_default(),
+                    storage,
+                    attach_existing,
+                )?;
+                self.publish_artifact(&snapshot);
+                self.threads[caller_idx]
+                    .seen_artifacts
+                    .insert(snapshot.summary.id.clone(), snapshot.summary.revision);
+                Ok(artifact_tools::format_created(&snapshot))
+            }
+            artifact_tools::Call::Read(args) => {
+                let id = match (args.artifact_id, args.path) {
+                    (Some(id), _) => id,
+                    (None, Some(rel)) => self
+                        .artifacts
+                        .find_by_path(Path::new(&workspace), &rel)?
+                        .ok_or_else(|| format!("No tracked artifact at `{rel}` in this workspace"))?,
+                    (None, None) => return Err("Provide either `artifact_id` or `path`".into()),
+                };
+                let (snapshot, changed) = self.artifacts.get(&id)?;
+                if changed {
+                    self.publish_artifact(&snapshot);
+                }
+                self.threads[caller_idx]
+                    .seen_artifacts
+                    .insert(snapshot.summary.id.clone(), snapshot.summary.revision);
+                Ok(artifact_tools::format_read(
+                    &snapshot,
+                    args.include_comments,
+                    args.offset,
+                ))
+            }
+            artifact_tools::Call::Update(args) => {
+                if args.content.is_some() && args.edits.is_some() {
+                    return Err("Pass either `content` or `edits`, not both".into());
+                }
+                if args.content.is_none() && args.edits.is_none() && args.title.is_none() {
+                    return Err("Provide `title`, `content`, or `edits` to update".into());
+                }
+                let next_content = match (args.content, args.edits) {
+                    (Some(body), None) => body,
+                    (None, edits) => {
+                        let (current, changed) = self.artifacts.get(&args.artifact_id)?;
+                        if changed {
+                            self.publish_artifact(&current);
+                        }
+                        if current.missing_on_disk {
+                            return Err(
+                                "The repo file is missing on disk; ask the user to recreate it or \
+                                 move the artifact to global storage before editing"
+                                    .into(),
+                            );
+                        }
+                        if current.summary.revision != args.base_revision {
+                            self.threads[caller_idx]
+                                .seen_artifacts
+                                .insert(current.summary.id.clone(), current.summary.revision);
+                            let msg = format!(
+                                "Artifact is at revision {}, not {}",
+                                current.summary.revision, args.base_revision
+                            );
+                            return Err(artifact_tools::format_conflict(&current, &msg));
+                        }
+                        match edits {
+                            Some(edits) => artifact_tools::apply_edits(&current.content, &edits)?,
+                            None => current.content,
+                        }
+                    }
+                    (Some(_), Some(_)) => unreachable!(),
+                };
+                match self.artifacts.update(
+                    &args.artifact_id,
+                    args.base_revision,
+                    args.title.as_deref(),
+                    next_content,
+                ) {
+                    Ok(snapshot) => {
+                        self.publish_artifact(&snapshot);
+                        self.threads[caller_idx]
+                            .seen_artifacts
+                            .insert(snapshot.summary.id.clone(), snapshot.summary.revision);
+                        Ok(artifact_tools::format_updated(&snapshot))
+                    }
+                    Err(UpdateError::Conflict { snapshot, message }) => {
+                        self.publish_artifact(&snapshot);
+                        self.threads[caller_idx]
+                            .seen_artifacts
+                            .insert(snapshot.summary.id.clone(), snapshot.summary.revision);
+                        Err(artifact_tools::format_conflict(&snapshot, &message))
+                    }
+                    Err(UpdateError::Failed(message)) => Err(message),
+                }
+            }
+            artifact_tools::Call::List(args) => {
+                self.refresh_workspace_artifacts(Path::new(&workspace));
+                Ok(artifact_tools::format_list(
+                    &thread_id,
+                    &workspace,
+                    args.scope,
+                    &self.artifacts.summaries(),
+                ))
+            }
+            artifact_tools::Call::ReplyComment(args) => {
+                let mut snapshot = self.artifacts.reply_comment(
+                    &args.artifact_id,
+                    &args.comment_id,
+                    new_id(),
+                    CommentAuthor::Agent { thread_id },
+                    args.body,
+                )?;
+                if args.resolve {
+                    snapshot = self.artifacts.resolve_comment(
+                        &args.artifact_id,
+                        &args.comment_id,
+                        true,
+                        true,
+                    )?;
+                }
+                self.publish_artifact(&snapshot);
+                // Do not advance `seen_artifacts` here: replying doesn't read the artifact body.
+                Ok(if args.resolve {
+                    format!(
+                        "Replied to comment {} and marked it resolved.",
+                        args.comment_id
+                    )
+                } else {
+                    format!("Replied to comment {}.", args.comment_id)
+                })
+            }
+        }
+    }
+
+    /// Builds a compact passive notice when artifacts previously seen by thread `idx` changed
+    /// before its next turn, and advances `seen_artifacts` so the same revision change isn't
+    /// repeated on subsequent turns.
+    fn artifact_revision_notice(&mut self, idx: usize) -> Option<String> {
+        if self.threads[idx].seen_artifacts.is_empty() {
+            return None;
+        }
+        let workspace = self.threads[idx].workspace();
+        self.refresh_workspace_artifacts(&workspace);
+        let mut changed = Vec::new();
+        for (id, seen_rev) in &mut self.threads[idx].seen_artifacts {
+            if let Some(summary) = self.artifacts.summary(id)
+                && summary.revision > *seen_rev
+            {
+                let prev = *seen_rev;
+                *seen_rev = summary.revision;
+                changed.push((summary, prev));
+            }
+        }
+        changed.sort_by(|a, b| a.0.id.cmp(&b.0.id));
+        artifact_tools::revision_notice(&changed)
+    }
+
+    /// Puts the titles of threads or artifacts `part` names in place of their ids, prefixing a
+    /// thread's title with its workspace name when it lives in another workspace.
     fn name_thread(&self, caller_workspace: &str, part: &mut MessagePart) {
-        if let MessagePart::Tool(tool) = part
-            && matches!(tool.tool.as_str(), threads::READ | threads::MESSAGE)
-            && let Some(idx) = self.thread_index(&tool.subject)
-        {
-            let target = &self.threads[idx].snapshot;
-            if target.workspace == caller_workspace {
-                tool.subject.clone_from(&target.title);
-            } else {
-                tool.subject = format!("{} / {}", workspace_name(&target.workspace), target.title);
+        if let MessagePart::Tool(tool) = part {
+            if matches!(tool.tool.as_str(), threads::READ | threads::MESSAGE)
+                && let Some(idx) = self.thread_index(&tool.subject)
+            {
+                let target = &self.threads[idx].snapshot;
+                if target.workspace == caller_workspace {
+                    tool.subject.clone_from(&target.title);
+                } else {
+                    tool.subject =
+                        format!("{} / {}", workspace_name(&target.workspace), target.title);
+                }
+            } else if tool.kind == ToolKind::Artifact
+                && let Some(id) = tool.artifact_id.as_deref()
+                && (tool.subject.is_empty() || tool.subject == id)
+                && let Some(summary) = self.artifacts.summary(id)
+            {
+                tool.subject = summary.title;
             }
         }
     }
@@ -2781,6 +3535,7 @@ impl DaemonState {
                 "**Local Echo** (`{}`)\n\n> {}\n\nPick a **Claude** or **Codex** model with `⌘K` to run live Nanocode turns.",
                 self.threads[idx].snapshot.workspace, prompt.text,
             );
+            self.commit_comment_dispatch(prompt.dispatch);
             return self.settle(idx, Ok(echo), None);
         }
         if harness == HarnessKind::Antigravity {
@@ -2795,17 +3550,20 @@ impl DaemonState {
             Ok(conversation) => conversation,
             Err(err) => return self.settle(idx, Err(err), None),
         };
+        let dispatch = prompt.dispatch.clone();
         let text = prompt.agent_text();
         let harness = HarnessKind::Antigravity;
         let prompt = self.attachments.prompt(&text, &prompt.attachments, harness);
         let (id, send) = self.new_task();
         let (task, cancel, steers) = self.turn_task(id, idx);
         let recap = self.recap(idx);
+        let artifact_notice = self.artifact_revision_notice(idx);
         let thread = &mut self.threads[idx];
         let turn = AntigravityTurn {
             conversation,
             prompt,
             recap,
+            artifact_notice,
             steers,
             cancel,
         };
@@ -2815,6 +3573,7 @@ impl DaemonState {
             self.keep_messages(idx, 0);
         }
         nanocode_executor::spawn(turn.run(send));
+        self.commit_comment_dispatch(dispatch);
     }
 
     /// What thread `idx` said before the prompt and the reply that its turn starts with, for a
@@ -2908,6 +3667,7 @@ impl DaemonState {
             text: prompt.content,
             attachments: prompt.attachments,
             from: prompt.from,
+            dispatch: None,
         };
         let queued = prompt.queued(id.clone());
         self.threads[idx].snapshot.queued.insert(0, queued);
@@ -2978,6 +3738,7 @@ impl DaemonState {
     fn spawn_turn(&mut self, idx: usize, prompt: UserPrompt) {
         let snap = &self.threads[idx].snapshot;
         let (harness, model, effort) = (snap.harness, snap.model.clone(), snap.effort);
+        let dispatch = prompt.dispatch.clone();
         let prompt = self
             .attachments
             .prompt(&prompt.agent_text(), &prompt.attachments, harness);
@@ -2995,6 +3756,7 @@ impl DaemonState {
         // Nanocode carries its own conversations on.
         let moves = self.threads[idx].antigravity.is_some();
         let recap = if moves { self.recap(idx) } else { None };
+        let artifact_notice = self.artifact_revision_notice(idx);
         let thread = &mut self.threads[idx];
         let job = TurnJob {
             runtime,
@@ -3008,12 +3770,14 @@ impl DaemonState {
             },
             prompt,
             recap,
+            artifact_notice,
             title: thread.session_title(),
             cancel,
             steers,
         };
         thread.task = Some(task);
         nanocode_executor::spawn(job.run(send));
+        self.commit_comment_dispatch(dispatch);
     }
 
     fn handle_task_update(&mut self, task_id: u64, update: TaskUpdate) {
@@ -3063,6 +3827,7 @@ impl DaemonState {
                 }
                 if withdrawn {
                     thread.snapshot.queued.retain(|p| p.id != id);
+                    thread.queued_dispatches.remove(&id);
                 } else {
                     let thread_id = thread.snapshot.id.clone();
                     let text = "Too late to take that back: the agent has it".to_owned();
@@ -3176,6 +3941,7 @@ impl DaemonState {
                 if let Some((message_id, (counter, shared))) = ended.zip(counted) {
                     self.count_turn(idx, message_id, counter, shared);
                 }
+                self.refresh_workspace_artifacts(&workspace);
                 self.rescan_workspace(workspace);
                 self.refresh_usage(harness, USAGE_MIN_AGE);
                 self.run_queued(idx);
@@ -3413,6 +4179,7 @@ impl DaemonState {
             return;
         };
         task.steering.withdrawing.remove(id);
+        let dispatch = thread.queued_dispatches.remove(id);
         thread.snapshot.queued.retain(|p| p.id != id);
         thread.split_reply([ChatMessage {
             sent_at: Some(unix_now()),
@@ -3425,6 +4192,7 @@ impl DaemonState {
         self.broadcast_queue(idx);
         // The registry keeps which prompts were steers: the transcript lists them twice.
         self.save_thread(idx);
+        self.commit_comment_dispatch(dispatch);
     }
 
     /// Starts the thread's queued prompts while it is free.
@@ -3432,8 +4200,11 @@ impl DaemonState {
         // A turn that settles at once (e.g. no runtime) must not strand the rest.
         while self.threads[idx].task.is_none() && !self.threads[idx].snapshot.queued.is_empty() {
             let next = self.threads[idx].snapshot.queued.remove(0);
+            let dispatch = self.threads[idx].queued_dispatches.remove(&next.id);
             self.broadcast_queue(idx);
-            self.start_turn(idx, next.into());
+            let mut prompt: UserPrompt = next.into();
+            prompt.dispatch = dispatch;
+            self.start_turn(idx, prompt);
         }
     }
 
@@ -3612,13 +4383,20 @@ pub fn run_daemon(addr: &str, home: PathBuf) -> Result<()> {
 
     exec.block_on(async move {
         let forks = ForkStore::new(home.join("forks"));
-        let (subagent_inbox, thread_inbox) = (inbox_tx.clone(), inbox_tx.clone());
+        let (subagent_inbox, thread_inbox, artifact_inbox) =
+            (inbox_tx.clone(), inbox_tx.clone(), inbox_tx.clone());
         let shown = home.join("shown");
         let thread_calls: threads::Requests = std::sync::Arc::new(move |call| {
             drop(thread_inbox.send(Inbox::Threads(call)));
         });
-        let thread_server = ThreadServer::start(std::sync::Arc::clone(&thread_calls))
-            .inspect_err(|err| eprintln!("armadad: Antigravity gets no thread tools: {err}"));
+        let artifact_calls: artifact_tools::Requests = std::sync::Arc::new(move |call| {
+            drop(artifact_inbox.send(Inbox::Artifacts(call)));
+        });
+        let thread_server = ThreadServer::start(
+            std::sync::Arc::clone(&thread_calls),
+            std::sync::Arc::clone(&artifact_calls),
+        )
+        .inspect_err(|err| eprintln!("armadad: Antigravity gets no Armada tools: {err}"));
         let acp = agy::client();
         let antigravity = Some(Antigravity {
             acp: acp.clone(),
@@ -3639,6 +4417,7 @@ pub fn run_daemon(addr: &str, home: PathBuf) -> Result<()> {
                 });
                 let requests = context::Requests::default();
                 let backend = Backend {
+                    artifacts: ArtifactStore::load(home.join("artifacts")),
                     attachments: AttachmentStore::new(home.join("attachments")),
                     requests: requests.clone(),
                     runtimes: Ok(Runtimes::new(
@@ -3649,6 +4428,7 @@ pub fn run_daemon(addr: &str, home: PathBuf) -> Result<()> {
                             drop(subagent_inbox.send(Inbox::Subagent(news)));
                         }),
                         thread_calls,
+                        artifact_calls,
                         requests.clone(),
                         openrouter.clone(),
                     )),
@@ -3657,12 +4437,14 @@ pub fn run_daemon(addr: &str, home: PathBuf) -> Result<()> {
                     antigravity,
                     openrouter,
                     fetch_usage: true,
+                    allow_tailscale: true,
                 };
                 (backend, sessions)
             }
             Err(err) => {
                 eprintln!("armadad: opening Nanocode's session store: {err}");
                 let backend = Backend {
+                    artifacts: ArtifactStore::load(home.join("artifacts")),
                     attachments: AttachmentStore::new(home.join("attachments")),
                     forks,
                     runtimes: Err(format!("Nanocode's session store failed to open: {err}")),
@@ -3670,6 +4452,7 @@ pub fn run_daemon(addr: &str, home: PathBuf) -> Result<()> {
                     antigravity,
                     openrouter,
                     fetch_usage: true,
+                    allow_tailscale: true,
                     requests: context::Requests::default(),
                 };
                 (backend, Vec::new())
@@ -3698,6 +4481,7 @@ pub fn run_daemon(addr: &str, home: PathBuf) -> Result<()> {
                 break;
             }
         }
+        state.share.shut_down();
         state.writer.finish();
         acp.shut_down();
     });
@@ -3762,6 +4546,9 @@ mod tests {
     fn daemon(registry: Registry, sessions: Vec<SessionSummary>) -> DaemonState {
         let (inbox, _rx) = unbounded_channel();
         let backend = Backend {
+            artifacts: ArtifactStore::load(
+                std::env::temp_dir().join(format!("armadad-artifacts-{}", new_id())),
+            ),
             attachments: AttachmentStore::new(
                 std::env::temp_dir().join(format!("armadad-attachments-{}", new_id())),
             ),
@@ -3771,6 +4558,7 @@ mod tests {
             antigravity: None,
             openrouter: OpenRouter::default(),
             fetch_usage: false,
+            allow_tailscale: false,
             requests: context::Requests::default(),
         };
         let mut state = DaemonState::new(
@@ -5294,6 +6082,7 @@ mod tests {
             duration_ms: None,
             output: None,
             approval: None,
+            artifact_id: None,
         });
         state.name_thread(&asker_workspace, &mut part);
         let MessagePart::Tool(tool) = part else {
@@ -5380,6 +6169,7 @@ mod tests {
             duration_ms: None,
             output: None,
             approval: None,
+            artifact_id: None,
         };
         state.handle(Inbox::Task(
             7,
@@ -6108,5 +6898,488 @@ mod tests {
         assert!(read.is_ok(), "read_thread should succeed after failed history load: {read:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_markdown_file_resolves_links_and_enforces_limits() {
+        let dir = std::env::temp_dir().join(format!("armadad-md-{}", new_id()));
+        let docs = dir.join("plans");
+        std::fs::create_dir_all(&docs).unwrap();
+
+        let md = docs.join("my plan.md");
+        std::fs::write(&md, "# Plan\n\n- [ ] Step 1\n").unwrap();
+        let canonical = std::fs::canonicalize(&md).unwrap().display().to_string();
+
+        // Relative, URL-encoded spaces, fragment, and trailing :line:col all resolve.
+        assert_eq!(
+            read_markdown_file(Some(&dir), "plans/my%20plan.md#step-1"),
+            Ok((canonical.clone(), "# Plan\n\n- [ ] Step 1\n".into()))
+        );
+        assert_eq!(
+            read_markdown_file(Some(&dir), &format!("file://{}:12:4", md.display())),
+            Ok((canonical.clone(), "# Plan\n\n- [ ] Step 1\n".into()))
+        );
+
+        // Non-Markdown files, web URLs, invalid UTF-8, oversized files, and missing files fail cleanly.
+        let rs = dir.join("main.rs");
+        std::fs::write(&rs, "fn main() {}\n").unwrap();
+        assert!(read_markdown_file(Some(&dir), "main.rs").is_err());
+        assert!(read_markdown_file(Some(&dir), "https://example.com/a.md").is_err());
+        assert!(read_markdown_file(Some(&dir), "plans/missing.md").is_err());
+
+        let bad_utf8 = docs.join("bad.md");
+        std::fs::write(&bad_utf8, [0xff, 0xfe, 0x00]).unwrap();
+        assert!(read_markdown_file(Some(&dir), "plans/bad.md").is_err());
+
+        let huge = docs.join("huge.md");
+        std::fs::write(&huge, vec![b'a'; MAX_MARKDOWN_FILE_BYTES + 1]).unwrap();
+        assert!(read_markdown_file(Some(&dir), "plans/huge.md").is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn daemon_artifacts_batch_dispatch_queue_on_busy_and_detach_on_close() {
+        let mut state = daemon(Registry::default(), Vec::new());
+        let t1 = create(&mut state, None);
+        let t2 = create(&mut state, None);
+        let aid = new_id();
+
+        state.handle_request(
+            0,
+            ClientRequest::CreateArtifact {
+                id: aid.clone(),
+                thread_id: t1.clone(),
+                title: "Rollout Plan".into(),
+                content: "# Rollout\n\n- [ ] Ship Phase 1a\n".into(),
+                storage: armada_proto::ArtifactStorage::Global,
+                attach: false,
+            },
+        );
+        assert_eq!(state.artifacts.summaries().len(), 1);
+        assert_eq!(state.artifacts.owner_thread(&aid), Some(t1.as_str()));
+
+        // Make t1 busy so dispatched comments queue (steering = false) instead of steering.
+        let t1_idx = state.thread_index(&t1).unwrap();
+        state.threads[t1_idx].task = Some(RunningTask {
+            id: 42,
+            started: Instant::now(),
+            kind: TaskKind::Turn,
+            cancel: None,
+            steering: Steering::default(),
+            counter: None,
+            shared: false,
+            showed: false,
+        });
+
+        let c1 = new_id();
+        let m1 = new_id();
+        state.handle_request(
+            0,
+            ClientRequest::AddArtifactComment {
+                artifact_id: aid.clone(),
+                comment_id: c1.clone(),
+                message_id: m1.clone(),
+                anchor: armada_proto::CommentAnchor::Document,
+                body: "Add rollback section".into(),
+                send_now: false,
+                target_thread_id: None,
+            },
+        );
+        assert_eq!(state.artifacts.summary(&aid).unwrap().unsent_messages, 1);
+        assert!(state.threads[t1_idx].snapshot.queued.is_empty());
+
+        // Sending the batch queues a non-steering prompt on busy t1 WITHOUT marking m1 dispatched
+        // until an agent actually takes it; a duplicate Send skips pending m1 cleanly.
+        state.handle_request(
+            0,
+            ClientRequest::SendArtifactComments {
+                artifact_id: aid.clone(),
+                message_ids: Vec::new(),
+                target_thread_id: None,
+            },
+        );
+        assert_eq!(state.threads[t1_idx].snapshot.queued.len(), 1);
+        let queued_id = state.threads[t1_idx].snapshot.queued[0].id.clone();
+        let queued = &state.threads[t1_idx].snapshot.queued[0];
+        assert!(!queued.steering);
+        assert!(queued.text.contains(&format!("[@Rollout Plan](artifact:{aid})")));
+        assert!(queued.text.contains("Add rollback section"));
+        assert_eq!(state.artifacts.summary(&aid).unwrap().unsent_messages, 1);
+        // Duplicate Send while m1 is already queued does NOT queue a second prompt.
+        state.handle_request(
+            0,
+            ClientRequest::SendArtifactComments {
+                artifact_id: aid.clone(),
+                message_ids: Vec::new(),
+                target_thread_id: None,
+            },
+        );
+        assert_eq!(state.threads[t1_idx].snapshot.queued.len(), 1);
+
+        // Removing the queued prompt before it runs leaves m1 sendable again.
+        state.handle_request(
+            0,
+            ClientRequest::RemoveQueued {
+                thread_id: t1.clone(),
+                prompt_id: queued_id,
+            },
+        );
+        assert!(state.threads[t1_idx].snapshot.queued.is_empty());
+        assert_eq!(state.artifacts.summary(&aid).unwrap().unsent_messages, 1);
+
+        // Re-sending the batch queues m1 again.
+        state.handle_request(
+            0,
+            ClientRequest::SendArtifactComments {
+                artifact_id: aid.clone(),
+                message_ids: Vec::new(),
+                target_thread_id: None,
+            },
+        );
+        assert_eq!(state.threads[t1_idx].snapshot.queued.len(), 1);
+
+        // Sending a reply to an archived thread unarchives it automatically.
+        state.threads[t1_idx].snapshot.archived = true;
+        let m2 = new_id();
+        state.handle_request(
+            0,
+            ClientRequest::ReplyArtifactComment {
+                artifact_id: aid.clone(),
+                comment_id: c1.clone(),
+                message_id: m2.clone(),
+                body: "Keep it brief".into(),
+                send_now: true,
+                target_thread_id: None,
+            },
+        );
+        assert!(!state.threads[t1_idx].snapshot.archived);
+        assert_eq!(state.threads[t1_idx].snapshot.queued.len(), 2);
+
+        // Closing t1 detaches the artifact instead of deleting it; queued comments stay unsent.
+        state.handle_request(
+            0,
+            ClientRequest::CloseThread {
+                thread_id: t1.clone(),
+            },
+        );
+        assert_eq!(state.artifacts.owner_thread(&aid), None);
+        assert_eq!(state.artifacts.summary(&aid).unwrap().unsent_messages, 2);
+
+        // An unsent reply on a detached artifact stays unsent when no target_thread_id is given,
+        // and when sent to an idle LocalEcho thread (t2) it starts immediately and marks sent.
+        let m3 = new_id();
+        state.handle_request(
+            0,
+            ClientRequest::ReplyArtifactComment {
+                artifact_id: aid.clone(),
+                comment_id: c1,
+                message_id: m3.clone(),
+                body: "Follow up on another thread".into(),
+                send_now: true,
+                target_thread_id: None,
+            },
+        );
+        assert_eq!(state.artifacts.summary(&aid).unwrap().unsent_messages, 3);
+
+        let t2_idx = state.thread_index(&t2).unwrap();
+        state.threads[t2_idx].snapshot.harness = HarnessKind::LocalEcho;
+        state.handle_request(
+            0,
+            ClientRequest::SendArtifactComments {
+                artifact_id: aid.clone(),
+                message_ids: Vec::new(),
+                target_thread_id: Some(t2),
+            },
+        );
+        assert_eq!(
+            state.artifacts.summary(&aid).unwrap().unsent_messages,
+            0,
+            "once a turn actually starts, dispatched comments are marked sent"
+        );
+    }
+
+    #[test]
+    fn daemon_artifact_tools_lifecycle_edits_conflicts_and_notices() {
+        let ws = std::env::temp_dir().join(format!("armada-art-tools-ws-{}", new_id()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let existing = ws.join("EXISTING.md");
+        std::fs::write(&existing, "# Existing\n- [ ] task\n").unwrap();
+        let ws_str = ws.display().to_string();
+
+        let mut state = daemon(Registry::default(), Vec::new());
+        state.workspaces.entry(ws.clone()).or_default();
+        let t1 = new_id();
+        state.handle_request(
+            0,
+            ClientRequest::CreateThread {
+                id: t1.clone(),
+                workspace: ws_str.clone(),
+                title: Some("Planner".into()),
+                harness: None,
+                model: None,
+                effort: None,
+            },
+        );
+        let t1_idx = state.thread_index(&t1).unwrap();
+
+        // 1. Create global artifact via tool.
+        let created = state
+            .artifact_call(
+                &t1,
+                artifact_tools::Call::Create(artifact_tools::CreateArgs {
+                    title: "API Migration".into(),
+                    content: Some("# API\n- [ ] Step 1\n- [ ] Step 2\n".into()),
+                    path: None,
+                    attach: false,
+                }),
+            )
+            .unwrap();
+        let gid = artifact_tools::created_artifact_id(&created).expect("global artifact id");
+
+        // Attaching a non-existent path returns an error instead of creating an empty file.
+        assert!(
+            state
+                .artifact_call(
+                    &t1,
+                    artifact_tools::Call::Create(artifact_tools::CreateArgs {
+                        title: "Typo".into(),
+                        content: None,
+                        path: Some("DOES_NOT_EXIST.md".into()),
+                        attach: false,
+                    }),
+                )
+                .is_err()
+        );
+        assert!(!ws.join("DOES_NOT_EXIST.md").exists());
+
+        // Passing both attach=true and content returns an error instead of dropping content.
+        assert!(
+            state
+                .artifact_call(
+                    &t1,
+                    artifact_tools::Call::Create(artifact_tools::CreateArgs {
+                        title: "Existing Doc".into(),
+                        content: Some("would be dropped".into()),
+                        path: Some("EXISTING.md".into()),
+                        attach: true,
+                    }),
+                )
+                .is_err()
+        );
+
+        // 2. Attach existing repo file via tool (without overwriting).
+        let attached = state
+            .artifact_call(
+                &t1,
+                artifact_tools::Call::Create(artifact_tools::CreateArgs {
+                    title: "Existing Doc".into(),
+                    content: None,
+                    path: Some("EXISTING.md".into()),
+                    attach: true,
+                }),
+            )
+            .unwrap();
+        let rid = artifact_tools::created_artifact_id(&attached).expect("repo artifact id");
+        assert_eq!(
+            std::fs::read_to_string(&existing).unwrap(),
+            "# Existing\n- [ ] task\n"
+        );
+
+        // 3. Read by path resolves the attached repo artifact.
+        let read_by_path = state
+            .artifact_call(
+                &t1,
+                artifact_tools::Call::Read(artifact_tools::ReadArgs {
+                    artifact_id: None,
+                    path: Some("EXISTING.md".into()),
+                    include_comments: true,
+                    offset: 0,
+                }),
+            )
+            .unwrap();
+        assert!(read_by_path.contains(&rid));
+        assert!(read_by_path.contains("- [ ] task"));
+
+        // 4. Targeted edit succeeds on matching revision and advances revision to 2.
+        let updated = state
+            .artifact_call(
+                &t1,
+                artifact_tools::Call::Update(artifact_tools::UpdateArgs {
+                    artifact_id: gid.clone(),
+                    base_revision: 1,
+                    title: None,
+                    content: None,
+                    edits: Some(vec![artifact_tools::TextEdit {
+                        old_text: "- [ ] Step 1".into(),
+                        new_text: "- [x] Step 1".into(),
+                    }]),
+                }),
+            )
+            .unwrap();
+        assert!(updated.contains("to rev 2"));
+
+        // 5. Stale base_revision returns a conflict message containing the latest revision/body.
+        let conflict = state
+            .artifact_call(
+                &t1,
+                artifact_tools::Call::Update(artifact_tools::UpdateArgs {
+                    artifact_id: gid.clone(),
+                    base_revision: 1,
+                    title: None,
+                    content: Some("overwrite".into()),
+                    edits: None,
+                }),
+            )
+            .unwrap_err();
+        assert!(conflict.contains("base_revision=2"), "{conflict}");
+        assert!(conflict.contains("- [x] Step 1"), "{conflict}");
+
+        // 6. User toggles a task (rev 2 -> 3): passive revision notice fires once before next turn.
+        let snap = state.artifacts.get(&gid).unwrap().0;
+        let offset = snap.content.find("[ ]").unwrap();
+        state.handle_request(
+            0,
+            ClientRequest::ToggleArtifactTask {
+                artifact_id: gid.clone(),
+                base_revision: 2,
+                marker_offset: offset,
+                expected: armada_proto::TaskState::Open,
+                next: armada_proto::TaskState::Done,
+            },
+        );
+        let notice = state
+            .artifact_revision_notice(t1_idx)
+            .expect("revision notice after user task toggle");
+        assert!(notice.starts_with(artifact_tools::NOTICE_PREFIX));
+        assert!(notice.contains("rev 2 -> 3"), "{notice}");
+        // Not repeated when no further change happened.
+        assert_eq!(state.artifact_revision_notice(t1_idx), None);
+
+        // 7. Reply to a user comment: agent cannot resolve while m1 is unsent; succeeds once sent.
+        let c1 = new_id();
+        let m1 = new_id();
+        state.handle_request(
+            0,
+            ClientRequest::AddArtifactComment {
+                artifact_id: gid.clone(),
+                comment_id: c1.clone(),
+                message_id: m1.clone(),
+                anchor: armada_proto::CommentAnchor::Document,
+                body: "Add rollback notes".into(),
+                send_now: false,
+                target_thread_id: None,
+            },
+        );
+        assert!(
+            state
+                .artifact_call(
+                    &t1,
+                    artifact_tools::Call::ReplyComment(artifact_tools::ReplyArgs {
+                        artifact_id: gid.clone(),
+                        comment_id: c1.clone(),
+                        body: "Trying early resolve".into(),
+                        resolve: true,
+                    }),
+                )
+                .is_err()
+        );
+        state.artifacts.mark_dispatched(&gid, &[m1]).unwrap();
+        let replied = state
+            .artifact_call(
+                &t1,
+                artifact_tools::Call::ReplyComment(artifact_tools::ReplyArgs {
+                    artifact_id: gid.clone(),
+                    comment_id: c1,
+                    body: "Added rollback section.".into(),
+                    resolve: true,
+                }),
+            )
+            .unwrap();
+        assert!(replied.contains("resolved"));
+        assert_eq!(state.artifacts.summary(&gid).unwrap().open_comments, 0);
+
+        // 8. List returns both artifacts in this thread.
+        let listed = state
+            .artifact_call(
+                &t1,
+                artifact_tools::Call::List(artifact_tools::ListArgs {
+                    scope: artifact_tools::ListScope::Thread,
+                }),
+            )
+            .unwrap();
+        assert!(listed.contains("API Migration"));
+        assert!(listed.contains("Existing Doc"));
+
+        // 9. name_thread replaces raw artifact_id subjects with the artifact title.
+        let mut part = MessagePart::Tool(parts::tool_part(
+            "call-1".into(),
+            artifact_tools::READ.into(),
+            &serde_json::json!({"artifact_id": gid}),
+        ));
+        state.name_thread(&ws_str, &mut part);
+        let MessagePart::Tool(tool) = part else {
+            panic!("expected tool");
+        };
+        assert_eq!(tool.subject, "API Migration");
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn daemon_artifact_sharing_caches_updates_and_revokes() {
+        let mut state = daemon(Registry::default(), Vec::new());
+        let t1 = create(&mut state, None);
+        let aid = new_id();
+        state.handle_request(
+            0,
+            ClientRequest::CreateArtifact {
+                id: aid.clone(),
+                thread_id: t1,
+                title: "Shared Spec".into(),
+                content: "# Shared Spec\n\n```mermaid\nflowchart TD\nA-->B\n```\n".into(),
+                storage: ArtifactStorage::Global,
+                attach: false,
+            },
+        );
+
+        // Enable sharing -> token minted and cached in ShareHub; share_url stays None until
+        // Tailscale confirms the route and hostname.
+        state.handle_request(
+            0,
+            ClientRequest::SetArtifactSharing {
+                artifact_id: aid.clone(),
+                enabled: true,
+                include_comments: false,
+            },
+        );
+        assert!(state.artifacts.summary(&aid).unwrap().shared);
+        assert_eq!(state.share.active_count(), 1);
+        let token = state.artifacts.share_token(&aid).unwrap().to_owned();
+        assert_eq!(state.share.url_for(&token), None);
+
+        // Once Tailscale confirms, share_url resolves to the tailnet HTTPS URL.
+        state.handle(Inbox::TailscaleShareReady {
+            client: None,
+            artifact_id: Some(aid.clone()),
+            result: Ok("box.tail99.ts.net".into()),
+        });
+        assert_eq!(
+            state.share.url_for(&token).as_deref(),
+            Some(format!("https://box.tail99.ts.net/a/{token}").as_str())
+        );
+
+        // Revoking removes the token immediately from the cache.
+        state.handle_request(
+            0,
+            ClientRequest::SetArtifactSharing {
+                artifact_id: aid.clone(),
+                enabled: false,
+                include_comments: false,
+            },
+        );
+        assert!(!state.artifacts.summary(&aid).unwrap().shared);
+        assert_eq!(state.artifacts.share_token(&aid), None);
+        assert_eq!(state.share.active_count(), 0);
     }
 }

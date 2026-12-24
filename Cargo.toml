@@ -22,6 +22,8 @@ uuid = { version = "1", features = ["v5", "v7"] }
 # Pinned Rune (anomalyco/rune) — zero [patch.crates-io] needed
 rune = { git = "https://github.com/anomalyco/rune", rev = "0d3b016b85bc78ebecd6634d0bed019a9b364b83" }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "0d3b016b85bc78ebecd6634d0bed019a9b364b83", default-features = false, features = ["shell-layout", "markdown", "mermaid", "syntax", "extra-widgets", "zoom-pan"] }
+rune-markdown = { git = "https://github.com/anomalyco/rune", rev = "0d3b016b85bc78ebecd6634d0bed019a9b364b83" }
+rune-mermaid = { git = "https://github.com/anomalyco/rune", rev = "0d3b016b85bc78ebecd6634d0bed019a9b364b83" }
 rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "0d3b016b85bc78ebecd6634d0bed019a9b364b83" }
 
 # Pinned Nanocode (nanocodexyz/nanocode)

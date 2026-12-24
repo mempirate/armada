@@ -2,9 +2,10 @@
 
 use std::cmp::Reverse;
 
+use armada_proto::links::ARTIFACT_SCHEME;
 use armada_proto::{
-    Branch, ClientRequest, ContextKind, ContextReport, EffortLevel, HarnessKind, ModelEntry,
-    WorkspaceSummary,
+    ArtifactStorage, Branch, ClientRequest, ContextKind, ContextReport, EffortLevel, HarnessKind,
+    ModelEntry, WorkspaceSummary,
 };
 use rune::{El, Icon, Key, KeyEvent, TextEdit, Tx, col, el, icon, row, text};
 use rune_kit::list_nav::{NavAction, NavPolicy, NavStep};
@@ -283,10 +284,27 @@ fn split_match(first: &str, second: &str, q: &[char]) -> Option<i32> {
     fuzzy_match(second, rest).map(|m| head + m.score)
 }
 
-pub fn filtered_threads(s: &AppState, query: &str) -> Vec<(usize, Vec<usize>)> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PickerEntry {
+    Thread(usize),
+    Artifact(usize),
+}
+
+pub fn filtered_picker_entries(s: &AppState, query: &str) -> Vec<(PickerEntry, Vec<usize>)> {
     let q = query_chars(query);
-    rank(0..s.threads.len(), &q, |&i| {
-        first_field(&q, &[(s.threads[i].title.as_str(), 0, true)])
+    let entries = (0..s.threads.len())
+        .map(PickerEntry::Thread)
+        .chain((0..s.artifacts.len()).map(PickerEntry::Artifact));
+    rank(entries, &q, |&entry| match entry {
+        PickerEntry::Thread(i) => first_field(&q, &[(s.threads[i].title.as_str(), 0, true)]),
+        PickerEntry::Artifact(i) => {
+            let a = &s.artifacts[i];
+            let repo_path = match &a.storage {
+                ArtifactStorage::Repo { path } => path.as_str(),
+                ArtifactStorage::Global => "",
+            };
+            first_field(&q, &[(a.title.as_str(), 0, true), (repo_path, -2, false)])
+        }
     })
 }
 
@@ -721,7 +739,7 @@ impl AppState {
             return false;
         };
         let (query_empty, current) = (query.text.is_empty(), *active);
-        let matches = filtered_threads(self, &query.text);
+        let matches = filtered_picker_entries(self, &query.text);
         let count = matches.len();
 
         if let Some(step) = nav_step(ev, query_empty) {
@@ -731,11 +749,21 @@ impl AppState {
             return true;
         }
         if ev.key == Key::Enter {
-            if let Some(&(thread_idx, _)) = matches.get(current.min(count.saturating_sub(1)))
-                && let Some(thread) = self.threads.get(thread_idx)
-            {
-                let id = thread.id.clone();
-                self.select_thread(&id);
+            if let Some(&(entry, _)) = matches.get(current.min(count.saturating_sub(1))) {
+                match entry {
+                    PickerEntry::Thread(thread_idx) => {
+                        if let Some(thread) = self.threads.get(thread_idx) {
+                            let id = thread.id.clone();
+                            self.select_thread(&id);
+                        }
+                    }
+                    PickerEntry::Artifact(art_idx) => {
+                        if let Some(artifact) = self.artifacts.get(art_idx) {
+                            let id = artifact.id.clone();
+                            self.navigate_to_artifact(&id);
+                        }
+                    }
+                }
             }
             self.close_overlay(tx);
             return true;
@@ -1044,34 +1072,63 @@ fn build_thread_picker(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         _ => return,
     };
 
-    let matches = filtered_threads(s, &query.text);
+    let matches = filtered_picker_entries(s, &query.text);
     let count = matches.len();
     let clamped_active = (count > 0).then(|| active.min(count - 1));
     let now = armada_proto::unix_now();
 
-    let items = matches.into_iter().map(|(idx, positions)| {
-        let thread = &s.threads[idx];
-        let is_current = thread.id == s.selected_thread;
-        let when = thread
-            .last_activity()
-            .map(|at| crate::activity_label(at, now).0);
-        let trailing = row()
-            .gap(8.0)
-            .center_y()
-            .children(when.map(|w| row_note(w, k)))
-            .children(is_current.then(|| current_mark(k)));
-        PopupItem::new(thread.id.clone(), thread.title.clone())
-            .label_with(highlighted_label(&thread.title, &positions, k))
-            .description(armada_proto::workspace_name(&thread.workspace))
-            .leading(harness_avatar(thread.harness, 16.0, k))
+    let items = matches.into_iter().map(|(entry, positions)| match entry {
+        PickerEntry::Thread(idx) => {
+            let thread = &s.threads[idx];
+            let is_current = thread.id == s.selected_thread;
+            let when = thread
+                .last_activity()
+                .map(|at| crate::activity_label(at, now).0);
+            let trailing = row()
+                .gap(8.0)
+                .center_y()
+                .children(when.map(|w| row_note(w, k)))
+                .children(is_current.then(|| current_mark(k)));
+            PopupItem::new(thread.id.clone(), thread.title.clone())
+                .label_with(highlighted_label(&thread.title, &positions, k))
+                .description(armada_proto::workspace_name(&thread.workspace))
+                .leading(harness_avatar(thread.harness, 16.0, k))
+                .trailing(trailing)
+                .selected(is_current)
+        }
+        PickerEntry::Artifact(idx) => {
+            let artifact = &s.artifacts[idx];
+            let is_open = s.open_artifact_id() == Some(artifact.id.as_str());
+            let tasks = crate::doc_viewer::format_task_badge(artifact.tasks);
+            let desc = match &artifact.storage {
+                ArtifactStorage::Repo { path } => {
+                    format!("{} · {path}", armada_proto::workspace_name(&artifact.workspace))
+                }
+                ArtifactStorage::Global => {
+                    format!("{} · Artifact", armada_proto::workspace_name(&artifact.workspace))
+                }
+            };
+            let trailing = row()
+                .gap(8.0)
+                .center_y()
+                .children(tasks.map(|t| row_note(t, k)))
+                .children(is_open.then(|| current_mark(k)));
+            PopupItem::new(
+                format!("{ARTIFACT_SCHEME}{}", artifact.id),
+                artifact.title.clone(),
+            )
+            .label_with(highlighted_label(&artifact.title, &positions, k))
+            .description(desc)
+            .leading(icon(glyph::FILE, 14.0).color(k.c.icon_muted).a11y_hidden())
             .trailing(trailing)
-            .selected(is_current)
+            .selected(is_open)
+        }
     });
 
     let field = search_field(
         TextInput::new(query)
-            .label("Search threads")
-            .placeholder("Search threads")
+            .label("Search threads and artifacts")
+            .placeholder("Search threads and artifacts")
             .on_edit(|s: &mut AppState| match &mut s.overlay {
                 ActiveOverlay::ThreadPicker { query, .. } => query,
                 _ => &mut s.draft,
@@ -1089,10 +1146,10 @@ fn build_thread_picker(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     .key("thread-picker-input");
 
     let list = PopupList::new("thread-picker-list", "")
-        .label("Threads")
+        .label("Threads and artifacts")
         .max_height(LIST_MAX_H)
         .padding(0.0)
-        .empty_message("No matching threads")
+        .empty_message("No matching threads or artifacts")
         .items(items)
         .active(clamped_active)
         .on_active(|s: &mut AppState, i| {
@@ -1101,12 +1158,16 @@ fn build_thread_picker(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
             }
         })
         .on_choose(|s: &mut AppState, id: &str, tx: &mut Tx| {
-            s.select_thread(id);
+            if let Some(artifact_id) = id.strip_prefix(ARTIFACT_SCHEME) {
+                s.navigate_to_artifact(artifact_id);
+            } else {
+                s.select_thread(id);
+            }
             s.close_overlay(tx);
         })
         .build_list(k);
 
-    let list_h = list_height(s.threads.len(), 0, k);
+    let list_h = list_height(s.threads.len() + s.artifacts.len(), 0, k);
     search_dialog(
         "thread-picker",
         "Switch thread",

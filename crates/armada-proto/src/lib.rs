@@ -1,8 +1,14 @@
 use serde::{Deserialize, Serialize};
 
+pub mod artifacts;
 pub mod fuzzy;
 mod images;
 pub mod links;
+pub use artifacts::{
+    ARTIFACT_TITLE_LIMIT, ArtifactSnapshot, ArtifactStorage, ArtifactSummary, CommentAnchor,
+    CommentAuthor, CommentMessage, CommentThread, MAX_ARTIFACT_BYTES, MAX_COMMENT_BYTES,
+    SourceSegment, TaskCounts, TaskState,
+};
 pub use images::{
     Attachment, ImageSource, MAX_IMAGES, MAX_PROMPT_IMAGE_BYTES, MAX_SHOWN_IMAGE_BYTES,
     NewAttachment, b64, image_extension, image_mime,
@@ -12,6 +18,18 @@ pub const DEFAULT_DAEMON_ADDR: &str = "127.0.0.1:7742";
 
 /// The most files a `FilesFound` lists.
 pub const MAX_FOUND_FILES: usize = 50;
+
+/// Largest Markdown file `ReadMarkdownFile` will read, in bytes (512 KiB).
+pub const MAX_MARKDOWN_FILE_BYTES: usize = 512 * 1024;
+
+/// Whether `path` has a Markdown extension (`.md`, `.markdown`, `.mdx`).
+pub fn is_markdown_path(path: &std::path::Path) -> bool {
+    path.extension().is_some_and(|ext| {
+        ext.eq_ignore_ascii_case("md")
+            || ext.eq_ignore_ascii_case("markdown")
+            || ext.eq_ignore_ascii_case("mdx")
+    })
+}
 
 /// Longest thread title, in chars.
 pub const TITLE_LIMIT: usize = 80;
@@ -569,6 +587,9 @@ pub struct ToolPart {
     /// more to it than its title and subject.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval: Option<String>,
+    /// The artifact created, read, or updated by this tool call (when `kind == ToolKind::Artifact`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_id: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -583,6 +604,8 @@ pub enum ToolKind {
     /// Listing, reading or messaging other threads across workspaces. A message's text is
     /// the part's output.
     Thread,
+    /// Creating, reading, updating, or commenting on an Armada Markdown artifact.
+    Artifact,
     Todo,
     Other,
 }
@@ -1106,6 +1129,116 @@ pub enum ClientRequest {
     InspectContext {
         thread_id: String,
     },
+    /// Asks for the UTF-8 contents of a Markdown file (`.md`, `.markdown`, `.mdx`), up to
+    /// [`MAX_MARKDOWN_FILE_BYTES`]. The answer is a `MarkdownFileLoaded` for this client alone.
+    ReadMarkdownFile {
+        /// Base directory for relative paths (the active workspace or the currently open
+        /// document's directory).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base: Option<String>,
+        path: String,
+    },
+    /// Loads full artifact state and subscribes this client to `ArtifactUpdated` for it.
+    GetArtifact {
+        artifact_id: String,
+    },
+    /// Unsubscribes this client from full `ArtifactUpdated` events for `artifact_id`.
+    CloseArtifact {
+        artifact_id: String,
+    },
+    /// Creates an artifact with the client-chosen UUIDv7 `id`, bound to `thread_id`.
+    /// When `storage` is `Repo { path }` and the file already exists on disk, set `attach: true`
+    /// to track the existing file without overwriting it.
+    CreateArtifact {
+        id: String,
+        thread_id: String,
+        title: String,
+        content: String,
+        storage: ArtifactStorage,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        attach: bool,
+    },
+    /// Recreates a missing `Repo` artifact's file on disk from its last cached copy.
+    RecreateArtifactFile {
+        artifact_id: String,
+    },
+    /// Replaces an artifact's body (and optionally title), guarded by `base_revision`.
+    UpdateArtifact {
+        artifact_id: String,
+        base_revision: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        content: String,
+    },
+    /// Atomically toggles a single GFM task checkbox, verifying `base_revision` and `expected`.
+    ToggleArtifactTask {
+        artifact_id: String,
+        base_revision: u64,
+        marker_offset: usize,
+        expected: TaskState,
+        next: TaskState,
+    },
+    /// Moves an artifact between `Global` and `Repo { path }` without changing its ID or comments.
+    SetArtifactStorage {
+        artifact_id: String,
+        storage: ArtifactStorage,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        overwrite: bool,
+    },
+    /// Removes an artifact's metadata; for `Repo` artifacts, leaves the git file untouched unless
+    /// `delete_file` is true.
+    DeleteArtifact {
+        artifact_id: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        delete_file: bool,
+    },
+    /// Creates a new comment thread with client-chosen UUIDv7 `comment_id` and `message_id`.
+    AddArtifactComment {
+        artifact_id: String,
+        comment_id: String,
+        message_id: String,
+        anchor: CommentAnchor,
+        body: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        send_now: bool,
+        /// Fallback target thread when `send_now` is true and the artifact is detached.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_thread_id: Option<String>,
+    },
+    /// Appends a reply with client-chosen UUIDv7 `message_id` to an existing comment thread.
+    ReplyArtifactComment {
+        artifact_id: String,
+        comment_id: String,
+        message_id: String,
+        body: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        send_now: bool,
+        /// Fallback target thread when `send_now` is true and the artifact is detached.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_thread_id: Option<String>,
+    },
+    /// Marks a comment thread resolved or reopened.
+    ResolveArtifactComment {
+        artifact_id: String,
+        comment_id: String,
+        resolved: bool,
+    },
+    /// Dispatches unsent user comment messages (empty `message_ids` = all unsent on this artifact)
+    /// to the owning thread, or `target_thread_id` when detached or explicitly chosen.
+    SendArtifactComments {
+        artifact_id: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        message_ids: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_thread_id: Option<String>,
+    },
+    /// Enables, updates, or revokes read-only Tailscale Serve sharing for `artifact_id`.
+    SetArtifactSharing {
+        artifact_id: String,
+        enabled: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        include_comments: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1118,6 +1251,9 @@ pub enum ServerEvent {
         /// The usage limits armadad knows, one per harness.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         usage: Vec<UsageLimits>,
+        /// Summaries of all known artifacts across workspaces.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        artifacts: Vec<ArtifactSummary>,
     },
     /// The models clients pick from changed.
     ModelsUpdated {
@@ -1229,6 +1365,44 @@ pub enum ServerEvent {
         thread_id: String,
         report: ContextReport,
     },
+    /// The answer to `ReadMarkdownFile`: the resolved path and UTF-8 Markdown content, or why
+    /// it couldn't be read.
+    MarkdownFileLoaded {
+        /// The `path` as sent in `ReadMarkdownFile`, so the client matches it to its open request.
+        requested: String,
+        /// The resolved path on armadad's machine, once found.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        content: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    /// The answer to `GetArtifact` for the requesting client alone.
+    ArtifactLoaded {
+        artifact_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        artifact: Option<ArtifactSnapshot>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    /// Lightweight summary broadcast to all clients when an artifact is created or changed.
+    ArtifactSummaryUpdated {
+        summary: ArtifactSummary,
+    },
+    /// Full snapshot sent only to clients subscribed to this artifact.
+    ArtifactUpdated {
+        artifact: ArtifactSnapshot,
+    },
+    /// Sent to the writing client when `base_revision` or task marker state is stale.
+    ArtifactConflict {
+        artifact: ArtifactSnapshot,
+        message: String,
+    },
+    /// Broadcast to all clients when an artifact is deleted.
+    ArtifactDeleted {
+        artifact_id: String,
+    },
     /// The answer to `Ping`.
     Pong {
         seq: u64,
@@ -1261,6 +1435,7 @@ mod tests {
             duration_ms: None,
             output: None,
             approval: None,
+            artifact_id: None,
         });
         assert!(msg.set_part(2, tool.clone()));
         assert!(!msg.set_part(4, tool));

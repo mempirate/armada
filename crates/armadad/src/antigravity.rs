@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 
 use crate::acp::{self, Acp, AcpError, Incoming};
 use crate::agents::{Forked, ONLY_READ, Point, SteerCommand, TaskUpdate, compact_note};
-use crate::mcp::{self, ThreadServer, thread_tool};
+use crate::mcp::{self, ThreadServer, armada_tool};
 use crate::parts::{TurnEvent, one_line, tool_part, truncate_output};
 
 /// How long opening a session may take: about a second, unless `agy` hangs.
@@ -39,9 +39,15 @@ impl Setup {
     /// What opens a session for `thread`'s work in `workspace`: a new one, or a `resumed` one,
     /// which still has its instructions and would add them again.
     fn params(&self, thread: &str, workspace: &Path, resumed: bool) -> Value {
-        let servers: Vec<Value> = self.threads.iter().map(|s| s.for_thread(thread)).collect();
+        let servers: Vec<Value> = self
+            .threads
+            .iter()
+            .flat_map(|s| s.for_thread(thread))
+            .collect();
         // Its tools are there from the start, rather than for the agent to look up.
-        let mut meta = json!({"eagerMcpServers": [mcp::server_name(thread)]});
+        let mut meta = json!({
+            "eagerMcpServers": [mcp::server_name(thread), mcp::artifacts_server_name(thread)]
+        });
         if !resumed {
             meta["systemPrompt"] = json!({"append": &*self.instructions});
         }
@@ -68,6 +74,8 @@ pub(crate) struct AntigravityTurn {
     pub(crate) prompt: Prompt,
     /// What the thread said before, should the turn start a new session.
     pub(crate) recap: Option<String>,
+    /// Compact passive notice when artifacts this thread previously saw changed.
+    pub(crate) artifact_notice: Option<String>,
     /// What the user adds to the turn while it runs.
     pub(crate) steers: UnboundedReceiver<SteerCommand>,
     /// Resolves with `()` to interrupt the turn, or with an error when the thread is closed.
@@ -157,7 +165,12 @@ impl AntigravityTurn {
 
         let mut incoming = acp.listen(&session);
         let recap = self.recap.as_deref().filter(|_| new).map(text_block);
-        let prompt = recap.into_iter().chain(blocks(&self.prompt)).collect();
+        let artifact_notice = self.artifact_notice.as_deref().map(text_block);
+        let prompt = recap
+            .into_iter()
+            .chain(artifact_notice)
+            .chain(blocks(&self.prompt))
+            .collect();
         let prompted = acp.prompt(&session, prompt);
         // The turn's prompt and the steers after it, less the ones `agy` answered.
         let mut prompts = VecDeque::from([Prompted {
@@ -289,7 +302,7 @@ impl AntigravityTurn {
             Incoming::Answer { .. } => {}
             // `agy` asks about every MCP tool, these too.
             Incoming::Permission { id, request }
-                if thread_tool(str_at(&request, "/toolCall/name")).is_some() =>
+                if armada_tool(str_at(&request, "/toolCall/name")).is_some() =>
             {
                 let call = str_at(&request, "/toolCall/toolCallId");
                 feed.resuming.insert(call.to_owned());
@@ -691,7 +704,7 @@ fn tool_call(call_id: String, update: &Value) -> armada_proto::ToolPart {
     let args = update.get("args").or_else(|| update.get("rawInput"));
     let args = args.cloned().unwrap_or_default();
     let name = str_at(update, "/name");
-    let name = thread_tool(name).unwrap_or(name);
+    let name = armada_tool(name).unwrap_or(name);
     let mut part = tool_part(call_id, name.to_owned(), &args);
     if part.kind != ToolKind::Other {
         return part;
@@ -876,6 +889,7 @@ mod tests {
             conversation: conversation(acp, session),
             prompt,
             recap: recap.map(str::to_owned),
+            artifact_notice: None,
             steers,
             cancel,
         };
@@ -1229,7 +1243,7 @@ mod tests {
 
     #[test]
     fn sessions_get_the_thread_tools_and_once_the_instructions() {
-        let threads = ThreadServer::start(Arc::new(|_| {})).unwrap();
+        let threads = ThreadServer::start(Arc::new(|_| {}), Arc::new(|_| {})).unwrap();
         let setup = Setup {
             threads: Some(threads),
             ..setup()
@@ -1238,10 +1252,12 @@ mod tests {
         let append = "/_meta/antigravity/systemPrompt/append";
         for resumed in [false, true] {
             let params = params(resumed);
-            let server = &params["mcpServers"][0];
-            assert_eq!(server["args"], json!(["mcp", "t-1"]));
+            let thread_server = &params["mcpServers"][0];
+            let artifact_server = &params["mcpServers"][1];
+            assert_eq!(thread_server["args"], json!(["mcp", "t-1"]));
+            assert_eq!(artifact_server["args"], json!(["mcp", "artifacts", "t-1"]));
             let eager = &params["_meta"]["antigravity"]["eagerMcpServers"];
-            assert_eq!(*eager, json!([server["name"]]));
+            assert_eq!(*eager, json!([thread_server["name"], artifact_server["name"]]));
             assert_eq!(params.pointer(append).is_none(), resumed);
         }
         let call = json!({
@@ -1255,6 +1271,14 @@ mod tests {
             (part.subject.as_str(), part.output.as_deref()),
             ("t-2", Some("Done?"))
         );
+        let artifact_call = json!({
+            "sessionUpdate": "tool_call", "toolCallId": "b", "kind": "other",
+            "name": "mcp_armada_artifacts_b8f7acaa_create_artifact",
+            "args": {"title": "Rollout plan"},
+        });
+        let part = tool_call("b".into(), &artifact_call);
+        assert_eq!(part.kind, ToolKind::Artifact);
+        assert_eq!(part.subject, "Rollout plan");
     }
 
     #[test]

@@ -56,6 +56,8 @@ dependencies = [
  "nanocode-psh-embedded",
  "nanocode-psh-shell",
  "nanocode-sync",
+ "rune-markdown",
+ "rune-mermaid",
  "serde",
  "serde_json",
  "uuid",

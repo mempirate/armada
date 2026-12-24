@@ -8,8 +8,10 @@ use std::ops::Range;
 use std::path::Path;
 
 use armada_proto::fuzzy::path_name_at;
-use armada_proto::links::{THREAD_SCHEME, thread_link, thread_links};
-use armada_proto::{ClientRequest, ThreadRef, workspace_name};
+use armada_proto::links::{
+    ARTIFACT_SCHEME, THREAD_SCHEME, artifact_link, artifact_links, thread_link, thread_links,
+};
+use armada_proto::{ArtifactStorage, ArtifactSummary, ClientRequest, ThreadRef, workspace_name};
 use rune::{
     Align, El, Key, KeyEvent, Mark, MarkRange, Mods, PillStyle, Side, Span, TextEdit, icon,
 };
@@ -22,6 +24,8 @@ use crate::palette::nav_step;
 
 /// The most threads the list shows, over the files.
 const MAX_THREADS: usize = 5;
+/// The most artifacts the list shows, over the files.
+const MAX_ARTIFACTS: usize = 5;
 
 /// The reference being typed in the composer.
 pub(crate) struct Mention {
@@ -31,9 +35,11 @@ pub(crate) struct Mention {
     query: String,
     /// The threads whose titles match, the latest active first.
     threads: Vec<ThreadRef>,
+    /// The artifacts whose titles or paths match, workspace-first then latest updated.
+    artifacts: Vec<ArtifactSummary>,
     /// The files armadad found for it, best first.
     files: Vec<String>,
-    /// The highlighted row: the threads', then the files'.
+    /// The highlighted row: threads, then artifacts, then files.
     active: usize,
     /// Esc closed the list.
     dismissed: bool,
@@ -112,7 +118,22 @@ fn match_title(title: &str, query: &[char]) -> Option<Vec<usize>> {
     Some(found.iter().map(|(at, _)| *at).collect())
 }
 
-/// `text` as a prompt shows it, and what its references open: a file's path or a thread's link.
+/// All `[@Title](thread:<id>)` and `[@Title](artifact:<id>)` references in source order.
+fn ordered_links(text: &str) -> Vec<(Range<usize>, &str, &'static str, &str)> {
+    let mut all: Vec<_> = thread_links(text)
+        .into_iter()
+        .map(|l| (l.at, l.label, THREAD_SCHEME, l.id))
+        .chain(
+            artifact_links(text)
+                .into_iter()
+                .map(|l| (l.at, l.label, ARTIFACT_SCHEME, l.id)),
+        )
+        .collect();
+    all.sort_by_key(|(at, ..)| at.start);
+    all
+}
+
+/// `text` as a prompt shows it, and what its references open: a file's path, thread, or artifact.
 pub(crate) fn shown(text: &str, workspace: Option<&Path>) -> (String, Vec<(Range<usize>, String)>) {
     let (mut shown, mut targets) = (String::with_capacity(text.len()), Vec::new());
     let add = |shown: &mut String, plain: &str| {
@@ -124,31 +145,42 @@ pub(crate) fn shown(text: &str, workspace: Option<&Path>) -> (String, Vec<(Range
             .collect::<Vec<_>>()
     };
     let mut from = 0;
-    for link in thread_links(text) {
-        targets.extend(add(&mut shown, &text[from..link.at.start]));
+    for (at, label, scheme, id) in ordered_links(text) {
+        if at.start < from {
+            continue;
+        }
+        targets.extend(add(&mut shown, &text[from..at.start]));
         let start = shown.len();
-        shown.push_str(link.label);
-        targets.push((start..shown.len(), format!("{THREAD_SCHEME}{}", link.id)));
-        from = link.at.end;
+        shown.push_str(label);
+        targets.push((start..shown.len(), format!("{scheme}{id}")));
+        from = at.end;
     }
     targets.extend(add(&mut shown, &text[from..]));
     (shown, targets)
 }
 
-/// A draft of prompt `text`, with its references to threads as chips and the caret at the end.
+/// A draft of prompt `text`, with its thread and artifact references as chips and the caret at the end.
 pub(crate) fn draft_of(text: &str) -> TextEdit {
     let (mut plain, mut marks) = (String::with_capacity(text.len()), Vec::new());
     let mut from = 0;
-    for link in thread_links(text) {
-        plain.push_str(&text[from..link.at.start]);
+    for (at, label, scheme, id) in ordered_links(text) {
+        if at.start < from {
+            continue;
+        }
+        plain.push_str(&text[from..at.start]);
         let start = plain.len();
-        plain.push_str(link.label);
+        plain.push_str(label);
+        let pill = if scheme == ARTIFACT_SCHEME {
+            format!("{ARTIFACT_SCHEME}{id}")
+        } else {
+            id.to_owned()
+        };
         marks.push(MarkRange {
             start,
             end: plain.len(),
-            mark: Mark::Pill(link.id.to_owned()),
+            mark: Mark::Pill(pill),
         });
-        from = link.at.end;
+        from = at.end;
     }
     plain.push_str(&text[from..]);
     let end = plain.len();
@@ -157,27 +189,41 @@ pub(crate) fn draft_of(text: &str) -> TextEdit {
     draft
 }
 
-/// The prompt a draft makes: its text, with chips as links to their threads.
+/// The prompt a draft makes: its text, with chips as links to their threads or artifacts.
 pub(crate) fn prompt_of(draft: &TextEdit) -> String {
     let mut prompt = String::with_capacity(draft.text.len());
     let mut from = 0;
     for (at, id) in draft.pills() {
         prompt.push_str(&draft.text[from..at.start]);
         let title = draft.text[at.clone()].trim_start_matches('@');
-        prompt.push_str(&thread_link(id, title));
+        if let Some(aid) = id.strip_prefix(ARTIFACT_SCHEME) {
+            prompt.push_str(&artifact_link(aid, title));
+        } else {
+            prompt.push_str(&thread_link(id, title));
+        }
         from = at.end;
     }
     prompt.push_str(&draft.text[from..]);
     prompt
 }
 
-/// How the composer shows a reference to a thread.
+/// How the composer shows a reference to a thread or an artifact.
 pub(crate) fn chip(k: &Kit) -> impl Fn(&str) -> PillStyle + 'static {
-    let style = PillStyle::new()
+    let thread = PillStyle::new()
         .bg(k.c.layer_03)
         .fg(k.c.text_base)
         .icon(glyph::INBOX);
-    move |_| style
+    let artifact = PillStyle::new()
+        .bg(k.c.layer_03)
+        .fg(k.c.text_base)
+        .icon(glyph::FILE);
+    move |id| {
+        if id.starts_with(ARTIFACT_SCHEME) {
+            artifact
+        } else {
+            thread
+        }
+    }
 }
 
 /// Colors the references in the composer's draft.
@@ -226,8 +272,30 @@ impl AppState {
             .collect()
     }
 
-    /// After an edit of the draft: finds the threads matching the reference being typed, if
-    /// any, and asks armadad for the files.
+    /// Artifacts matching `query` by title or repo path, current workspace first then newest.
+    fn matching_artifacts(&self, query: &[char]) -> Vec<ArtifactSummary> {
+        let workspace = self.new_thread_workspace();
+        let mut found: Vec<_> = self
+            .artifacts
+            .iter()
+            .filter(|a| {
+                let repo_path = match &a.storage {
+                    ArtifactStorage::Repo { path } => path.as_str(),
+                    ArtifactStorage::Global => "",
+                };
+                match_title(&a.title, query).is_some()
+                    || (!repo_path.is_empty() && match_title(repo_path, query).is_some())
+            })
+            .collect();
+        found.sort_by_key(|a| {
+            let same_workspace = workspace.as_deref() == Some(a.workspace.as_str());
+            std::cmp::Reverse((same_workspace, a.updated_at))
+        });
+        found.into_iter().take(MAX_ARTIFACTS).cloned().collect()
+    }
+
+    /// After an edit of the draft: finds the threads and artifacts matching the reference being
+    /// typed, if any, and asks armadad for the files.
     pub(crate) fn sync_mention(&mut self) {
         let Some((at, query)) = typed(&self.draft) else {
             self.mention = None;
@@ -240,6 +308,7 @@ impl AppState {
                 at,
                 query: String::new(),
                 threads: Vec::new(),
+                artifacts: Vec::new(),
                 files: Vec::new(),
                 active: 0,
                 dismissed: false,
@@ -249,6 +318,7 @@ impl AppState {
         let wanted = query_chars(&query);
         mention.files.retain(|f| match_path(f, &wanted).is_some());
         mention.threads = self.matching_threads(&wanted);
+        mention.artifacts = self.matching_artifacts(&wanted);
         mention.active = 0;
         mention.query.clone_from(&query);
         self.mention = Some(mention);
@@ -265,9 +335,10 @@ impl AppState {
         match &mut self.mention {
             Some(mention) if here && mention.query == query => {
                 mention.files = files;
-                // The threads were there already: a choice among them stays.
-                mention.active = mention.active.min(mention.threads.len());
-                if mention.active == mention.threads.len() && mention.files.is_empty() {
+                // Threads and artifacts were there already: a choice among them stays.
+                let prefix = mention.threads.len() + mention.artifacts.len();
+                mention.active = mention.active.min(prefix);
+                if mention.active == prefix && mention.files.is_empty() {
                     mention.active = 0;
                 }
                 true
@@ -281,6 +352,7 @@ impl AppState {
     pub(crate) fn open_mention(&self) -> Option<&Mention> {
         let mention = self.mention.as_ref()?;
         let complete = mention.threads.is_empty()
+            && mention.artifacts.is_empty()
             && matches!(mention.files.as_slice(), [only] if *only == mention.query);
         let here = typed(&self.draft) == Some((mention.at, mention.query.as_str()));
         (here && !mention.dismissed && mention.count() > 0 && !complete).then_some(mention)
@@ -305,12 +377,15 @@ impl AppState {
         let plain = ev.mods == Mods::default();
         if plain && matches!(ev.key, Key::Enter | Key::Tab) {
             let active = active.min(count - 1);
-            match active.checked_sub(mention.threads.len()) {
-                None => self.choose_thread(&mention.threads[active].id.clone()),
-                Some(file) => {
-                    let file = mention.files[file].clone();
-                    self.choose_file(&file, ev.key == Key::Tab);
-                }
+            if active < mention.threads.len() {
+                self.choose_thread(&mention.threads[active].id.clone());
+            } else if active < mention.threads.len() + mention.artifacts.len() {
+                let idx = active - mention.threads.len();
+                self.choose_artifact(&mention.artifacts[idx].id.clone());
+            } else {
+                let file = mention.files[active - mention.threads.len() - mention.artifacts.len()]
+                    .clone();
+                self.choose_file(&file, ev.key == Key::Tab);
             }
             return true;
         }
@@ -351,6 +426,29 @@ impl AppState {
         self.mention = None;
     }
 
+    /// Completes the reference being typed to artifact `id`, as a chip.
+    fn choose_artifact(&mut self, id: &str) {
+        let Some((at, artifact)) = self.open_mention().and_then(|m| {
+            let artifact = m.artifacts.iter().find(|a| a.id == id)?;
+            Some((m.at, artifact.clone()))
+        }) else {
+            return;
+        };
+        let end = self.word_end();
+        let last = end == self.draft.text.len();
+        self.draft.undo_group(|draft| {
+            draft.replace_with_pill(
+                at..end,
+                format!("{ARTIFACT_SCHEME}{}", artifact.id),
+                &format!("@{}", artifact.title),
+            );
+            if last {
+                draft.insert(" ");
+            }
+        });
+        self.mention = None;
+    }
+
     /// Completes the reference being typed to `file`. With `descend`, a folder's own files are
     /// listed next.
     fn choose_file(&mut self, file: &str, descend: bool) {
@@ -381,11 +479,11 @@ impl AppState {
 
 impl Mention {
     fn count(&self) -> usize {
-        self.threads.len() + self.files.len()
+        self.threads.len() + self.artifacts.len() + self.files.len()
     }
 }
 
-/// The list of threads and files over the composer.
+/// The list of threads, artifacts and files over the composer.
 pub(crate) fn build_list(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     let Some(mention) = s.open_mention() else {
         return;
@@ -408,6 +506,26 @@ pub(crate) fn build_list(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         .description(description)
         .leading(icon(glyph::INBOX, 14.0).color(k.c.icon_muted).a11y_hidden())
     });
+    let artifacts = mention.artifacts.iter().map(|artifact| {
+        let matched = match_title(&artifact.title, &query).unwrap_or_default();
+        let description = match &artifact.storage {
+            ArtifactStorage::Repo { path } => format!("Artifact · {path}"),
+            ArtifactStorage::Global => {
+                if current_workspace.as_deref() != Some(artifact.workspace.as_str()) {
+                    format!("Artifact · {}", workspace_name(&artifact.workspace))
+                } else {
+                    "Artifact".to_owned()
+                }
+            }
+        };
+        PopupItem::new(
+            format!("{ARTIFACT_SCHEME}{}", artifact.id),
+            artifact.title.clone(),
+        )
+        .label_with(highlighted_label(&artifact.title, &matched, k))
+        .description(description)
+        .leading(icon(glyph::FILE, 14.0).color(k.c.icon_muted).a11y_hidden())
+    });
     let files = mention.files.iter().map(|path| {
         let name_at = path_name_at(path);
         let (folder, name) = path.split_at(name_at);
@@ -427,23 +545,26 @@ pub(crate) fn build_list(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
             .leading(icon(glyph, 14.0).color(k.c.icon_muted).a11y_hidden())
     });
     PopupList::new("mention-list", "composer-box")
-        .label("Threads and files")
+        .label("Threads, artifacts and files")
         .anchored("composer-box", Side::Top, Align::Start, 6.0)
         .width(480.0)
         .max_height(260.0)
-        .items(threads.chain(files))
+        .items(threads.chain(artifacts).chain(files))
         .active(Some(mention.active))
         .on_active(|s: &mut AppState, i| {
             if let Some(mention) = &mut s.mention {
                 mention.active = i;
             }
         })
-        .on_choose(
-            |s: &mut AppState, chosen: &str, _| match chosen.strip_prefix(THREAD_SCHEME) {
-                Some(id) => s.choose_thread(id),
-                None => s.choose_file(chosen, false),
-            },
-        )
+        .on_choose(|s: &mut AppState, chosen: &str, _| {
+            if let Some(id) = chosen.strip_prefix(THREAD_SCHEME) {
+                s.choose_thread(id);
+            } else if let Some(id) = chosen.strip_prefix(ARTIFACT_SCHEME) {
+                s.choose_artifact(id);
+            } else {
+                s.choose_file(chosen, false);
+            }
+        })
         .build(k, layer);
 }
 
@@ -492,6 +613,25 @@ mod tests {
         );
         // A chip with the caret right after it isn't a reference being typed.
         assert_eq!(typed(&draft_of("[@Fix](thread:t-1)")), None);
+
+        // Artifact chips round-trip cleanly alongside thread chips and file references.
+        let mixed = "Compare [@Load Shedding](thread:t-1) with [@Rollout Plan](artifact:a-1) and @AGENTS.md";
+        let draft = draft_of(mixed);
+        assert_eq!(draft.text, "Compare @Load Shedding with @Rollout Plan and @AGENTS.md");
+        assert_eq!(prompt_of(&draft), mixed);
+        let (text, targets) = shown(mixed, Some(here));
+        let targets: Vec<_> = targets
+            .iter()
+            .map(|(at, to)| (&text[at.clone()], to.as_str()))
+            .collect();
+        assert_eq!(
+            targets,
+            [
+                ("@Load Shedding", "thread:t-1"),
+                ("@Rollout Plan", "artifact:a-1"),
+                ("@AGENTS.md", "AGENTS.md"),
+            ]
+        );
     }
 
     #[test]

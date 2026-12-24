@@ -211,6 +211,8 @@ fn system_part(text: &str) -> (ContextKind, &'static str) {
         (ContextKind::System, "Armada")
     } else if text.starts_with(skills::PREFIX) {
         (ContextKind::System, "Skills list")
+    } else if text.starts_with(crate::artifact_tools::NOTICE_PREFIX) {
+        (ContextKind::System, "Artifact updates")
     } else if text.starts_with("# Environment") {
         (ContextKind::System, "Environment")
     } else {

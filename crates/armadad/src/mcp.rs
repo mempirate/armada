@@ -1,6 +1,7 @@
-//! The thread tools ([`crate::threads`]) for agents that don't run in Nanocode: an MCP server
-//! over stdio, `armadad mcp <thread id>`, which the agent's harness starts for each session.
-//! It passes every call on to the daemon that had it started, over a loopback connection.
+//! The thread and artifact tools ([`crate::threads`], [`crate::artifact_tools`]) for agents
+//! that don't run in Nanocode: stdio MCP servers (`armadad mcp <thread id>` and
+//! `armadad mcp artifacts <thread id>`) started by the agent's harness for each session.
+//! Both forward every call to the daemon over a single loopback TCP listener.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
@@ -12,16 +13,19 @@ use nanocode_sync::oneshot;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::threads::{self, Call, Request, Requests};
+use crate::artifact_tools;
+use crate::threads;
 
-/// What the servers are called, before what tells them apart (see [`server_name`]).
+/// What the thread servers are called, before what tells them apart (see [`server_name`]).
 const SERVER: &str = "armada_threads";
+/// What the sibling artifact servers are called (see [`artifacts_server_name`]).
+const ARTIFACTS_SERVER: &str = "armada_artifacts";
 /// The variable that tells the server where the daemon takes calls.
 const ADDR: &str = "ARMADA_THREADS_ADDR";
 /// The MCP version offered to clients that don't name one.
 const VERSION: &str = "2025-06-18";
-/// The longest call the daemon reads, in bytes: more than the longest message, escaped.
-const CALL_LIMIT: u64 = 1024 * 1024;
+/// The longest call the daemon reads, in bytes: covers a 512 KiB artifact body, JSON-escaped.
+const CALL_LIMIT: u64 = 2 * 1024 * 1024;
 /// How long a connection may take to say what it wants.
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -37,35 +41,69 @@ struct Asked {
 
 type Answer = Result<String, String>;
 
-/// What `thread`'s server is called. `agy` runs every session's in one process: it would tell
-/// ones with the same name apart itself, but with other names after a restart, and the agent
-/// would go on calling its tools by the old ones.
-pub(crate) fn server_name(thread: &str) -> String {
-    // The random end of the id.
+fn thread_suffix(thread: &str) -> String {
     let digits: Vec<char> = thread.chars().filter(char::is_ascii_hexdigit).collect();
     let end: String = digits[digits.len().saturating_sub(8)..].iter().collect();
-    format!("{SERVER}_{end:0>8}")
+    format!("{end:0>8}")
+}
+
+/// What `thread`'s thread-tools server is called. Kept stable so resumed `agy` sessions keep
+/// their tool names across restarts.
+pub(crate) fn server_name(thread: &str) -> String {
+    format!("{SERVER}_{}", thread_suffix(thread))
+}
+
+/// What `thread`'s sibling artifact-tools server is called.
+pub(crate) fn artifacts_server_name(thread: &str) -> String {
+    format!("{ARTIFACTS_SERVER}_{}", thread_suffix(thread))
 }
 
 /// Which of the thread tools a harness calls `name`, if it is one: harnesses put the server's
 /// name first, as in `mcp_armada_threads_b8f7acaa_read_thread`.
 pub(crate) fn thread_tool(name: &str) -> Option<&str> {
-    let name = name.strip_prefix("mcp_")?.strip_prefix(SERVER)?;
-    let (thread, tool) = name.strip_prefix('_')?.split_once('_')?;
-    let ours = thread.len() == 8 && thread.bytes().all(|b| b.is_ascii_hexdigit());
-    (ours && threads::TOOLS.contains(&tool)).then_some(tool)
+    match_server_tool(name, SERVER, &threads::TOOLS)
 }
 
-/// How harnesses start the server.
-#[derive(Clone, Debug)]
+/// Which of the artifact tools a harness calls `name`, if it is one: e.g.
+/// `mcp_armada_artifacts_b8f7acaa_create_artifact`.
+pub(crate) fn artifact_tool(name: &str) -> Option<&str> {
+    match_server_tool(name, ARTIFACTS_SERVER, &artifact_tools::TOOLS)
+}
+
+/// Any Armada MCP tool (thread or artifact).
+pub(crate) fn armada_tool(name: &str) -> Option<&str> {
+    thread_tool(name).or_else(|| artifact_tool(name))
+}
+
+fn match_server_tool<'a>(name: &'a str, server: &str, tools: &[&str]) -> Option<&'a str> {
+    let name = name.strip_prefix("mcp_")?.strip_prefix(server)?;
+    let (thread, tool) = name.strip_prefix('_')?.split_once('_')?;
+    let ours = thread.len() == 8 && thread.bytes().all(|b| b.is_ascii_hexdigit());
+    (ours && tools.contains(&tool)).then_some(tool)
+}
+
+/// How harnesses start the thread and artifact MCP servers.
+#[derive(Clone)]
 pub(crate) struct ThreadServer {
     program: PathBuf,
     addr: SocketAddr,
 }
 
+impl std::fmt::Debug for ThreadServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ThreadServer")
+            .field("program", &self.program)
+            .field("addr", &self.addr)
+            .finish()
+    }
+}
+
 impl ThreadServer {
-    /// Takes the servers' calls from now on, and answers them through `requests`.
-    pub(crate) fn start(requests: Requests) -> std::io::Result<Self> {
+    /// Takes the servers' calls from now on, and answers them through `threads` and `artifacts`.
+    pub(crate) fn start(
+        threads_req: threads::Requests,
+        artifacts_req: artifact_tools::Requests,
+    ) -> std::io::Result<Self> {
         let program = std::env::current_exe()?;
         // Not the daemon's own address, which may not be a loopback one.
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
@@ -77,26 +115,39 @@ impl ThreadServer {
                     std::thread::sleep(Duration::from_millis(100));
                     continue;
                 };
-                let requests = Arc::clone(&requests);
-                std::thread::spawn(move || answer(&stream, &requests));
+                let threads_req = Arc::clone(&threads_req);
+                let artifacts_req = Arc::clone(&artifacts_req);
+                std::thread::spawn(move || answer(&stream, &threads_req, &artifacts_req));
             }
         });
         Ok(Self { program, addr })
     }
 
-    /// The server for `thread`'s agent, as ACP's `mcpServers` lists it.
-    pub(crate) fn for_thread(&self, thread: &str) -> Value {
-        json!({
-            "name": server_name(thread),
-            "command": self.program,
-            "args": ["mcp", thread],
-            "env": [{"name": ADDR, "value": self.addr.to_string()}],
-        })
+    /// The MCP servers for `thread`'s agent, as ACP's `mcpServers` lists them.
+    pub(crate) fn for_thread(&self, thread: &str) -> Vec<Value> {
+        vec![
+            json!({
+                "name": server_name(thread),
+                "command": self.program,
+                "args": ["mcp", thread],
+                "env": [{"name": ADDR, "value": self.addr.to_string()}],
+            }),
+            json!({
+                "name": artifacts_server_name(thread),
+                "command": self.program,
+                "args": ["mcp", "artifacts", thread],
+                "env": [{"name": ADDR, "value": self.addr.to_string()}],
+            }),
+        ]
     }
 }
 
 /// Answers the call that comes over `stream`.
-fn answer(stream: &TcpStream, requests: &Requests) {
+fn answer(
+    stream: &TcpStream,
+    threads_req: &threads::Requests,
+    artifacts_req: &artifact_tools::Requests,
+) {
     let _ = stream.set_read_timeout(Some(CALL_TIMEOUT));
     let mut line = String::new();
     let read = BufReader::new(stream.take(CALL_LIMIT)).read_line(&mut line);
@@ -107,17 +158,33 @@ fn answer(stream: &TcpStream, requests: &Requests) {
     else {
         return;
     };
-    let answer = Call::parse(&asked.tool, asked.arguments).and_then(|call| {
-        let (reply, answer) = oneshot::channel();
-        requests(Request {
-            caller: asked.thread,
-            call,
-            reply,
-        });
-        answer
-            .blocking_recv()
-            .unwrap_or_else(|_| Err(threads::STOPPING.to_owned()))
-    });
+    let answer = if threads::TOOLS.contains(&asked.tool.as_str()) {
+        threads::Call::parse(&asked.tool, asked.arguments).and_then(|call| {
+            let (reply, answer) = oneshot::channel();
+            threads_req(threads::Request {
+                caller: asked.thread,
+                call,
+                reply,
+            });
+            answer
+                .blocking_recv()
+                .unwrap_or_else(|_| Err(threads::STOPPING.to_owned()))
+        })
+    } else if artifact_tools::TOOLS.contains(&asked.tool.as_str()) {
+        artifact_tools::Call::parse(&asked.tool, asked.arguments).and_then(|call| {
+            let (reply, answer) = oneshot::channel();
+            artifacts_req(artifact_tools::Request {
+                caller: asked.thread,
+                call,
+                reply,
+            });
+            answer
+                .blocking_recv()
+                .unwrap_or_else(|_| Err(threads::STOPPING.to_owned()))
+        })
+    } else {
+        Err(format!("There is no tool `{}`", asked.tool))
+    };
     let mut stream = stream;
     let _ = writeln!(stream, "{}", json!(answer));
 }
@@ -137,6 +204,25 @@ fn ask(addr: &str, asked: &Asked) -> Answer {
 
 /// Serves the thread tools to `thread`'s agent on stdin and stdout, until stdin closes.
 pub fn serve_thread_tools(thread: &str) -> std::io::Result<()> {
+    serve_stdio(thread, SERVER, &threads::TOOLS, threads::describe_tool)
+}
+
+/// Serves the artifact tools to `thread`'s agent on stdin and stdout, until stdin closes.
+pub fn serve_artifact_tools(thread: &str) -> std::io::Result<()> {
+    serve_stdio(
+        thread,
+        ARTIFACTS_SERVER,
+        &artifact_tools::TOOLS,
+        artifact_tools::describe_tool,
+    )
+}
+
+fn serve_stdio(
+    thread: &str,
+    server: &str,
+    tools: &[&str],
+    describe: fn(&str) -> (&'static str, Value),
+) -> std::io::Result<()> {
     let addr = std::env::var(ADDR).unwrap_or_default();
     let ask = |tool: &str, arguments: Value| {
         let asked = Asked {
@@ -151,7 +237,7 @@ pub fn serve_thread_tools(thread: &str) -> std::io::Result<()> {
         let Ok(message) = serde_json::from_str::<Value>(&line?) else {
             continue;
         };
-        if let Some(reply) = reply(&message, &ask) {
+        if let Some(reply) = reply(&message, server, tools, describe, &ask) {
             writeln!(out, "{reply}")?;
             out.flush()?;
         }
@@ -160,7 +246,13 @@ pub fn serve_thread_tools(thread: &str) -> std::io::Result<()> {
 }
 
 /// The reply to a client's `message`, unless it's a notification.
-fn reply(message: &Value, ask: &impl Fn(&str, Value) -> Answer) -> Option<Value> {
+fn reply(
+    message: &Value,
+    server: &str,
+    tools: &[&str],
+    describe: fn(&str) -> (&'static str, Value),
+    ask: &impl Fn(&str, Value) -> Answer,
+) -> Option<Value> {
     let id = message.get("id").filter(|id| !id.is_null())?;
     let method = message.get("method")?.as_str()?;
     let param = |name: &str| message.get("params").and_then(|params| params.get(name));
@@ -168,14 +260,17 @@ fn reply(message: &Value, ask: &impl Fn(&str, Value) -> Answer) -> Option<Value>
         "initialize" => json!({
             "protocolVersion": param("protocolVersion").cloned().unwrap_or_else(|| VERSION.into()),
             "capabilities": {"tools": {}},
-            "serverInfo": {"name": SERVER, "version": env!("CARGO_PKG_VERSION")},
+            "serverInfo": {"name": server, "version": env!("CARGO_PKG_VERSION")},
         }),
         "ping" => json!({}),
         "tools/list" => {
-            let tools = threads::TOOLS.map(|name| {
-                let (description, parameters) = threads::describe_tool(name);
-                json!({"name": name, "description": description, "inputSchema": parameters})
-            });
+            let tools: Vec<Value> = tools
+                .iter()
+                .map(|&name| {
+                    let (description, parameters) = describe(name);
+                    json!({"name": name, "description": description, "inputSchema": parameters})
+                })
+                .collect();
             json!({"tools": tools})
         }
         "tools/call" => {
@@ -199,19 +294,29 @@ mod tests {
 
     #[test]
     fn calls_reach_the_daemon_as_their_thread() {
-        let requests: Requests = Arc::new(|request: Request| {
+        let thread_requests: threads::Requests = Arc::new(|request: threads::Request| {
             let answer = match request.call {
-                Call::List => Ok(format!("for {}", request.caller)),
-                Call::Read { id, before } => Err(format!("no {id} before {before:?}")),
+                threads::Call::List => Ok(format!("for {}", request.caller)),
+                threads::Call::Read { id, before } => Err(format!("no {id} before {before:?}")),
                 // Dropped, as when the daemon stops.
-                Call::Message { .. } => return,
+                threads::Call::Message { .. } => return,
             };
             request.reply.send(answer).unwrap();
         });
-        let server = ThreadServer::start(requests).unwrap();
+        let artifact_requests: artifact_tools::Requests =
+            Arc::new(|request: artifact_tools::Request| {
+                let answer = match request.call {
+                    artifact_tools::Call::List { .. } => Ok(format!("artifacts for {}", request.caller)),
+                    _ => Err("unhandled".into()),
+                };
+                request.reply.send(answer).unwrap();
+            });
+        let server = ThreadServer::start(thread_requests, artifact_requests).unwrap();
         let listed = server.for_thread("t-1");
-        assert_eq!(listed["args"], json!(["mcp", "t-1"]));
-        let addr = listed["env"][0]["value"].as_str().unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0]["args"], json!(["mcp", "t-1"]));
+        assert_eq!(listed[1]["args"], json!(["mcp", "artifacts", "t-1"]));
+        let addr = listed[0]["env"][0]["value"].as_str().unwrap();
         let ask = |tool: &str, arguments: Value| {
             let (thread, tool) = ("t-1".to_owned(), tool.to_owned());
             let asked = Asked {
@@ -224,13 +329,18 @@ mod tests {
         let call = |tool: &str, arguments: Value| {
             let params = json!({"name": tool, "arguments": arguments});
             let message = json!({"id": 3, "method": "tools/call", "params": params});
-            let reply = reply(&message, &ask).unwrap();
+            let reply =
+                reply(&message, SERVER, &threads::TOOLS, threads::describe_tool, &ask).unwrap();
             assert_eq!(reply["id"], 3);
             let result = &reply["result"];
             let text = result["content"][0]["text"].as_str().unwrap().to_owned();
             (text, result["isError"].as_bool().unwrap())
         };
         assert_eq!(call(threads::LIST, Value::Null), ("for t-1".into(), false));
+        assert_eq!(
+            call(artifact_tools::LIST, json!({})),
+            ("artifacts for t-1".into(), false)
+        );
         assert_eq!(
             call(threads::READ, json!({"thread_id": "x", "before": 4})),
             ("no x before Some(4)".into(), true)
@@ -252,17 +362,28 @@ mod tests {
     }
 
     #[test]
-    fn tools_are_known_by_their_threads_server() {
-        let name = server_name("01a29e50-d29e-77ce-a76b-1f9f543e08ac");
+    fn tools_are_known_by_their_threads_and_artifacts_servers() {
+        let tid = "01a29e50-d29e-77ce-a76b-1f9f543e08ac";
+        let name = server_name(tid);
+        let aname = artifacts_server_name(tid);
         assert_eq!(name, "armada_threads_543e08ac");
+        assert_eq!(aname, "armada_artifacts_543e08ac");
         let tool = |name: &str, tool: &str| format!("mcp_{name}_{tool}");
         assert_eq!(
             thread_tool(&tool(&name, "read_thread")),
             Some("read_thread")
         );
         assert_eq!(
-            thread_tool(&tool(&server_name("t-1"), "list_threads")),
-            Some("list_threads")
+            artifact_tool(&tool(&aname, "create_artifact")),
+            Some("create_artifact")
+        );
+        assert_eq!(
+            armada_tool(&tool(&aname, "reply_artifact_comment")),
+            Some("reply_artifact_comment")
+        );
+        assert_eq!(
+            thread_tool(&tool(&aname, "create_artifact")),
+            None
         );
         assert_eq!(thread_tool(&tool(&name, "run_command")), None);
         assert_eq!(
@@ -277,16 +398,48 @@ mod tests {
         let ask = |_: &str, _| Err("not asked".to_owned());
         let hello =
             json!({"id": 0, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}});
-        let hello = reply(&hello, &ask).unwrap();
+        let hello =
+            reply(&hello, SERVER, &threads::TOOLS, threads::describe_tool, &ask).unwrap();
         assert_eq!(hello["result"]["protocolVersion"], "2025-03-26");
         let told = json!({"method": "notifications/initialized"});
-        assert_eq!(reply(&told, &ask), None);
-        let list = reply(&json!({"id": "a", "method": "tools/list"}), &ask).unwrap();
+        assert_eq!(
+            reply(&told, SERVER, &threads::TOOLS, threads::describe_tool, &ask),
+            None
+        );
+        let list = reply(
+            &json!({"id": "a", "method": "tools/list"}),
+            SERVER,
+            &threads::TOOLS,
+            threads::describe_tool,
+            &ask,
+        )
+        .unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
         let names: Vec<_> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(names, threads::TOOLS);
         assert_eq!(tools[2]["inputSchema"]["required"][1], "message");
-        let other = reply(&json!({"id": 1, "method": "resources/list"}), &ask).unwrap();
+
+        // Sibling artifact MCP server advertises all five artifact tools.
+        let alist = reply(
+            &json!({"id": "b", "method": "tools/list"}),
+            ARTIFACTS_SERVER,
+            &artifact_tools::TOOLS,
+            artifact_tools::describe_tool,
+            &ask,
+        )
+        .unwrap();
+        let atools = alist["result"]["tools"].as_array().unwrap();
+        let anames: Vec<_> = atools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert_eq!(anames, artifact_tools::TOOLS);
+
+        let other = reply(
+            &json!({"id": 1, "method": "resources/list"}),
+            SERVER,
+            &threads::TOOLS,
+            threads::describe_tool,
+            &ask,
+        )
+        .unwrap();
         assert_eq!(other["error"]["code"], -32601);
     }
 }

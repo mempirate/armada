@@ -1,13 +1,13 @@
 //! Connected clients: one JSON line per request or event, read and written on threads of
 //! their own so a slow client never blocks the daemon.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::net::{Shutdown, TcpStream};
 use std::sync::Arc;
 use std::sync::mpsc::{SyncSender, sync_channel};
 
-use armada_proto::{ClientRequest, ServerEvent};
+use armada_proto::{ArtifactSnapshot, ClientRequest, ServerEvent};
 use nanocode_sync::mpsc::UnboundedSender;
 
 use crate::Inbox;
@@ -20,6 +20,8 @@ const CLIENT_QUEUE: usize = 4096;
 pub(crate) struct Client {
     tx: SyncSender<Arc<str>>,
     socket: TcpStream,
+    /// Artifacts this client currently has open (for targeted `ArtifactUpdated` delivery).
+    open_artifacts: HashSet<String>,
 }
 
 impl Drop for Client {
@@ -65,6 +67,34 @@ impl Clients {
             self.0.remove(&client);
         }
     }
+
+    pub(crate) fn subscribe_artifact(&mut self, client: ClientId, artifact_id: String) {
+        if let Some(entry) = self.0.get_mut(&client) {
+            entry.open_artifacts.insert(artifact_id);
+        }
+    }
+
+    pub(crate) fn unsubscribe_artifact(&mut self, client: ClientId, artifact_id: &str) {
+        if let Some(entry) = self.0.get_mut(&client) {
+            entry.open_artifacts.remove(artifact_id);
+        }
+    }
+
+    /// Serializes `ArtifactUpdated` once and sends it only to clients subscribed to that artifact.
+    pub(crate) fn send_artifact_update(&mut self, artifact: &ArtifactSnapshot) {
+        let id = &artifact.summary.id;
+        if !self.0.values().any(|c| c.open_artifacts.contains(id)) {
+            return;
+        }
+        let Some(line) = encode(&ServerEvent::ArtifactUpdated {
+            artifact: artifact.clone(),
+        }) else {
+            return;
+        };
+        self.0.retain(|_, client| {
+            !client.open_artifacts.contains(id) || client.tx.try_send(Arc::clone(&line)).is_ok()
+        });
+    }
 }
 
 /// Connects a stand-in client `id`; the receiver gets the lines it's sent.
@@ -76,7 +106,14 @@ pub(crate) fn test_client(
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let (tx, rx) = sync_channel(CLIENT_QUEUE);
-    clients.insert(id, Client { tx, socket });
+    clients.insert(
+        id,
+        Client {
+            tx,
+            socket,
+            open_artifacts: HashSet::new(),
+        },
+    );
     rx
 }
 
@@ -93,7 +130,14 @@ pub(crate) fn spawn_client_io(stream: TcpStream, client: ClientId, inbox: Unboun
     };
     let (tx, rx) = sync_channel::<Arc<str>>(CLIENT_QUEUE);
     if inbox
-        .send(Inbox::Connected(client, Client { tx, socket }))
+        .send(Inbox::Connected(
+            client,
+            Client {
+                tx,
+                socket,
+                open_artifacts: HashSet::new(),
+            },
+        ))
         .is_err()
     {
         return;
@@ -147,7 +191,14 @@ mod tests {
         let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (tx, rx) = sync_channel(1);
         let mut clients = Clients::default();
-        clients.insert(1, Client { tx, socket });
+        clients.insert(
+            1,
+            Client {
+                tx,
+                socket,
+                open_artifacts: HashSet::new(),
+            },
+        );
         let event = ServerEvent::Notice {
             thread_id: None,
             text: "hi".into(),

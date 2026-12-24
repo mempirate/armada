@@ -298,6 +298,7 @@ mod tests {
             duration_ms: None,
             output: None,
             approval: None,
+            artifact_id: None,
         })))
     }
 

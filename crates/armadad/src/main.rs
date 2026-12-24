@@ -12,14 +12,23 @@ fn main() {
         }
     }
 
-    // An agent's harness started it for the tools that reach the other threads.
+    // An agent's harness started it for the tools that reach the other threads or artifacts.
     let mut arguments = std::env::args().skip(1);
     if arguments.next().as_deref() == Some("mcp") {
-        let Some(thread) = arguments.next() else {
-            eprintln!("usage: armadad mcp <thread id>");
+        let Some(first) = arguments.next() else {
+            eprintln!("usage: armadad mcp [artifacts] <thread id>");
             std::process::exit(2);
         };
-        if let Err(err) = armadad::serve_thread_tools(&thread) {
+        let result = if first == "artifacts" {
+            let Some(thread) = arguments.next() else {
+                eprintln!("usage: armadad mcp artifacts <thread id>");
+                std::process::exit(2);
+            };
+            armadad::serve_artifact_tools(&thread)
+        } else {
+            armadad::serve_thread_tools(&first)
+        };
+        if let Err(err) = result {
             eprintln!("armadad mcp: {err}");
             std::process::exit(1);
         }

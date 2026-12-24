@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use armada_proto::{
     CallUse, ChatMessage, HarnessKind, MessagePart, MessageRole, ServerEvent, ToolKind, ToolPart,
-    ToolState,
+    ToolState, is_id,
 };
 use nanocode::agent::events::{
     AgentEvent, AgentEventData, AgentEventKind, AssistantMessage, ModelCallTiming, RunEvent,
@@ -16,6 +16,7 @@ use nanocode::durability::TranscriptItem;
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::artifact_tools;
 use crate::threads;
 
 /// How much tool output a part keeps: the tail, where results and errors usually are.
@@ -272,6 +273,15 @@ pub(crate) fn apply_event(
             tool.state = state;
             tool.duration_ms = duration_ms;
             tool.approval = None;
+            // `create_artifact` learns its artifact id from the completed tool result.
+            if tool.kind == ToolKind::Artifact
+                && tool.artifact_id.is_none()
+                && state == ToolState::Completed
+            {
+                tool.artifact_id = output
+                    .as_deref()
+                    .and_then(artifact_tools::created_artifact_id);
+            }
             // A message to a thread shows what it said, not that it was delivered.
             if tool.tool != threads::MESSAGE || state == ToolState::Failed {
                 tool.output = output.filter(|_| keep_output);
@@ -343,6 +353,14 @@ pub(crate) fn tool_part(call_id: String, tool: String, args: &Value) -> ToolPart
     let message = (tool == threads::MESSAGE)
         .then(|| args.get("message")?.as_str().map(str::to_owned))
         .flatten();
+    let artifact_id = (kind == ToolKind::Artifact)
+        .then(|| {
+            args.get("artifact_id")?
+                .as_str()
+                .filter(|id| is_id(id))
+                .map(str::to_owned)
+        })
+        .flatten();
     ToolPart {
         call_id,
         tool,
@@ -353,6 +371,7 @@ pub(crate) fn tool_part(call_id: String, tool: String, args: &Value) -> ToolPart
         duration_ms: None,
         output: message,
         approval: None,
+        artifact_id,
     }
 }
 
@@ -435,6 +454,31 @@ pub(crate) fn classify_tool(tool: &str, args: &Value) -> (ToolKind, String, Stri
         threads::LIST => (ToolKind::Thread, "Listed threads", "".into()),
         threads::READ => (ToolKind::Thread, "Read thread", arg(&["thread_id"]).into()),
         threads::MESSAGE => (ToolKind::Thread, "Messaged", arg(&["thread_id"]).into()),
+        artifact_tools::CREATE => (
+            ToolKind::Artifact,
+            "Created artifact",
+            arg(&["title"]).into(),
+        ),
+        artifact_tools::READ => (
+            ToolKind::Artifact,
+            "Read artifact",
+            arg(&["artifact_id", "path"]).into(),
+        ),
+        artifact_tools::UPDATE => (
+            ToolKind::Artifact,
+            "Updated artifact",
+            arg(&["title", "artifact_id"]).into(),
+        ),
+        artifact_tools::LIST => (
+            ToolKind::Artifact,
+            "Listed artifacts",
+            arg(&["scope"]).into(),
+        ),
+        artifact_tools::REPLY_COMMENT => (
+            ToolKind::Artifact,
+            "Replied to comment",
+            arg(&["artifact_id"]).into(),
+        ),
         _ => (ToolKind::Other, tool, short_args(args).into()),
     };
     (kind, title.to_owned(), one_line(&subject))
@@ -1149,6 +1193,7 @@ mod tests {
             duration_ms: None,
             output: None,
             approval: None,
+            artifact_id: None,
         }
     }
 
@@ -1586,5 +1631,48 @@ mod tests {
         assert!(
             matches!(&messages[4].parts[1], MessagePart::Error { message } if message == "Turn interrupted")
         );
+    }
+
+    #[test]
+    fn artifact_tool_calls_classify_and_backfill_artifact_id() {
+        let mut msg = ChatMessage::new(armada_proto::new_id(), MessageRole::Assistant, String::new());
+        let id = armada_proto::new_id();
+
+        // create_artifact learns its artifact_id from the completed ToolResult.
+        let create = tool_part(
+            "c1".into(),
+            artifact_tools::CREATE.into(),
+            &json!({"title": "Rollout plan", "content": "# Plan"}),
+        );
+        assert_eq!(create.kind, ToolKind::Artifact);
+        assert_eq!(create.title, "Created artifact");
+        assert_eq!(create.subject, "Rollout plan");
+        assert_eq!(create.artifact_id, None);
+        apply_event(&mut msg, "t1", TurnEvent::ToolCall(create));
+        apply_event(
+            &mut msg,
+            "t1",
+            TurnEvent::ToolResult {
+                call_id: "c1".into(),
+                state: ToolState::Completed,
+                duration_ms: Some(12),
+                output: Some(format!("Created artifact {id} \"Rollout plan\" (rev 1, global, 0/0 tasks).")),
+            },
+        );
+        let MessagePart::Tool(t0) = &msg.parts[0] else {
+            panic!("expected tool part");
+        };
+        assert_eq!(t0.artifact_id.as_deref(), Some(id.as_str()));
+        assert_eq!(t0.output, None);
+
+        // update_artifact populates artifact_id immediately from call arguments.
+        let update = tool_part(
+            "c2".into(),
+            artifact_tools::UPDATE.into(),
+            &json!({"artifact_id": id, "base_revision": 1, "content": "# Updated"}),
+        );
+        assert_eq!(update.kind, ToolKind::Artifact);
+        assert_eq!(update.artifact_id.as_deref(), Some(id.as_str()));
+        assert_eq!(update.subject, id);
     }
 }
