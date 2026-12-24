@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 
 pub mod artifacts;
@@ -342,6 +344,13 @@ pub struct ThreadRef {
 }
 
 impl ChatMessage {
+    /// Only show counts we can attribute to one thread. This also covers old snapshots
+    /// whose shared turns counted every edit in the checkout.
+    pub fn attributed_lines(&self) -> Option<LineChanges> {
+        let changes = self.changes.as_ref()?;
+        (!changes.shared && changes.lines != LineChanges::default()).then_some(changes.lines)
+    }
+
     /// The tool calls that wait for the user to allow or decline them.
     pub fn waiting(&self) -> impl Iterator<Item = &ToolPart> {
         self.parts.iter().filter_map(|part| match part {
@@ -744,11 +753,15 @@ impl ThreadSnapshot {
                 .is_some_and(|(seen, replied)| replied > seen)
     }
 
-    /// What the thread's turns changed, added up.
-    pub fn changes(&self) -> TurnChanges {
-        let mut all = TurnChanges::default();
-        for changes in self.messages.iter().filter_map(|m| m.changes) {
-            all += changes;
+    /// Sum the same line counts that appear under the thread's replies.
+    pub fn attributed_lines(&self) -> LineChanges {
+        let mut all = LineChanges::default();
+        for lines in self
+            .messages
+            .iter()
+            .filter_map(ChatMessage::attributed_lines)
+        {
+            all += lines;
         }
         all
     }
@@ -785,20 +798,25 @@ impl std::ops::AddAssign for LineChanges {
     }
 }
 
-/// The lines a turn changed, whoever changed them: the files before it and after.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// Net changes during a turn. Older daemons counted the whole checkout.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TurnChanges {
     #[serde(flatten)]
     pub lines: LineChanges,
     /// Another thread worked in the same workspace meanwhile: some may be its changes.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub shared: bool,
+    /// Repository-relative paths named by successful edits and present in the diff.
+    /// Absent on older counts. Evidence for a future rewind preview, never permission to restore.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub paths: BTreeSet<String>,
 }
 
-impl std::ops::AddAssign for TurnChanges {
-    fn add_assign(&mut self, more: Self) {
+impl std::ops::AddAssign<&TurnChanges> for TurnChanges {
+    fn add_assign(&mut self, more: &Self) {
         self.lines += more.lines;
         self.shared |= more.shared;
+        self.paths.extend(more.paths.iter().cloned());
     }
 }
 
@@ -1432,6 +1450,23 @@ pub enum ServerEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn older_turn_counts_keep_their_visibility_without_recorded_paths() {
+        let mut msg = ChatMessage::new("m".into(), MessageRole::Assistant, String::new());
+        let old = r#"{"added":4198,"removed":1678,"shared":true}"#;
+        msg.changes = Some(serde_json::from_str(old).unwrap());
+        assert!(msg.changes.as_ref().unwrap().paths.is_empty());
+        assert_eq!(msg.attributed_lines(), None);
+        msg.changes = Some(serde_json::from_str(r#"{"added":2,"removed":0}"#).unwrap());
+        assert_eq!(
+            msg.attributed_lines(),
+            Some(LineChanges {
+                added: 2,
+                removed: 0
+            })
+        );
+    }
 
     #[test]
     fn deltas_extend_matching_parts_and_tools_split_them() {

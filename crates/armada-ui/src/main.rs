@@ -2337,7 +2337,7 @@ fn sidebar_view(s: &AppState, cx: &Cx<AppState>, k: &Kit) -> El {
             preview = format!("{} · {preview}", workspace_name(&thread.workspace));
         }
         let git = s.workspace_git_label(&thread.workspace);
-        let changes = thread.changes();
+        let changes = thread.attributed_lines();
         let renaming = s.renaming.as_deref() == Some(thread.id.as_str());
         // Handlers capture only the id, so a reused row never goes stale.
         let build = || {
@@ -2474,8 +2474,8 @@ fn sidebar_view(s: &AppState, cx: &Cx<AppState>, k: &Kit) -> El {
                             .min_w(0.0),
                     )
             });
-            let changed = (changes.lines != LineChanges::default()).then(|| {
-                let changed = line_changes(changes.lines, k).key("changes");
+            let changed = (changes != LineChanges::default()).then(|| {
+                let changed = line_changes(changes, k).key("changes");
                 changed.a11y_hidden()
             });
             // Under the title, past the avatar.
@@ -5439,7 +5439,7 @@ mod tests {
         messages.push(reply);
         redraw(&mut rt);
         assert!(counts(&rt, "msg-again").is_empty());
-        let counted = |message_id: &str| ServerEvent::TurnCounted {
+        let counted = |message_id: &str, shared| ServerEvent::TurnCounted {
             thread_id: "thread-1".into(),
             message_id: message_id.into(),
             changes: armada_proto::TurnChanges {

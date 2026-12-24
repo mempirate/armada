@@ -565,6 +565,7 @@ pub(crate) fn finished_turn() -> ChatMessage {
                 removed: 3,
             },
             shared: false,
+            paths: ["README.md".into()].into(),
         }),
         ..assistant("msg-2", parts, false, Some(48_200))
     }

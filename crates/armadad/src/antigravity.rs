@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use crate::acp::{self, Acp, AcpError, Incoming};
 use crate::agents::{Forked, ONLY_READ, Point, SteerCommand, TaskUpdate, compact_note};
 use crate::mcp::{self, ThreadServer, armada_tool};
-use crate::parts::{TurnEvent, one_line, tool_part, truncate_output};
+use crate::parts::{TurnEvent, edit_paths, one_line, tool_part, truncate_output};
 
 /// How long opening a session may take: about a second, unless `agy` hangs.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(60);
@@ -290,7 +290,7 @@ impl AntigravityTurn {
                     send(TaskUpdate::Event(TurnEvent::Steered(id)));
                 }
                 if let Some(event) = feed.event(&update) {
-                    let called = matches!(event, TurnEvent::ToolCall(_));
+                    let called = matches!(event, TurnEvent::ToolCall(..));
                     send(TaskUpdate::Event(event));
                     // A call that can't be made comes with its failure.
                     if called && let Some(result) = feed.tool_result(&update) {
@@ -549,7 +549,9 @@ impl Feed {
             "tool_call" => {
                 let call = str_at(update, "/toolCallId").to_owned();
                 self.started.insert(call.clone(), Instant::now());
-                TurnEvent::ToolCall(tool_call(call, update))
+                let part = tool_call(call, update);
+                let paths = targets(&part, update);
+                TurnEvent::ToolCall(part, paths)
             }
             "tool_call_update" => return self.tool_result(update),
             _ => return None,
@@ -597,8 +599,9 @@ impl Feed {
         let mut part = tool_call(call_id.clone(), call);
         part.state = ToolState::Waiting;
         part.approval = approval(part.kind, call);
+        let paths = targets(&part, call);
         self.asked.insert(call_id, (id, request));
-        TurnEvent::Asked(part)
+        TurnEvent::Asked(part, paths)
     }
 
     /// The answer that allows, or declines, call `call_id`, and the id of the request it's
@@ -696,6 +699,27 @@ fn plain(text: &str) -> String {
         }
     }
     shown
+}
+
+/// ACP can supply paths in locations or diff blocks even when the tool is unfamiliar.
+fn targets(part: &armada_proto::ToolPart, call: &Value) -> Vec<String> {
+    if part.kind != ToolKind::Edit {
+        return Vec::new();
+    }
+    let args = call.get("args").unwrap_or(&call["rawInput"]);
+    let mut paths = edit_paths(part, args);
+    for location in call["locations"].as_array().into_iter().flatten().chain(
+        call["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|item| item["type"] == "diff"),
+    ) {
+        if let Some(path) = location["path"].as_str().filter(|s| !s.is_empty()) {
+            paths.push(path.to_owned());
+        }
+    }
+    paths
 }
 
 /// Tool call `call_id` as it starts. `agy` sends its own tool names and arguments beside
@@ -905,7 +929,7 @@ mod tests {
                 // Only one that waited for the user's approval can be.
                 TaskUpdate::SteerWithdrawn { id, withdrawn } => assert_eq!(withdrawn, id == "s2"),
                 TaskUpdate::Event(event) => {
-                    if matches!(event, TurnEvent::ToolCall(_)) {
+                    if matches!(event, TurnEvent::ToolCall(..)) {
                         let mut first = first_call.borrow_mut();
                         match first.take() {
                             Some((cancel, Then::Stop)) => cancel.send(()).unwrap(),
@@ -917,7 +941,7 @@ mod tests {
                             go => *first = go,
                         }
                     }
-                    if let TurnEvent::Asked(call) = &event {
+                    if let TurnEvent::Asked(call, _) = &event {
                         ran.asked.push(call.clone());
                         let mut first = first_call.borrow_mut();
                         match first.take() {
@@ -1448,6 +1472,26 @@ mod tests {
     }
 
     #[test]
+    fn acp_edits_use_structured_paths_and_wait_for_completion() {
+        let mut feed = Feed::default();
+        let mut edits = crate::parts::Edits::default();
+        let call = json!({
+            "sessionUpdate": "tool_call", "toolCallId": "c", "name": "rename",
+            "kind": "move", "locations": [{"path": "/work/old"}, {"path": "/work/new"}],
+            "content": [{"type":"diff","path":"/work/old"}],
+        });
+        edits.observe(None, &feed.event(&call).unwrap());
+        assert!(edits.completed.is_empty());
+        let result =
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": "c", "status": "completed"});
+        edits.observe(None, &feed.event(&result).unwrap());
+        assert_eq!(
+            edits.completed,
+            ["/work/old".into(), "/work/new".into()].into()
+        );
+    }
+
+    #[test]
     fn subagents_and_failed_commands_show_as_such() {
         let mut feed = Feed::default();
         let call = json!({
@@ -1455,7 +1499,7 @@ mod tests {
             "kind": "other", "title": "Run invoke_subagent",
             "args": {"Prompt": "Read README.md", "Role": "Port Reader", "TypeName": "research"},
         });
-        let Some(TurnEvent::ToolCall(part)) = feed.event(&call) else {
+        let Some(TurnEvent::ToolCall(part, _)) = feed.event(&call) else {
             panic!("no tool call");
         };
         assert_eq!(
@@ -1467,7 +1511,7 @@ mod tests {
             "sessionUpdate": "tool_call", "toolCallId": "b", "name": "scan", "kind": "search",
             "title": "Run scan", "args": {"Pattern": "x", "toolSummary": "Find the port"},
         });
-        let Some(TurnEvent::ToolCall(part)) = feed.event(&call) else {
+        let Some(TurnEvent::ToolCall(part, _)) = feed.event(&call) else {
             panic!("no tool call");
         };
         assert_eq!(

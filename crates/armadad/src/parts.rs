@@ -1,7 +1,7 @@
 //! Turns Nanocode agent events into the structured parts of an assistant message.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use armada_proto::{
     CallUse, ChatMessage, HarnessKind, MessagePart, MessageRole, ServerEvent, ToolKind, ToolPart,
@@ -35,9 +35,10 @@ pub(crate) enum TurnEvent {
         /// It starts a thought of its own, rather than going on with the one before.
         new: bool,
     },
-    ToolCall(ToolPart),
+    /// Full edit targets travel separately from the truncated, human-readable subject.
+    ToolCall(ToolPart, Vec<String>),
     /// This call, which may be new, waits for the user's approval.
-    Asked(ToolPart),
+    Asked(ToolPart, Vec<String>),
     ToolResult {
         call_id: String,
         state: ToolState,
@@ -58,6 +59,35 @@ pub(crate) enum TurnEvent {
     Steered(String),
     /// Work in the background finished, and the agent was told of it here.
     Background(Vec<String>),
+}
+
+/// One turn's edit calls, including any subagent calls observed during that turn.
+/// A tool may ask for permission before it runs. Only a successful result confirms it.
+#[derive(Default)]
+pub(crate) struct Edits {
+    pending: HashMap<(Option<u64>, String), Vec<String>>,
+    pub(crate) completed: HashSet<String>,
+}
+
+impl Edits {
+    pub(crate) fn observe(&mut self, agent: Option<u64>, event: &TurnEvent) {
+        match event {
+            TurnEvent::ToolCall(tool, paths) | TurnEvent::Asked(tool, paths)
+                if !paths.is_empty() =>
+            {
+                self.pending
+                    .insert((agent, tool.call_id.clone()), paths.clone());
+            }
+            TurnEvent::ToolResult { call_id, state, .. } if !self.pending.is_empty() => {
+                if let Some(paths) = self.pending.remove(&(agent, call_id.clone()))
+                    && *state == ToolState::Completed
+                {
+                    self.completed.extend(paths);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// How long a model call took, and how long until its first token.
@@ -164,11 +194,9 @@ pub(crate) fn decode_event(
         AgentEventKind::ToolCall => {
             let call = event.decode_payload::<ToolCall>().ok()?;
             let args = call.decode_arguments().unwrap_or(Value::Null);
-            Some(TurnEvent::ToolCall(tool_part(
-                call.call_id,
-                call.tool,
-                &args,
-            )))
+            let part = tool_part(call.call_id, call.tool, &args);
+            let paths = edit_paths(&part, &args);
+            Some(TurnEvent::ToolCall(part, paths))
         }
         AgentEventKind::ToolResult => {
             let result = event.decode_payload::<ToolResultPayload>().ok()?;
@@ -253,11 +281,11 @@ pub(crate) fn apply_event(
                 text,
             });
         }
-        TurnEvent::ToolCall(part) => {
+        TurnEvent::ToolCall(part, _) => {
             msg.parts.push(MessagePart::Tool(part));
             msg.parts.len() - 1
         }
-        TurnEvent::Asked(asked) => match tool_mut(msg, &asked.call_id) {
+        TurnEvent::Asked(asked, _) => match tool_mut(msg, &asked.call_id) {
             Some((index, tool)) => {
                 tool.state = asked.state;
                 tool.approval = asked.approval;
@@ -402,8 +430,8 @@ pub(crate) fn classify_tool(tool: &str, args: &Value) -> (ToolKind, String, Stri
         "Write" | "write" | "write_file" => (ToolKind::Edit, "Write", path()),
         // Freeform calls carry the patch as the whole input.
         "apply_patch" => {
-            let patch = args.as_str().unwrap_or_else(|| arg(&["input"]));
-            (ToolKind::Edit, "Edit", patch_files(patch).into())
+            let files = patch_files(args).collect::<Vec<_>>().join(", ");
+            (ToolKind::Edit, "Edit", files.into())
         }
         "Bash" | "bash" | "Monitor" | "exec_command" | "run_command" => (
             ToolKind::Shell,
@@ -498,18 +526,41 @@ fn non_empty(text: &str) -> Option<&str> {
     Some(text).filter(|text| !text.is_empty())
 }
 
-/// The files an `apply_patch` patch touches.
-fn patch_files(patch: &str) -> String {
-    let files: Vec<_> = patch
+/// Only take structured edit targets. A shell command or a display label isn't evidence
+/// that any particular file was written.
+pub(crate) fn edit_paths(part: &ToolPart, args: &Value) -> Vec<String> {
+    if part.kind != ToolKind::Edit {
+        return Vec::new();
+    }
+    if part.tool == "apply_patch" {
+        return patch_files(args).map(str::to_owned).collect();
+    }
+    ["file_path", "path", "Path"]
+        .iter()
+        .find_map(|key| args.get(key)?.as_str().and_then(non_empty))
+        .map(str::to_owned)
+        .into_iter()
+        .collect()
+}
+
+/// A move changes both the source and destination paths.
+fn patch_files(args: &Value) -> impl Iterator<Item = &str> {
+    let patch = args.as_str().or_else(|| args.get("input")?.as_str());
+    patch
+        .unwrap_or_default()
         .lines()
         .filter_map(|line| {
-            ["*** Update File: ", "*** Add File: ", "*** Delete File: "]
-                .iter()
-                .find_map(|marker| line.strip_prefix(marker))
+            [
+                "*** Update File: ",
+                "*** Add File: ",
+                "*** Delete File: ",
+                "*** Move to: ",
+            ]
+            .iter()
+            .find_map(|marker| line.strip_prefix(marker))
         })
         .map(str::trim)
-        .collect();
-    files.join(", ")
+        .filter(|path| !path.is_empty())
 }
 
 /// Up to three short scalar arguments, or the first line of a freeform input.
@@ -710,7 +761,10 @@ pub(crate) fn replay_steered(
                     name,
                     arguments,
                     ..
-                } => TurnEvent::ToolCall(tool_part(call_id, name, &stored_arguments(arguments))),
+                } => TurnEvent::ToolCall(
+                    tool_part(call_id, name, &stored_arguments(arguments)),
+                    vec![],
+                ),
                 TranscriptItem::ToolResult {
                     call_id,
                     output,
@@ -1142,6 +1196,56 @@ mod tests {
             "payload": payload,
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn edits_require_a_successful_result_from_the_same_agent() {
+        let call = |tool: &str, arguments: Value| {
+            let payload = json!({
+                "model_call_index": 0, "call_id": "c", "tool": tool, "arguments": arguments
+            });
+            decode_event(&event(1, "tool.call", payload), &mut HashSet::new()).unwrap()
+        };
+        let finish = |state| TurnEvent::ToolResult {
+            call_id: "c".into(),
+            state,
+            duration_ms: None,
+            output: None,
+        };
+        let mut edits = Edits::default();
+        for state in [ToolState::Failed, ToolState::Stopped, ToolState::Declined] {
+            edits.observe(None, &call("Edit", json!({"file_path": "blocked"})));
+            edits.observe(None, &finish(state));
+        }
+        for tool in ["Read", "exec_command"] {
+            edits.observe(None, &call(tool, json!({"path":"f","cmd":"cat f"})));
+            edits.observe(None, &finish(ToolState::Completed));
+        }
+        assert!(edits.completed.is_empty());
+
+        let long = "x".repeat(SUBJECT_LIMIT + 10);
+        let patch = format!(
+            "*** Begin Patch\n*** Update File: {long}\n*** Move to: new, name\n@@\n-a\n+b\n\
+             *** Add File: more\n+hello\n*** Delete File: old\n*** End Patch"
+        );
+        edits.observe(None, &call("apply_patch", json!(patch)));
+        edits.observe(Some(1), &call("Write", json!({"file_path": "child"})));
+        edits.observe(Some(2), &finish(ToolState::Completed));
+        assert!(edits.completed.is_empty());
+        edits.observe(Some(1), &finish(ToolState::Completed));
+        assert_eq!(edits.completed, ["child".to_owned()].into());
+        edits.observe(None, &finish(ToolState::Completed));
+        assert_eq!(
+            edits.completed,
+            [
+                long,
+                "new, name".into(),
+                "more".into(),
+                "old".into(),
+                "child".into()
+            ]
+            .into()
+        );
     }
 
     #[test]
@@ -1661,7 +1765,7 @@ mod tests {
         assert_eq!(create.title, "Created artifact");
         assert_eq!(create.subject, "Rollout plan");
         assert_eq!(create.artifact_id, None);
-        apply_event(&mut msg, "t1", TurnEvent::ToolCall(create));
+        apply_event(&mut msg, "t1", TurnEvent::ToolCall(create, vec![]));
         apply_event(
             &mut msg,
             "t1",

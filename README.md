@@ -37,6 +37,13 @@ flowchart TD
 | `armadad` | Runs the agents, and keeps threads and sessions in `$ARMADA_HOME` (default `~/.armada`) |
 | `armada-ui` | Shows what `armadad` sends and passes on what you do; it stores no threads itself |
 
+### Line counts
+
+Each reply shows the net line changes in files that the agent or its subagents edited
+successfully. The sidebar adds up the visible counts. Armada hides counts for turns that
+overlap another thread in the same workspace. Files changed only by shell commands or
+external editors still appear among the unstaged changes in the branch header.
+
 ## Running it
 
 ```sh

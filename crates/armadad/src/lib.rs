@@ -13,11 +13,11 @@ use std::time::{Duration, Instant};
 use antigravity::{AntigravityCompact, AntigravityFork, AntigravityTurn, Conversation, Setup};
 use armada_proto::{
     ArtifactSnapshot, ArtifactStorage, Attachment, ChatMessage, ClientRequest, CommentAuthor,
-    EffortLevel, HarnessKind, ImageSource, LineChanges, MAX_MARKDOWN_FILE_BYTES,
-    MAX_SHOWN_IMAGE_BYTES, MessagePart, MessageRole, ModelEntry, QueuedPrompt, ServerEvent,
-    SkillSummary, ThreadRef, ThreadSnapshot, ThreadStatus, ToolKind, ToolState, TurnChanges,
-    TurnSpeed, Unstaged, UsageLimits, WorkspaceSummary, b64, image_mime, is_id, is_markdown_path,
-    new_id, normalize_title, prompt_title, unix_now, workspace_name,
+    EffortLevel, HarnessKind, ImageSource, MAX_MARKDOWN_FILE_BYTES, MAX_SHOWN_IMAGE_BYTES,
+    MessagePart, MessageRole, ModelEntry, QueuedPrompt, ServerEvent, SkillSummary, ThreadRef,
+    ThreadSnapshot, ThreadStatus, ToolKind, ToolState, TurnChanges, TurnSpeed, Unstaged,
+    UsageLimits, WorkspaceSummary, b64, image_mime, is_id, is_markdown_path, new_id,
+    normalize_title, prompt_title, unix_now, workspace_name,
 };
 use artifacts::{ArtifactStore, UpdateError};
 use attachments::AttachmentStore;
@@ -406,7 +406,7 @@ impl ThreadRecord {
         let mut all: BTreeMap<_, TurnChanges> = BTreeMap::new();
         for message in &self.snapshot.messages {
             prompts += usize::from(message.role == MessageRole::User);
-            if let Some(changes) = message.changes {
+            if let Some(changes) = &message.changes {
                 *all.entry(prompts).or_default() += changes;
             }
         }
@@ -429,6 +429,19 @@ impl ThreadRecord {
 
     fn workspace(&self) -> PathBuf {
         PathBuf::from(&self.snapshot.workspace)
+    }
+
+    fn edits(&mut self) -> Option<&mut parts::Edits> {
+        Some(&mut self.task.as_mut()?.counter.as_mut()?.edits)
+    }
+
+    fn record_artifact_write(&mut self, snapshot: &ArtifactSnapshot) {
+        if let ArtifactStorage::Repo { path } = &snapshot.summary.storage
+            && snapshot.summary.workspace == self.snapshot.workspace
+            && let Some(edits) = self.edits()
+        {
+            edits.completed.insert(path.clone());
+        }
     }
 
     fn plan(&self) -> AgentPlan {
@@ -2558,6 +2571,9 @@ impl DaemonState {
                     storage,
                     attach_existing,
                 )?;
+                if !attach_existing {
+                    self.threads[caller_idx].record_artifact_write(&snapshot);
+                }
                 self.publish_artifact(&snapshot);
                 self.threads[caller_idx]
                     .seen_artifacts
@@ -2643,6 +2659,7 @@ impl DaemonState {
                     next_content,
                 ) {
                     Ok(snapshot) => {
+                        self.threads[caller_idx].record_artifact_write(&snapshot);
                         self.publish_artifact(&snapshot);
                         self.threads[caller_idx]
                             .seen_artifacts
@@ -3651,6 +3668,9 @@ impl DaemonState {
         let Some(thread) = thread else {
             return;
         };
+        if let Some(edits) = thread.edits() {
+            report.observe_edits(edits);
+        }
         let Some(changed) = subagents::apply(&mut thread.snapshot.subagents, report) else {
             return;
         };
@@ -3750,9 +3770,8 @@ impl DaemonState {
         let thread_id = self.threads[idx].snapshot.id.clone();
         let inbox = self.inbox.clone();
         std::thread::spawn(move || {
-            let lines = counter.finish();
-            if let Some(lines) = lines.filter(|lines| *lines != LineChanges::default()) {
-                let changes = TurnChanges { lines, shared };
+            if let Some(mut changes) = counter.finish() {
+                changes.shared = shared;
                 let _ = inbox.send(Inbox::Counted {
                     thread_id,
                     message_id,
@@ -3771,7 +3790,7 @@ impl DaemonState {
         let Some(message) = messages.iter_mut().find(|m| m.id == message_id) else {
             return; // rolled back meanwhile
         };
-        message.changes = Some(changes);
+        message.changes = Some(changes.clone());
         self.save_thread(idx);
         self.clients.broadcast(&ServerEvent::TurnCounted {
             thread_id,
@@ -3907,17 +3926,20 @@ impl DaemonState {
                     self.scanned = Instant::now();
                     self.rescan_workspace(self.threads[idx].workspace());
                 }
-                if let TurnEvent::ToolCall(tool) = event {
+                if let Some(edits) = self.threads[idx].edits() {
+                    edits.observe(None, &event);
+                }
+                if let TurnEvent::ToolCall(tool, paths) = event {
                     let mut part = MessagePart::Tool(tool);
                     self.name_thread(&self.threads[idx].snapshot.workspace, &mut part);
                     let MessagePart::Tool(tool) = part else {
                         return;
                     };
-                    event = TurnEvent::ToolCall(tool);
+                    event = TurnEvent::ToolCall(tool, paths);
                 }
                 if matches!(
                     event,
-                    TurnEvent::Text(_) | TurnEvent::Reasoning { .. } | TurnEvent::ToolCall(_)
+                    TurnEvent::Text(_) | TurnEvent::Reasoning { .. } | TurnEvent::ToolCall(..)
                 ) && let Some(timed) = self.threads[idx].time_first()
                 {
                     self.clients.broadcast(&timed);
@@ -4400,7 +4422,7 @@ fn show_changes(messages: &mut [ChatMessage], changes: Option<&BTreeMap<usize, T
         match message.role {
             MessageRole::User => prompts -= 1,
             MessageRole::Assistant if shown.insert(prompts) => {
-                message.changes = changes.get(&prompts).copied();
+                message.changes = changes.get(&prompts).cloned();
             }
             _ => {}
         }
@@ -5472,6 +5494,34 @@ mod tests {
     }
 
     #[test]
+    fn a_completed_edit_counts_even_when_a_notice_split_the_reply() {
+        let mut state = daemon(Registry::default(), Vec::new());
+        let _steers = running(&mut state, "Editing");
+        let thread = &mut state.threads[0];
+        thread.task.as_mut().unwrap().counter = Some(git::Counter::start(thread.workspace()));
+        let args = serde_json::json!({"file_path": "README.md"});
+        let tool = parts::tool_part("edit".into(), "Edit".into(), &args);
+        let paths = parts::edit_paths(&tool, &args);
+        state.handle_task_update(7, TaskUpdate::Event(TurnEvent::ToolCall(tool, paths)));
+        state.handle_task_update(
+            7,
+            TaskUpdate::Event(TurnEvent::Background(vec!["News".into()])),
+        );
+        assert!(state.threads[0].edits().unwrap().completed.is_empty());
+        let result = TurnEvent::ToolResult {
+            call_id: "edit".into(),
+            state: ToolState::Completed,
+            duration_ms: None,
+            output: None,
+        };
+        state.handle_task_update(7, TaskUpdate::Event(result));
+        assert_eq!(
+            state.threads[0].edits().unwrap().completed,
+            ["README.md".into()].into()
+        );
+    }
+
+    #[test]
     fn what_turns_changed_is_shown_and_survives_a_restart() {
         let mut state = daemon(Registry::default(), Vec::new());
         let events = clients::test_client(&mut state.clients, 1);
@@ -5488,9 +5538,11 @@ mod tests {
         state.threads[0].sessions = vec![id.clone()];
         state.threads[0].snapshot.messages = history().into();
         while events.try_recv().is_ok() {}
+        use armada_proto::LineChanges;
         let changes = |added, shared| TurnChanges {
             lines: LineChanges { added, removed: 1 },
             shared,
+            paths: [format!("file-{added}")].into(),
         };
         for (at, changes) in [(1, changes(5, false)), (7, changes(2, true))] {
             state.handle(Inbox::Counted {
@@ -5503,14 +5555,11 @@ mod tests {
         assert!(
             matches!(event, ServerEvent::TurnCounted { changes: c, .. } if c == changes(5, false))
         );
-        let total = TurnChanges {
-            lines: LineChanges {
-                added: 7,
-                removed: 2,
-            },
-            shared: true,
+        let total = LineChanges {
+            added: 5,
+            removed: 1,
         };
-        assert_eq!(state.threads[0].snapshot.changes(), total);
+        assert_eq!(state.threads[0].snapshot.attributed_lines(), total);
 
         let claude = model_selection(HarnessKind::Claude, "claude-opus-5-5").unwrap();
         let listed = vec![stored(&id, claude, 1_000_000)];
@@ -5519,7 +5568,8 @@ mod tests {
         restarted.save_thread(0);
         restarted.show_history(&id, Ok(history().into()), BTreeMap::new());
         let messages = &restarted.threads[0].snapshot.messages;
-        let shown: Vec<_> = messages.iter().map(|m| m.changes).collect();
+        assert_eq!(restarted.threads[0].snapshot.attributed_lines(), total);
+        let shown: Vec<_> = messages.iter().map(|m| m.changes.clone()).collect();
         assert_eq!(shown[1], Some(changes(5, false)));
         assert_eq!(shown[7], Some(changes(2, true)));
         assert_eq!(shown.iter().flatten().count(), 2);
@@ -5788,7 +5838,7 @@ mod tests {
         let mut call = parts::tool_part(id.into(), "run_command".into(), &args);
         call.state = ToolState::Waiting;
         call.approval = Some("ls".into());
-        state.handle_task_update(7, TaskUpdate::Event(TurnEvent::Asked(call)));
+        state.handle_task_update(7, TaskUpdate::Event(TurnEvent::Asked(call, vec![])));
     }
 
     #[test]
@@ -6249,7 +6299,7 @@ mod tests {
         };
         state.handle(Inbox::Task(
             7,
-            TaskUpdate::Event(TurnEvent::ToolCall(sleep)),
+            TaskUpdate::Event(TurnEvent::ToolCall(sleep, vec![])),
         ));
         prompt(&mut state, &id, "next");
 

@@ -39,7 +39,7 @@ pub(crate) fn fingerprint(msg: &ChatMessage) -> u64 {
         msg.duration_ms,
         msg.speed,
         msg.interrupted,
-        msg.changes,
+        msg.attributed_lines(),
     )
         .hash(&mut h);
     for part in &msg.parts {
@@ -980,19 +980,14 @@ fn footer(msg: &ChatMessage, model: &str, k: &Kit) -> El {
                 .build(k)
         }))
         .child(with_detail(&meta, msg.speed, msg.duration_ms, k).truncate())
-        .children(msg.changes.map(|changes| {
-            let whose = if changes.shared {
-                "Lines changed during this turn, by other threads in this workspace too"
-            } else {
-                "Lines changed during this turn"
-            };
+        .children(msg.attributed_lines().map(|lines| {
             row()
                 .key("changes")
                 .gap(6.0)
                 .center_y()
-                .help(whose)
+                .help("Lines changed during this turn")
                 .child(faint("·", k))
-                .child(crate::line_changes(changes.lines, k))
+                .child(crate::line_changes(lines, k))
         }))
 }
 

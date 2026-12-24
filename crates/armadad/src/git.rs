@@ -1,13 +1,16 @@
 //! What git says about a workspace, asked of the `git` command. Everything here blocks, so it
 //! runs off the main loop.
 
+use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use armada_proto::{Branch, BranchUpstream, FileChange, LineChanges, MAX_LISTED_CHANGES, Unstaged};
+use armada_proto::{
+    Branch, BranchUpstream, FileChange, LineChanges, MAX_LISTED_CHANGES, TurnChanges, Unstaged,
+};
 
 /// `git` in `workspace`, whatever repository armadad itself was started in. It takes no locks
 /// just to look, which could get in the way of an agent's own git commands.
@@ -344,6 +347,7 @@ const SNAPSHOT_MAX: Duration = Duration::from_secs(5);
 /// commit in the turn makes no difference.
 struct Snapshot {
     workspace: PathBuf,
+    root: PathBuf,
     dir: PathBuf,
     /// The repository's objects, which the tree builds on.
     objects: String,
@@ -361,6 +365,7 @@ impl Snapshot {
         let index = path(&["--git-path", "index"])?;
         let mut snapshot = Self {
             workspace: workspace.to_owned(),
+            root: path(&["--show-toplevel"])?.into(),
             dir: std::env::temp_dir().join(format!("armada-turn-{}", armada_proto::new_id())),
             objects: path(&["--git-path", "objects"])?,
             branch: crate::discover_git_info(workspace).1,
@@ -423,20 +428,45 @@ impl Snapshot {
         )
     }
 
-    /// The lines changed since, unless the turn switched to another branch, whose files differ
-    /// for reasons of their own.
-    fn changes(&self) -> Option<LineChanges> {
+    /// Resolve tool arguments relative to the workspace. Git reports names relative to the
+    /// checkout, which may be an ancestor. Deleted files need not exist any more.
+    fn relative_path(&self, path: &str) -> Option<PathBuf> {
+        let absolute = self.workspace.join(path);
+        let mut relative = PathBuf::new();
+        for component in absolute.strip_prefix(&self.root).ok()?.components() {
+            match component {
+                std::path::Component::Normal(name) => relative.push(name),
+                std::path::Component::ParentDir if relative.pop() => {}
+                _ => return None,
+            }
+        }
+        Some(relative)
+    }
+
+    /// Intersect successful edits with actual changes. Neither an edit request alone nor
+    /// an unrelated change during the turn is enough to count a file.
+    fn changes(&self, edited: &HashSet<String>) -> Option<TurnChanges> {
+        let targets: HashSet<_> = edited
+            .iter()
+            .filter_map(|path| self.relative_path(path))
+            .collect();
+        if targets.is_empty() {
+            return None;
+        }
         if crate::discover_git_info(&self.workspace).1 != self.branch {
             return None;
         }
         let now = self.write_tree()?;
         let diff = ["diff-tree", "-r", "--numstat", "--no-renames", "-z"];
         let changed = run(self.git().args(diff).args([&self.tree, &now])).ok()?;
-        let mut lines = LineChanges::default();
+        let mut changes = TurnChanges::default();
         for file in numstat(&changed) {
-            lines += file.lines;
+            if targets.contains(Path::new(&file.path)) {
+                changes.lines += file.lines;
+                changes.paths.insert(file.path);
+            }
         }
-        Some(lines)
+        (!changes.paths.is_empty()).then_some(changes)
     }
 }
 
@@ -450,7 +480,10 @@ impl Drop for Snapshot {
 ///
 /// The first look at the files runs beside the turn, which takes longer than that to get to
 /// its first tool call.
-pub(crate) struct Counter(mpsc::Receiver<Option<Snapshot>>);
+pub(crate) struct Counter {
+    before: mpsc::Receiver<Option<Snapshot>>,
+    pub(crate) edits: crate::parts::Edits,
+}
 
 impl Counter {
     pub(crate) fn start(workspace: PathBuf) -> Self {
@@ -458,12 +491,15 @@ impl Counter {
         std::thread::spawn(move || {
             let _ = send.send(Snapshot::take(&workspace));
         });
-        Self(before)
+        Self {
+            before,
+            edits: Default::default(),
+        }
     }
 
     /// The lines changed since the start: `None` outside a repository, or when it can't tell.
-    pub(crate) fn finish(self) -> Option<LineChanges> {
-        self.0.recv().ok()??.changes()
+    pub(crate) fn finish(self) -> Option<TurnChanges> {
+        self.before.recv().ok()??.changes(&self.edits.completed)
     }
 }
 
@@ -531,7 +567,24 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_turn_counts_what_it_changed_however_it_did() {
+    fn both_ends_of_a_move_survive_even_if_the_source_is_gone() {
+        let repo = Repo::new();
+        let before = Snapshot::take(&repo.0).unwrap();
+        std::fs::rename(repo.0.join("f"), repo.0.join("sub/a, b")).unwrap();
+        let edited = ["f".into(), "sub/a, b".into()].into();
+        let changes = before.changes(&edited).unwrap();
+        assert_eq!(changes.paths, ["f".into(), "sub/a, b".into()].into());
+        assert_eq!(
+            changes.lines,
+            LineChanges {
+                added: 3,
+                removed: 3
+            }
+        );
+    }
+
+    #[test]
+    fn a_turn_counts_only_edited_paths_that_actually_changed() {
         let repo = Repo::new();
         // Changes from before the turn aren't its own.
         repo.write("f", "a\nb\nc\nmine\n");
@@ -539,15 +592,27 @@ pub(crate) mod tests {
         let index = std::fs::read(repo.0.join(".git/index")).unwrap();
         let objects = repo.git(&["count-objects"]);
         let before = Snapshot::take(&repo.0.join("sub")).unwrap();
-        assert_eq!(before.changes(), Some(LineChanges::default()));
+        let edited = HashSet::from([
+            "../f".to_owned(),
+            "./new".to_owned(),
+            repo.0.join("sub/new").display().to_string(),
+            "../draft".to_owned(),
+            "../noise.log".to_owned(),
+            "/elsewhere/unrelated".to_owned(),
+        ]);
+        assert_eq!(before.changes(&edited), None);
         repo.write("f", "a\nB\nc\nmine\n");
         repo.write("sub/new", "x\ny\n");
         repo.write("noise.log", "x\n");
+        repo.write("unrelated", "someone else's work\n");
+        assert_eq!(before.changes(&HashSet::new()), None);
         let lines = LineChanges {
             added: 3,
             removed: 1,
         };
-        assert_eq!(before.changes(), Some(lines));
+        let changes = before.changes(&edited).unwrap();
+        assert_eq!(changes.lines, lines);
+        assert_eq!(changes.paths, ["f".into(), "sub/new".into()].into());
         assert_eq!(std::fs::read(repo.0.join(".git/index")).unwrap(), index);
         assert_eq!(
             repo.git(&["count-objects"]),
@@ -556,9 +621,13 @@ pub(crate) mod tests {
         );
 
         repo.commit();
-        assert_eq!(before.changes(), Some(lines), "committing changes no files");
+        assert_eq!(
+            before.changes(&edited),
+            Some(changes),
+            "committing changes no files"
+        );
         repo.git(&["switch", "-q", "-c", "other"]);
-        assert_eq!(before.changes(), None, "another branch's files");
+        assert_eq!(before.changes(&edited), None, "another branch's files");
         let dir = before.dir.clone();
         drop(before);
         assert!(!dir.exists());

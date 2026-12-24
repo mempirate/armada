@@ -31,6 +31,15 @@ pub(crate) struct Report {
     news: News,
 }
 
+impl Report {
+    /// Track edits before the bounded list of visible steps drops older calls.
+    pub(crate) fn observe_edits(&self, edits: &mut crate::parts::Edits) {
+        if let News::Step(event) = &self.news {
+            edits.observe(Some(self.number), event);
+        }
+    }
+}
+
 #[derive(Debug)]
 enum News {
     /// It was started, or given another task.
@@ -223,8 +232,8 @@ fn set_state(subagent: &mut Subagent, state: SubagentState, answer: Option<Strin
 
 fn add_step(subagent: &mut Subagent, event: TurnEvent) -> bool {
     let step = match event {
-        TurnEvent::ToolCall(tool) if tool.tool == SUBMIT_TOOL => return false,
-        TurnEvent::ToolCall(tool) => {
+        TurnEvent::ToolCall(tool, _) if tool.tool == SUBMIT_TOOL => return false,
+        TurnEvent::ToolCall(tool, _) => {
             subagent.tool_calls += 1;
             MessagePart::Tool(tool)
         }
@@ -288,18 +297,21 @@ mod tests {
     }
 
     fn call(tool: &str, id: &str) -> Report {
-        report(News::Step(TurnEvent::ToolCall(ToolPart {
-            call_id: id.into(),
-            tool: tool.into(),
-            kind: ToolKind::Shell,
-            title: "Shell".into(),
-            subject: "ls".into(),
-            state: ToolState::Running,
-            duration_ms: None,
-            output: None,
-            approval: None,
-            artifact_id: None,
-        })))
+        report(News::Step(TurnEvent::ToolCall(
+            ToolPart {
+                call_id: id.into(),
+                tool: tool.into(),
+                kind: ToolKind::Shell,
+                title: "Shell".into(),
+                subject: "ls".into(),
+                state: ToolState::Running,
+                duration_ms: None,
+                output: None,
+                approval: None,
+                artifact_id: None,
+            },
+            vec![],
+        )))
     }
 
     #[test]
