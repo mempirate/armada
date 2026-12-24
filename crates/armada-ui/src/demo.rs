@@ -1509,3 +1509,78 @@ flowchart TD
 
     s.open_artifact(&art_id);
 }
+
+/// The `math` scene: side-by-side transcript reply and Markdown document with inline `$…$`,
+/// `\(...\)`, display `$$…$$`, and fenced ```` ```math ```` equations, plus currency/shell false
+/// positives and broken-TeX fallback.
+pub(crate) fn with_math(s: &mut AppState) {
+    use std::path::PathBuf;
+
+    use crate::doc_viewer::{MarkdownDoc, OpenDoc};
+
+    *s = state();
+    let reply = concat!(
+        "For logits $z_i$, softmax is $\\frac{e^{z_i}}{\\sum_j e^{z_j}}$ where $e \\approx 2.71828$, ",
+        "and Euclidean norm is \\(\\sqrt{a^2 + b^2}\\). ",
+        "Costs stay at $0.60 to $12.50 with $HOME/$USER and `echo $HOME` untouched.\n\n",
+        "$$\n",
+        "\\int_0^\\infty e^{-x^2}\\,dx = \\frac{\\sqrt{\\pi}}{2}\n",
+        "$$\n\n",
+        "```math\n",
+        "\\sum_{k=1}^{n} k = \\frac{n(n+1)}{2}\n",
+        "```\n",
+    );
+    if let Some(thread) = s.threads.iter_mut().find(|t| t.id == "thread-1") {
+        thread.messages = vec![
+            ChatMessage {
+                sent_at: Some(1_700_001_000),
+                ..ChatMessage::new(
+                    "math-user".into(),
+                    MessageRole::User,
+                    "Write out softmax, the Gaussian integral, and the sum of 1..n.".into(),
+                )
+            },
+            ChatMessage {
+                harness: Some(HarnessKind::Claude),
+                model: Some("claude-opus-4-6".into()),
+                sent_at: Some(1_700_001_002),
+                duration_ms: Some(1_800),
+                parts: vec![MessagePart::Text {
+                    text: reply.to_owned(),
+                }],
+                ..ChatMessage::new(
+                    "math-reply".into(),
+                    MessageRole::Assistant,
+                    reply.to_owned(),
+                )
+            },
+        ];
+    }
+
+    let doc = concat!(
+        "## Euler's $e^{i\\pi} + 1 = 0$\n\n",
+        "- Sub and superscripts: $x_1^2 + x_2^2 = r^2$ and $O(n \\log n)$\n",
+        "- Prices and shell stay text: $5.00/$6.00 and `$PATH`\n\n",
+        "> A quoted paragraph wraps smoothly around $A = \\pi r^2$, ",
+        "$V = \\frac{4}{3}\\pi r^3$, and $\\sum_{n=0}^{\\infty} \\frac{x^n}{n!} = e^x$.\n\n",
+        "| Quantity | Formula |\n",
+        "|---|---|\n",
+        "| Golden ratio | $\\varphi = \\frac{1 + \\sqrt{5}}{2}$ |\n",
+        "| Broken TeX | $\\notacommand{x}$ |\n\n",
+        "$$\n",
+        "\\nabla \\cdot \\mathbf{E} = \\frac{\\rho}{\\varepsilon_0}\n",
+        "$$\n",
+    );
+    let path = PathBuf::from(format!("{WORKSPACE}/docs/math.md"));
+    s.open_doc = Some(OpenDoc::MarkdownFile(MarkdownDoc {
+        requested: "docs/math.md".into(),
+        base: Some(WORKSPACE.into()),
+        path,
+        content: Some(doc.into()),
+        known_files: std::rc::Rc::new(std::collections::HashSet::new()),
+        load_gen: 1,
+        error: None,
+        loading: false,
+        history: Vec::new(),
+    }));
+}

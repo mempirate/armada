@@ -248,6 +248,8 @@ pub(crate) struct AppState {
     drop_hover: bool,
     /// The images the transcript shows, as armadad sent them.
     pub(crate) pictures: Pictures,
+    /// Sandboxed off-UI-thread LaTeX math client for Markdown equations.
+    pub(crate) math: rune_kit::math::Client,
     pub(crate) overlay: ActiveOverlay,
     /// The diagram viewer's zoom and pan (see [`diagrams::build_viewer`]).
     pub(crate) diagram_zoom: rune_kit::ZoomPan,
@@ -332,6 +334,7 @@ impl AppState {
             mention: None,
             drop_hover: false,
             pictures: Pictures::default(),
+            math: rune_kit::math::Client::default(),
             overlay: ActiveOverlay::None,
             diagram_zoom: rune_kit::ZoomPan::new(),
             image_zoom: rune_kit::ImageZoom::new(),
@@ -3990,10 +3993,13 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                 // A message with diagrams rebuilds when the room for them changes.
                 let shows_diagrams =
                     msg.role == MessageRole::Assistant && transcript::has_diagram(msg);
+                let memo_key = format!("msg-{}", msg.id);
+                let shows_math = transcript::has_math(msg);
+                let math_ver = shows_math.then(|| rune_kit::math::version(&memo_key));
                 let art_ver =
                     transcript::artifact_card_version(msg, &s.artifacts, s.open_artifact_id());
                 let card = rune::memo(
-                    format!("msg-{}", msg.id),
+                    memo_key.clone(),
                     (
                         transcript::fingerprint(msg),
                         open,
@@ -4003,9 +4009,18 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                         (s.dark, shown_accent),
                         shows_images.then_some(s.pictures.rev),
                         shows_diagrams.then_some(room),
+                        math_ver,
                         art_ver,
                     ),
-                    || message_card(msg, open, &model, header, view, &s.pictures, &reply, k),
+                    || {
+                        let build =
+                            || message_card(msg, open, &model, header, view, &s.pictures, &reply, k);
+                        if shows_math {
+                            rune_kit::math::collect(&memo_key, build)
+                        } else {
+                            build()
+                        }
+                    },
                 );
                 // The navigation cursor: a bar in the gutter, outside the cached card.
                 let on_cursor = cursor == Some(msg.id.as_str());
@@ -4734,6 +4749,11 @@ fn build_app() -> App<AppState> {
                 demo::with_markdown(s);
                 s.dark = true;
             }),
+            ("math", demo::with_math),
+            ("math-dark", |s: &mut AppState| {
+                demo::with_math(s);
+                s.dark = true;
+            }),
             ("artifact", demo::with_artifact),
             ("artifact-expanded", |s: &mut AppState| {
                 demo::with_artifact(s);
@@ -4852,6 +4872,7 @@ fn build_app() -> App<AppState> {
                 s.inspector.toggle();
             }),
         ],
+        setup: Some(setup),
         poll: Some(poll),
         on_key: Some(on_key),
         ..AppSpec::new("Armada", (1120.0, 720.0), AppState::new, view)
@@ -4863,11 +4884,17 @@ fn build_app() -> App<AppState> {
         .on_key_capture(on_key_capture)
 }
 
+/// Attaches the window's waker to background subsystems managed by `AppState`.
+fn setup(s: &mut AppState, wake: rune::Waker) {
+    s.math.set_waker(wake);
+}
+
 /// Keeps [`AppState::now`] current while the shown thread runs a turn or a subagent, waking
-/// at each second so its duration ticks, and advances image viewer zoom glides; idle, it asks
-/// for nothing.
+/// at each second so its duration ticks, advances image viewer zoom glides, and repaints once
+/// background math renders finish; idle, it asks for nothing.
 fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
-    let mut changed = s.image_zoom.gliding() && s.image_zoom.poll(now, tx);
+    let mut changed = s.math.changed();
+    changed |= s.image_zoom.gliding() && s.image_zoom.poll(now, tx);
     if s.copied_code_state.poll(now) {
         s.copied_code = None;
         changed = true;
@@ -5420,16 +5447,26 @@ mod tests {
                     added: 40,
                     removed: 0,
                 },
-                shared: true,
+                shared,
+                ..Default::default()
             },
         };
-        assert!(rt.state.apply_server_event(counted("again")));
-        assert!(!rt.state.apply_server_event(counted("gone")));
+        assert!(rt.state.apply_server_event(counted("again", false)));
+        assert!(!rt.state.apply_server_event(counted("gone", false)));
         redraw(&mut rt);
         assert_eq!(counts(&rt, "msg-again"), ["+40"], "no lines removed");
         assert_eq!(counts(&rt, &row), ["+43", "−3"]);
-        let shared = |e: rune::ElementInfo| e.help.is_some_and(|h| h.contains("other threads"));
-        assert!(rt.elements().into_iter().any(shared));
+
+        // A shared count has no single owner, even when it arrives after the row is cached.
+        assert!(rt.state.apply_server_event(counted("again", true)));
+        redraw(&mut rt);
+        assert!(counts(&rt, "msg-again").is_empty());
+        assert_eq!(counts(&rt, &row), ["+3", "−3"]);
+        assert!(rt.state.apply_server_event(counted("msg-2", true)));
+        redraw(&mut rt);
+        assert!(counts(&rt, "msg-msg-2").is_empty());
+        assert!(counts(&rt, &row).is_empty());
+        assert_eq!(counts(&rt, "unstaged"), ["+41", "−6"]);
     }
 
     #[test]
@@ -9385,5 +9422,44 @@ mod tests {
                 ..
             }) if tid == "thread-1"
         ));
+    }
+
+    #[test]
+    fn math_scene_renders_and_invalidates_memos_via_client() {
+        let env = Env {
+            system_dark: false,
+            scale: 2.0,
+        };
+        let mut rt = build_app().headless_runtime((1120.0, 720.0), env);
+        // Replicate canonical scene setup and attach a waker to the math client.
+        let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let woken_flag = Arc::clone(&woken);
+        demo::with_math(&mut rt.state);
+        rt.state.math.set_waker(Arc::new(move || {
+            woken_flag.store(true, std::sync::atomic::Ordering::Release);
+        }));
+        rt.invalidate();
+        rt.frame(0.0);
+
+        let reply_key = "msg-math-reply";
+        let doc_key = format!("doc-md-{}/docs/math.md", demo::WORKSPACE);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_change = false;
+        while Instant::now() < deadline {
+            if rt.state.math.changed() {
+                saw_change = true;
+                rt.invalidate();
+                rt.frame(1.0 / 60.0);
+                // Keep draining until no more pending renders remain for both panes.
+                if rune_kit::math::version(reply_key) > 0 && rune_kit::math::version(&doc_key) > 0 {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            saw_change || woken.load(std::sync::atomic::Ordering::Acquire),
+            "background math worker should wake client and advance memo versions"
+        );
     }
 }

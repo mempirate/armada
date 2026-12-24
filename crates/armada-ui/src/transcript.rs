@@ -397,6 +397,27 @@ pub(crate) fn has_diagram(msg: &ChatMessage) -> bool {
     answer_texts(msg).any(|text| text.contains("```mermaid") || text.contains("~~~mermaid"))
 }
 
+/// Whether a message renders Markdown that may contain inline or display math, so its memo row
+/// registers with [`rune_kit::math::collect`] / [`rune_kit::math::version`].
+pub(crate) fn has_math(msg: &ChatMessage) -> bool {
+    if msg.role == armada_proto::MessageRole::User && msg.from.is_none() {
+        return false;
+    }
+    if msg.parts.is_empty() {
+        return rune_kit::math::may_have_math(&msg.content);
+    }
+    msg.parts.iter().any(|part| match part {
+        MessagePart::Text { text } | MessagePart::Reasoning { text } => {
+            rune_kit::math::may_have_math(text)
+        }
+        MessagePart::Tool(t) => t
+            .output
+            .as_deref()
+            .is_some_and(rune_kit::math::may_have_math),
+        MessagePart::Error { .. } => false,
+    })
+}
+
 /// How Markdown links look in Armada: bold primary text with an accent underline.
 pub(crate) fn link_look(k: &Kit) -> (rune::Span, rune::LinkPaint) {
     let accent = crate::theme::accent(k);
@@ -1053,6 +1074,45 @@ mod tests {
         assert_eq!(format_elapsed(0), "0s");
         assert_eq!(format_elapsed(65), "1m 05s");
         assert_eq!(format_elapsed(3_720), "1h 02m");
+    }
+
+    #[test]
+    fn has_math_detects_markdown_messages_and_ignores_plain_user_bubbles() {
+        use armada_proto::{MessageRole, ThreadRef};
+
+        let user = ChatMessage::new("u".into(), MessageRole::User, "Solve $x^2 = 4$".into());
+        assert!(!has_math(&user), "plain user bubbles render without Markdown");
+
+        let mut received = user.clone();
+        received.from = Some(ThreadRef {
+            id: "t2".into(),
+            title: "Other".into(),
+            workspace: None,
+        });
+        assert!(has_math(&received), "received thread cards render Markdown");
+
+        let plain = ChatMessage::new("a1".into(), MessageRole::Assistant, "No equations.".into());
+        assert!(!has_math(&plain));
+
+        let inline = ChatMessage::new("a2".into(), MessageRole::Assistant, "Area $A=\\pi r^2$".into());
+        assert!(has_math(&inline));
+
+        let mut reasoning = ChatMessage::new("a3".into(), MessageRole::Assistant, "Done".into());
+        reasoning.parts = vec![
+            MessagePart::Reasoning {
+                text: "Check \\(x + 1\\)".into(),
+            },
+            MessagePart::Text {
+                text: "Done".into(),
+            },
+        ];
+        assert!(has_math(&reasoning));
+
+        let mut fence = ChatMessage::new("a4".into(), MessageRole::Assistant, String::new());
+        fence.parts = vec![MessagePart::Text {
+            text: "```math\nx^2\n```".into(),
+        }];
+        assert!(has_math(&fence));
     }
 
     #[test]

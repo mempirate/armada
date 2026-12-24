@@ -352,7 +352,10 @@ workspace if it belongs to the project, else in {}. Images on the web are not lo
 one small enough to read there: about 15 nodes at most, few subgraphs, and few edges between \
 subgraphs. Prefer top-down (`flowchart TD`) to left-right, and keep labels short. When a \
 diagram would grow past that, break it up into several: an overview of the main parts, then \
-one diagram for each part that needs detail, each with a sentence on what it shows.",
+one diagram for each part that needs detail, each with a sentence on what it shows.
+- LaTeX math renders natively: use `$...$` for inline math and `$$...$$` or ```` ```math ```` \
+fenced blocks for display equations (currency like `$5.00` and shell variables in code spans \
+stay plain text).",
         shown.display()
     )
 }

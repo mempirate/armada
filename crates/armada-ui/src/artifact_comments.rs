@@ -1029,4 +1029,47 @@ Rotate the **API tokens** daily.
         let expected_fourth_pos = md.rfind("Add tests").unwrap();
         assert_eq!(segments[0].range, expected_fourth_pos..(expected_fourth_pos + 9));
     }
+
+    #[test]
+    fn maps_selections_around_inline_and_display_math() {
+        let md = "\
+# Identities
+
+Euler wrote $e^{i\\pi} + 1 = 0$ cleanly.
+
+$$
+\\int_0^\\infty e^{-x^2}\\,dx = \\frac{\\sqrt{\\pi}}{2}
+$$
+
+Follow-up note after the integral.
+";
+        // Selection spanning inline math preserves exact Markdown source offsets.
+        let para = "Euler wrote $e^{i\\pi} + 1 = 0$ cleanly.";
+        let sel = selection(&[("doc/b1", para, 6..para.len() - 1)]);
+        let anchor = map_selection_to_anchor(md, &sel).expect("inline math anchor");
+        let CommentAnchor::Quote {
+            display_quote,
+            segments,
+            detached,
+            ..
+        } = anchor
+        else {
+            panic!("expected quote anchor");
+        };
+        assert!(!detached);
+        assert_eq!(display_quote, "wrote $e^{i\\pi} + 1 = 0$ cleanly");
+        let joined: String = segments.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(joined, "wrote $e^{i\\pi} + 1 = 0$ cleanly");
+
+        // Paragraph after a display math block (b3) still maps cleanly to its source range.
+        let after = "Follow-up note after the integral.";
+        let sel_after = selection(&[("doc/b3", after, 0..14)]);
+        let anchor_after = map_selection_to_anchor(md, &sel_after).expect("post-math anchor");
+        let CommentAnchor::Quote { segments, .. } = anchor_after else {
+            panic!("expected quote anchor");
+        };
+        assert_eq!(segments.len(), 1);
+        let expected = md.find("Follow-up note").unwrap();
+        assert_eq!(segments[0].range, expected..(expected + 14));
+    }
 }

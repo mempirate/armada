@@ -2074,23 +2074,34 @@ fn markdown_view(s: &AppState, doc: &MarkdownDoc, cx: &Cx<AppState>, k: &Kit) ->
             let shown_accent = s.shown_accent();
             let known_files = Rc::clone(&doc.known_files);
             let memo_key = format!("doc-md-{}", doc.path.display());
-            let version = (doc.load_gen, room, s.dark, shown_accent, copied_code);
-            let rendered = rune::memo(memo_key, version, || {
-                let style = diagrams::markdown_style(k, room);
-                let look = transcript::link_look(k);
-                let mut md = Markdown::new(content.as_str())
-                    .style(style.clone())
-                    .tasks_read_only()
-                    .on_link_tx(|s: &mut AppState, url: &str, tx: &mut Tx| s.open_doc_link(url, tx))
-                    .link_style(move |_| Some(look.clone()))
-                    .code_link(c.text_base, move |code| {
-                        known_files.contains(code.trim()).then(|| code.to_owned())
-                    });
-                md = transcript::with_code_copy(md, DOC_COPY_ID, 0, copied_code, k);
-                if content.contains("mermaid") {
-                    md = diagrams::framed(md, room, &style, k);
+            let has_math = rune_kit::math::may_have_math(content.as_str());
+            let math_ver = has_math.then(|| rune_kit::math::version(&memo_key));
+            let version = (doc.load_gen, room, s.dark, shown_accent, copied_code, math_ver);
+            let rendered = rune::memo(memo_key.clone(), version, || {
+                let build = || {
+                    let style = diagrams::markdown_style(k, room);
+                    let look = transcript::link_look(k);
+                    let mut md = Markdown::new(content.as_str())
+                        .style(style.clone())
+                        .tasks_read_only()
+                        .on_link_tx(|s: &mut AppState, url: &str, tx: &mut Tx| {
+                            s.open_doc_link(url, tx)
+                        })
+                        .link_style(move |_| Some(look.clone()))
+                        .code_link(c.text_base, move |code| {
+                            known_files.contains(code.trim()).then(|| code.to_owned())
+                        });
+                    md = transcript::with_code_copy(md, DOC_COPY_ID, 0, copied_code, k);
+                    if content.contains("mermaid") {
+                        md = diagrams::framed(md, room, &style, k);
+                    }
+                    md.selectable(true).build(k)
+                };
+                if has_math {
+                    rune_kit::math::collect(&memo_key, build)
+                } else {
+                    build()
                 }
-                md.selectable(true).build(k)
             });
 
             let reload_banner = error.as_ref().map(|err| {
@@ -2486,6 +2497,8 @@ fn artifact_view(s: &AppState, doc: &ArtifactDoc, cx: &Cx<AppState>, k: &Kit) ->
             let hl_sig = highlight_signature(&snap.comments, draft_anchor);
             let known_files = Rc::clone(&doc.known_files);
             let memo_key = format!("doc-artifact-{}", snap.summary.id);
+            let has_math = rune_kit::math::may_have_math(snap.content.as_str());
+            let math_ver = has_math.then(|| rune_kit::math::version(&memo_key));
             let version = (
                 doc.load_gen,
                 room,
@@ -2494,37 +2507,47 @@ fn artifact_view(s: &AppState, doc: &ArtifactDoc, cx: &Cx<AppState>, k: &Kit) ->
                 copied_code,
                 snap.missing_on_disk,
                 hl_sig,
+                math_ver,
             );
-            let rendered = rune::memo(memo_key, version, || {
-                let style = diagrams::markdown_style(k, room);
-                let look = transcript::link_look(k);
-                let highlights = highlights_for_comments(&snap.comments, draft_anchor, k);
-                let mut md = Markdown::new(snap.content.as_str())
-                    .style(style.clone())
-                    .highlights(highlights)
-                    .on_link_tx(|s: &mut AppState, url: &str, tx: &mut Tx| s.open_doc_link(url, tx))
-                    .link_style(move |_| Some(look.clone()))
-                    .code_link(c.text_base, move |code| {
-                        known_files.contains(code.trim()).then(|| code.to_owned())
-                    });
-                if snap.missing_on_disk {
-                    md = md.tasks_read_only();
+            let rendered = rune::memo(memo_key.clone(), version, || {
+                let build = || {
+                    let style = diagrams::markdown_style(k, room);
+                    let look = transcript::link_look(k);
+                    let highlights = highlights_for_comments(&snap.comments, draft_anchor, k);
+                    let mut md = Markdown::new(snap.content.as_str())
+                        .style(style.clone())
+                        .highlights(highlights)
+                        .on_link_tx(|s: &mut AppState, url: &str, tx: &mut Tx| {
+                            s.open_doc_link(url, tx)
+                        })
+                        .link_style(move |_| Some(look.clone()))
+                        .code_link(c.text_base, move |code| {
+                            known_files.contains(code.trim()).then(|| code.to_owned())
+                        });
+                    if snap.missing_on_disk {
+                        md = md.tasks_read_only();
+                    } else {
+                        md = md.on_task_tx(
+                            |s: &mut AppState, _, offset: usize, checked: bool, tx: &mut Tx| {
+                                s.toggle_artifact_task(offset, checked, tx.mods().shift);
+                            },
+                        );
+                    }
+                    md = transcript::with_code_copy(md, DOC_COPY_ID, 0, copied_code, k);
+                    if snap.content.contains("mermaid") {
+                        md = diagrams::framed(md, room, &style, k);
+                    }
+                    md.selectable(true)
+                        .build(k)
+                        .on_selection_change(|s: &mut AppState, ch: &SelectionChange, _| {
+                            s.on_artifact_selection_change(ch);
+                        })
+                };
+                if has_math {
+                    rune_kit::math::collect(&memo_key, build)
                 } else {
-                    md = md.on_task_tx(
-                        |s: &mut AppState, _, offset: usize, checked: bool, tx: &mut Tx| {
-                            s.toggle_artifact_task(offset, checked, tx.mods().shift);
-                        },
-                    );
+                    build()
                 }
-                md = transcript::with_code_copy(md, DOC_COPY_ID, 0, copied_code, k);
-                if snap.content.contains("mermaid") {
-                    md = diagrams::framed(md, room, &style, k);
-                }
-                md.selectable(true)
-                    .build(k)
-                    .on_selection_change(|s: &mut AppState, ch: &SelectionChange, _| {
-                        s.on_artifact_selection_change(ch);
-                    })
             });
 
             // Hit-test clicks on rendered comment highlights in wrapper-local coordinates so
