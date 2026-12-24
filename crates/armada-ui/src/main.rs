@@ -1193,6 +1193,9 @@ impl AppState {
         if self.dismiss_mention() {
             return true;
         }
+        if self.escape_doc(tx) {
+            return true;
+        }
         if self.open_doc.is_some() && self.doc_expanded && !self.editing_artifact() {
             self.close_doc();
             return true;
@@ -1691,15 +1694,12 @@ impl AppState {
             ServerEvent::MarkdownFileLoaded {
                 requested,
                 path,
+                artifact_id,
                 content,
                 error,
-            } => self.markdown_file_loaded(requested, path, content, error),
+            } => self.markdown_file_loaded(requested, path, artifact_id, content, error),
             ServerEvent::ArtifactSummaryUpdated { summary } => {
-                match self.artifacts.iter_mut().find(|a| a.id == summary.id) {
-                    Some(known) => *known = summary,
-                    None => self.artifacts.push(summary),
-                }
-                true
+                self.artifact_summary_updated(summary)
             }
             ServerEvent::ArtifactDeleted { artifact_id } => self.artifact_deleted(&artifact_id),
             ServerEvent::ArtifactLoaded {
@@ -1794,7 +1794,7 @@ impl AppState {
                 true
             }
             ServerEvent::Error { message, .. } => {
-                self.on_daemon_error_doc();
+                self.on_daemon_error_doc(&message);
                 self.last_notice = Some(format!("Error: {message}"));
                 true
             }
@@ -4314,7 +4314,7 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
 
     mentions::build_list(s, k, &mut layer);
     artifact_comments::build_selection_pill(s, cx, k, &mut layer);
-    doc_viewer::build_share_popover(s, k, &mut layer);
+    doc_viewer::build_popovers(s, cx, k, &mut layer);
     build_overlays(s, k, &mut layer);
     diagrams::build_viewer(s, cx, k, &mut layer);
     images::build_viewer(s, cx, k, &mut layer);
@@ -4460,11 +4460,18 @@ fn on_key_capture(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.toggle_subagents();
         return true;
     }
-    if ev.is_command('s') && !ev.mods.shift && !ev.mods.alt && s.editing_artifact() {
+    let no_overlay = matches!(s.overlay, ActiveOverlay::None) && s.renaming.is_none();
+    if no_overlay && ev.is_command('s') && !ev.mods.shift && !ev.mods.alt && s.editing_artifact() {
         s.save_edit_artifact(false);
         return true;
     }
-    if ev.is_command('e') && ev.mods.shift && !ev.mods.alt && s.toggle_doc_expand() {
+    if no_overlay && ev.is_command('e') && !ev.mods.shift && !ev.mods.alt && s.toggle_edit_artifact(tx) {
+        return true;
+    }
+    if no_overlay && ev.is_command('m') && ev.mods.shift && !ev.mods.alt && s.trigger_comment_shortcut(tx) {
+        return true;
+    }
+    if no_overlay && ev.is_command('e') && ev.mods.shift && !ev.mods.alt && s.toggle_doc_expand() {
         return true;
     }
     if ev.is_command('p') && !ev.mods.shift && !ev.mods.alt {
@@ -8253,12 +8260,14 @@ mod tests {
             assert!(!s.apply_server_event(ServerEvent::MarkdownFileLoaded {
                 requested: "README.md".into(),
                 path: Some(format!("{}/README.md", demo::WORKSPACE)),
+                artifact_id: None,
                 content: Some("# Wrong".into()),
                 error: None,
             }));
             assert!(s.apply_server_event(ServerEvent::MarkdownFileLoaded {
                 requested: "plans/ARTIFACTS.md".into(),
                 path: Some(format!("{}/plans/ARTIFACTS.md", demo::WORKSPACE)),
+                artifact_id: None,
                 content: Some("# Artifacts Plan\n\nSee [Git](GIT.md).".into()),
                 error: None,
             }));
@@ -8297,6 +8306,7 @@ mod tests {
             s.apply_server_event(ServerEvent::MarkdownFileLoaded {
                 requested: back_path.clone(),
                 path: Some(back_path),
+                artifact_id: None,
                 content: Some("# Artifacts Plan\n\nRestored.".into()),
                 error: None,
             });
@@ -8363,6 +8373,7 @@ mod tests {
             s.apply_server_event(ServerEvent::MarkdownFileLoaded {
                 requested: req,
                 path: None,
+                artifact_id: None,
                 content: None,
                 error: Some("file removed".into()),
             });
@@ -8418,6 +8429,7 @@ mod tests {
             },
             open_comments: 1,
             unsent_messages: 0,
+            queued_messages: 0,
             shared: false,
             updated_at: 200,
         };
@@ -8427,6 +8439,7 @@ mod tests {
             comments: Vec::new(),
             missing_on_disk: false,
             share_url: None,
+            share_error: None,
             share_include_comments: false,
         };
 
@@ -8475,7 +8488,7 @@ mod tests {
 
         // 3. Toggling a task sends ToggleArtifactTask with exact offset, expected, and next.
         let offset = snap.content.find("[ ]").unwrap();
-        rt.update(|s, _| s.toggle_artifact_task(offset, true));
+        rt.update(|s, _| s.toggle_artifact_task(offset, true, false));
         assert!(matches!(
             rx.try_recv(),
             Ok(ClientRequest::ToggleArtifactTask {
@@ -8490,8 +8503,10 @@ mod tests {
         // 4. Raw edit mode + dirty-buffer conflict preserves user draft and shows conflict banner.
         rt.update(|s, _| {
             s.start_edit_artifact(None);
-            if let Some(doc_viewer::OpenDoc::Artifact(doc)) = &mut s.open_doc {
-                doc.draft_body.replace_text("# My local edit\n");
+            if let Some(doc) = s.open_artifact_doc_mut()
+                && let Some(edit) = &mut doc.edit
+            {
+                edit.body.replace_text("# My local edit\n");
             }
             let mut latest = snap.clone();
             latest.summary.revision = 2;
@@ -8642,12 +8657,12 @@ mod tests {
         rt.update(|s, tx| {
             s.on_artifact_selection_change(&change);
             s.begin_selection_comment(tx);
-            if let Some(doc_viewer::OpenDoc::Artifact(doc)) = &mut s.open_doc
-                && let Some(draft) = &mut doc.composing
+            if let Some(doc) = s.open_artifact_doc_mut()
+                && let Some(c) = &mut doc.composer
             {
-                draft.body.replace_text("Add CSP headers note.");
+                c.body.replace_text("Add CSP headers note.");
             }
-            s.submit_new_comment(false);
+            s.submit_comment_composer(false);
         });
         assert!(matches!(
             rx.try_recv(),
@@ -8705,6 +8720,7 @@ mod tests {
             tasks: armada_proto::TaskCounts::default(),
             open_comments: 0,
             unsent_messages: 0,
+            queued_messages: 0,
             shared: false,
             updated_at: 300,
         };
@@ -8714,6 +8730,7 @@ mod tests {
             comments: Vec::new(),
             missing_on_disk: false,
             share_url: None,
+            share_error: None,
             share_include_comments: false,
         };
 
@@ -8753,8 +8770,10 @@ mod tests {
             s.mode = Mode::Navigate("msg-1".into());
             s.start_edit_artifact(None);
             assert_eq!(s.mode, Mode::Insert, "Item 5: editing switches to Insert mode");
-            if let Some(doc_viewer::OpenDoc::Artifact(doc)) = &mut s.open_doc {
-                doc.draft_body.replace_text("# Unsaved user draft\n");
+            if let Some(doc) = s.open_artifact_doc_mut()
+                && let Some(edit) = &mut doc.edit
+            {
+                edit.body.replace_text("# Unsaved user draft\n");
             }
             let mut commented = snap.clone();
             commented.summary.open_comments = 1;
@@ -8777,13 +8796,13 @@ mod tests {
                 artifact: commented,
             });
         });
-        if let Some(doc_viewer::OpenDoc::Artifact(doc)) = &rt.state.open_doc {
-            assert_eq!(doc.draft_body.text, "# Unsaved user draft\n");
-            assert!(doc.editing);
-            assert!(doc.conflict.is_none());
-        } else {
-            panic!("expected open artifact");
-        }
+        let edit = rt
+            .state
+            .open_artifact_doc()
+            .and_then(|d| d.edit.as_ref())
+            .expect("edit stays open");
+        assert_eq!(edit.body.text, "# Unsaved user draft\n");
+        assert!(matches!(edit.phase, doc_viewer::EditPhase::Idle));
 
         // Item 1: Failed save (ServerEvent::Error) keeps editor open and draft intact.
         rt.update(|s, _| s.save_edit_artifact(false));
@@ -8794,20 +8813,179 @@ mod tests {
                 message: "disk full".into(),
             });
         });
-        if let Some(doc_viewer::OpenDoc::Artifact(doc)) = &rt.state.open_doc {
-            assert!(doc.editing && !doc.saving);
-            assert_eq!(doc.draft_body.text, "# Unsaved user draft\n");
-        } else {
-            panic!("expected open artifact");
-        }
+        let edit = rt
+            .state
+            .open_artifact_doc()
+            .and_then(|d| d.edit.as_ref())
+            .expect("edit stays open after error");
+        assert!(matches!(edit.phase, doc_viewer::EditPhase::Idle));
+        assert_eq!(edit.body.text, "# Unsaved user draft\n");
 
         // Item 3: Esc outside the editor does not drop the dirty draft; closing & reopening
-        // stashes and restores it; Item 6: reopening bumps global doc_gen.
+        // stashes and restores it; Item 1 (review 3): reopening after an agent bumps revision
+        // triggers Conflict instead of silently overwriting; Item 6: global doc_gen advances.
         press(&mut rt, Key::Escape);
         assert!(rt.state.editing_artifact(), "Esc outside editor keeps draft");
         rt.update(|s, _| s.close_doc());
         let _ = rx.try_recv(); // CloseArtifact
         rt.update(|s, _| s.open_artifact(&art_id));
+        let _ = rx.try_recv(); // GetArtifact
+        rt.update(|s, _| {
+            let mut newer = snap.clone();
+            newer.summary.revision = 2;
+            newer.content = "# Agent saved rev 2 while closed\n".into();
+            s.apply_server_event(ServerEvent::ArtifactLoaded {
+                artifact_id: art_id.clone(),
+                artifact: Some(newer),
+                error: None,
+            });
+        });
+        let doc = rt.state.open_artifact_doc().expect("open artifact");
+        assert!(doc.load_gen > first_gen, "global doc_gen advances");
+        let edit = doc.edit.as_ref().expect("restored edit");
+        assert_eq!(edit.body.text, "# Unsaved user draft\n");
+        assert!(
+            matches!(edit.phase, doc_viewer::EditPhase::Conflict { .. }),
+            "restored draft against newer server revision must show conflict"
+        );
+        rt.update(|s, _| s.cancel_edit_artifact());
+
+        // Item 4 & 12: Send now on a detached artifact sends target_thread_id, keeps draft
+        // until daemon echoes it back, and reuses the EXACT SAME comment_id/message_id on retry.
+        rt.update(|s, tx| {
+            s.begin_document_comment(tx);
+            if let Some(doc) = s.open_artifact_doc_mut()
+                && let Some(c) = &mut doc.composer
+            {
+                c.body.replace_text("Please check this.");
+            }
+            s.submit_comment_composer(true);
+        });
+        let first_ids = match rx.try_recv() {
+            Ok(ClientRequest::AddArtifactComment {
+                comment_id,
+                message_id,
+                send_now: true,
+                target_thread_id: Some(tid),
+                ..
+            }) => {
+                assert_eq!(tid, "thread-1");
+                (comment_id, message_id)
+            }
+            other => panic!("unexpected req: {other:?}"),
+        };
+        assert!(
+            rt.state
+                .open_artifact_doc()
+                .is_some_and(|d| d.composer.is_some()),
+            "draft stays until daemon echoes it"
+        );
+        rt.update(|s, _| {
+            s.apply_server_event(ServerEvent::Error {
+                thread_id: None,
+                message: "rejected".into(),
+            });
+            s.submit_comment_composer(true);
+        });
+        let retry_ids = match rx.try_recv() {
+            Ok(ClientRequest::AddArtifactComment {
+                comment_id,
+                message_id,
+                ..
+            }) => (comment_id, message_id),
+            other => panic!("unexpected retry req: {other:?}"),
+        };
+        assert_eq!(
+            first_ids, retry_ids,
+            "retrying a comment must reuse the exact same comment_id and message_id"
+        );
+
+        // Disconnecting on a real (non-demo) artifact does not pretend writes succeed.
+        rt.update(|s, _| {
+            s.on_disconnect_doc();
+            s.cmd_tx = None;
+            s.connection = ConnectionState::Reconnecting;
+            s.submit_comment_composer(false);
+        });
+        assert_eq!(
+            rt.state.last_notice.as_deref(),
+            Some("Not connected to armadad")
+        );
+
+        // Picking another thread in a narrow window (< 680 pt main pane) closes the
+        // overlaid document pane so the newly selected thread is visible.
+        rt.state.main_pane_narrow.set(true);
+        rt.update(|s, _| s.select_thread("thread-2"));
+        assert!(rt.state.open_doc.is_none());
+    }
+
+    #[test]
+    fn artifact_shortcuts_shift_task_copy_mine_highlight_click_and_more_menu() {
+        let (tx, rx) = mpsc::channel();
+        let board = rune::clipboard::memory();
+        let art_id = new_id();
+        let comment_id = new_id();
+        let content = "# Rollout Plan\n\nReview the retry backoff policy.\n\n- [ ] Ship v1\n";
+        let start = content.find("retry backoff").unwrap();
+        let end = start + "retry backoff".len();
+        let summary = ArtifactSummary {
+            id: art_id.clone(),
+            thread_id: Some("thread-1".into()),
+            workspace: demo::WORKSPACE.into(),
+            title: "Rollout Plan".into(),
+            storage: armada_proto::ArtifactStorage::Global,
+            revision: 1,
+            tasks: armada_proto::TaskCounts {
+                total: 1,
+                done: 0,
+                active: 0,
+            },
+            open_comments: 1,
+            unsent_messages: 0,
+            queued_messages: 0,
+            shared: false,
+            updated_at: 400,
+        };
+        let snap = ArtifactSnapshot {
+            summary: summary.clone(),
+            content: content.into(),
+            comments: vec![armada_proto::CommentThread {
+                id: comment_id.clone(),
+                anchor: armada_proto::CommentAnchor::Quote {
+                    display_quote: "retry backoff".into(),
+                    segments: vec![armada_proto::SourceSegment {
+                        range: start..end,
+                        text: "retry backoff".into(),
+                    }],
+                    source_prefix: "Review the ".into(),
+                    source_suffix: " policy.".into(),
+                    detached: false,
+                },
+                resolved: false,
+                created_at: 400,
+                messages: vec![armada_proto::CommentMessage {
+                    id: new_id(),
+                    author: armada_proto::CommentAuthor::User,
+                    body: "Use exponential jitter.".into(),
+                    created_at: 400,
+                    dispatched_at: Some(400),
+                }],
+            }],
+            missing_on_disk: false,
+            share_url: None,
+            share_error: None,
+            share_include_comments: false,
+        };
+
+        let mut rt = build_app().headless_runtime((1120.0, 720.0), rune::Env::default());
+        rt.use_clipboard(&board);
+        rt.update(|s, _| {
+            *s = demo::state();
+            s.cmd_tx = Some(tx);
+            s.connection = ConnectionState::Connected;
+            s.artifacts.push(summary);
+            s.open_artifact(&art_id);
+        });
         let _ = rx.try_recv(); // GetArtifact
         rt.update(|s, _| {
             s.apply_server_event(ServerEvent::ArtifactLoaded {
@@ -8816,25 +8994,386 @@ mod tests {
                 error: None,
             });
         });
-        if let Some(doc_viewer::OpenDoc::Artifact(doc)) = &rt.state.open_doc {
-            assert!(doc.editing);
-            assert_eq!(doc.draft_body.text, "# Unsaved user draft\n");
-            assert!(doc.load_gen > first_gen, "Item 6: global doc_gen advances");
-        } else {
-            panic!("expected open artifact");
+        for _ in 0..8 {
+            rt.frame(1.0 / 60.0);
         }
-        rt.update(|s, _| s.cancel_edit_artifact());
 
-        // Item 8 & 12: Send now on a detached artifact sends target_thread_id, and keeps draft
-        // until daemon echoes the comment back (and preserves it on error).
+        // 1. Shift+Click toggles a task into `[~]` (Active).
+        let offset = content.find("[ ]").unwrap();
+        rt.update(|s, _| s.toggle_artifact_task(offset, true, true));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ClientRequest::ToggleArtifactTask {
+                expected: armada_proto::TaskState::Open,
+                next: armada_proto::TaskState::Active,
+                ..
+            })
+        ));
+
+        // 2. Clicking an inline highlight focuses its comment card and opens the comments panel.
+        let hl_key = artifact_comments::highlight_key(&comment_id);
+        let (hx, hy) = rt.find(&hl_key).expect("comment highlight rect");
+        rt.pointer_down(hx, hy);
+        rt.pointer_up(hx, hy);
+        rt.frame(1.0 / 60.0);
+        assert!(matches!(
+            &rt.state.open_doc,
+            Some(doc_viewer::OpenDoc::Artifact(d))
+                if d.active_comment.as_deref() == Some(comment_id.as_str())
+                    && d.comments_open == Some(true)
+        ));
+
+        // 3. ⌘⇧M opens the comment composer directly; gated off when command menu is open (Item 9).
+        rt.key(cmd_key('k'));
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent {
+            key: Key::Command('m'),
+            mods: Mods {
+                cmd: true,
+                shift: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.state
+                .open_artifact_doc()
+                .is_some_and(|d| d.composer.is_none()),
+            "⌘⇧M must not trigger behind open command menu"
+        );
+        press(&mut rt, Key::Escape); // close command menu
+
+        rt.key(KeyEvent {
+            key: Key::Command('m'),
+            mods: Mods {
+                cmd: true,
+                shift: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.state
+                .open_artifact_doc()
+                .is_some_and(|d| d.composer.is_some())
+        );
+        rt.update(|s, _| s.cancel_comment_composer());
+
+        // 4. ⌘E enters edit mode & focuses body editor (Item 7); exits when clean; protects dirty
+        // edits + Copy mine copies draft.
+        rt.key(cmd_key('e'));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.editing_artifact());
+        rt.key(cmd_key('e'));
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.editing_artifact(), "clean ⌘E toggles back to preview");
+
+        rt.key(cmd_key('e'));
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, _| {
+            if let Some(doc) = s.open_artifact_doc_mut()
+                && let Some(edit) = &mut doc.edit
+            {
+                edit.body.replace_text("# My conflicting edits\n");
+            }
+        });
+        rt.key(cmd_key('e'));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.editing_artifact(), "dirty ⌘E refuses to discard draft");
+        rt.update(|s, _| {
+            let mut latest = snap.clone();
+            latest.summary.revision = 2;
+            latest.content = "# Server update\n".into();
+            s.apply_server_event(ServerEvent::ArtifactUpdated { artifact: latest });
+        });
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "artifact-conflict-copy");
+        assert_eq!(
+            board.text().as_deref().map(String::as_str),
+            Some("# My conflicting edits\n")
+        );
+        rt.update(|s, _| s.cancel_edit_artifact());
+        rt.frame(1.0 / 60.0);
+
+        // 5. Artifact `⋯` popover: Reload, Move to repo (with overwrite recovery on conflict,
+        // Item 10), Detach to global, and two-step Delete.
+        click(&mut rt, "artifact-more");
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("artifact-menu-reload"))
+        );
+        click(&mut rt, "artifact-menu-reload");
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ClientRequest::GetArtifact { ref artifact_id }) if artifact_id == &art_id
+        ));
+
+        click(&mut rt, "artifact-more");
+        click(&mut rt, "artifact-menu-move-repo");
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ClientRequest::SetArtifactStorage {
+                ref artifact_id,
+                storage: armada_proto::ArtifactStorage::Repo { ref path },
+                overwrite: false,
+            }) if artifact_id == &art_id && path == "plans/rollout-plan.md"
+        ));
+        // If file already exists, popover stays open and offers Replace existing (overwrite: true).
+        rt.update(|s, _| {
+            s.apply_server_event(ServerEvent::Error {
+                thread_id: None,
+                message: "plans/rollout-plan.md already exists on disk (set overwrite to replace it)".into(),
+            });
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("artifact-menu-move-overwrite")),
+            "move conflict should keep menu open and offer Replace existing"
+        );
+        click(&mut rt, "artifact-menu-move-overwrite");
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ClientRequest::SetArtifactStorage {
+                ref artifact_id,
+                storage: armada_proto::ArtifactStorage::Repo { ref path },
+                overwrite: true,
+            }) if artifact_id == &art_id && path == "plans/rollout-plan.md"
+        ));
+
+        // Update storage to Repo so the menu shows Detach to global & repo unlink options.
+        rt.update(|s, _| {
+            let mut repo_snap = snap.clone();
+            repo_snap.summary.storage = armada_proto::ArtifactStorage::Repo {
+                path: "plans/rollout-plan.md".into(),
+            };
+            s.apply_server_event(ServerEvent::ArtifactUpdated { artifact: repo_snap });
+        });
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "artifact-more");
+        click(&mut rt, "artifact-menu-detach");
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ClientRequest::SetArtifactStorage {
+                ref artifact_id,
+                storage: armada_proto::ArtifactStorage::Global,
+                overwrite: false,
+            }) if artifact_id == &art_id
+        ));
+
+        click(&mut rt, "artifact-more");
+        click(&mut rt, "artifact-menu-delete");
+        click(&mut rt, "artifact-menu-delete-confirm");
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ClientRequest::DeleteArtifact {
+                ref artifact_id,
+                delete_file: false,
+            }) if artifact_id == &art_id
+        ));
+    }
+
+    #[test]
+    fn artifact_review3_own_save_esc_focus_symlink_delete_and_share_error() {
+        let (tx, rx) = mpsc::channel();
+        let art_id = new_id();
+        let summary = ArtifactSummary {
+            id: art_id.clone(),
+            thread_id: Some("thread-1".into()),
+            workspace: demo::WORKSPACE.into(),
+            title: "Rollout Plan".into(),
+            storage: armada_proto::ArtifactStorage::Global,
+            revision: 1,
+            tasks: armada_proto::TaskCounts::default(),
+            open_comments: 0,
+            unsent_messages: 0,
+            queued_messages: 0,
+            shared: true,
+            updated_at: 500,
+        };
+        let snap = ArtifactSnapshot {
+            summary: summary.clone(),
+            content: "# Base\n".into(),
+            comments: Vec::new(),
+            missing_on_disk: false,
+            share_url: None,
+            share_error: Some("Tailscale Serve is disabled for this tailnet".into()),
+            share_include_comments: false,
+        };
+
+        let mut rt = build_app().headless_runtime((1120.0, 720.0), rune::Env::default());
+        rt.update(|s, _| {
+            *s = demo::state();
+            s.cmd_tx = Some(tx);
+            s.connection = ConnectionState::Connected;
+            s.artifacts.push(summary.clone());
+            // Start a streaming turn to verify Esc inside doc fields never interrupts it (Item 5).
+            s.threads[0].messages.extend(demo::streaming_turn());
+            s.threads[0].status = ThreadStatus::Busy;
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Item 12 (symlink): MarkdownFileLoaded carrying artifact_id auto-opens the artifact.
+        rt.update(|s, _| {
+            s.open_markdown_link(Some(demo::WORKSPACE.into()), "SYMLINK.md", false);
+        });
+        let _ = rx.try_recv(); // ReadMarkdownFile
+        rt.update(|s, _| {
+            s.apply_server_event(ServerEvent::MarkdownFileLoaded {
+                requested: "SYMLINK.md".into(),
+                path: Some(format!("{}/plans/REAL.md", demo::WORKSPACE)),
+                artifact_id: Some(art_id.clone()),
+                content: None,
+                error: None,
+            });
+        });
+        assert_eq!(rt.state.open_artifact_id(), Some(art_id.as_str()));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ClientRequest::GetArtifact { ref artifact_id }) if artifact_id == &art_id
+        ));
+        rt.update(|s, _| {
+            s.apply_server_event(ServerEvent::ArtifactLoaded {
+                artifact_id: art_id.clone(),
+                artifact: Some(snap.clone()),
+                error: None,
+            });
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Item 24: Share popover shows share_error and Retry button instead of spinning forever.
+        rt.update(|s, _| s.toggle_share_popover());
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("artifact-share-error"))
+        );
+        click(&mut rt, "artifact-share-retry");
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ClientRequest::SetArtifactSharing { enabled: true, .. })
+        ));
+        // Esc closes the open popover without arming turn stop (Item 5).
+        press(&mut rt, Key::Escape);
+        assert!(
+            rt.state
+                .open_artifact_doc()
+                .is_some_and(|d| !d.share_popover_open)
+        );
+        assert!(rt.state.stop_armed.is_none());
+
+        // Item 7 & Item 5: ⌘E focuses body editor directly; typing goes into edit.body (not composer),
+        // and pressing Esc twice while focused in editor NEVER interrupts the running turn!
+        rt.key(cmd_key('e'));
+        rt.frame(1.0 / 60.0);
+        type_text(&mut rt, "X");
+        assert!(rt.state.draft.text.is_empty(), "composer should stay empty");
+        assert!(
+            rt.state
+                .open_artifact_doc()
+                .and_then(|d| d.edit.as_ref())
+                .is_some_and(|e| e.body.text.contains('X')),
+            "typing after ⌘E must land inside artifact body editor"
+        );
+        press(&mut rt, Key::Escape);
+        press(&mut rt, Key::Escape);
+        assert!(
+            rx.try_recv().is_err(),
+            "Esc inside focused editor must never interrupt the running turn"
+        );
+
+        // Item 2: Saving with double-spaced title + typing more while saving + unrelated error
+        // still recognizes our own save cleanly without reporting a false conflict!
+        rt.update(|s, _| {
+            if let Some(doc) = s.open_artifact_doc_mut()
+                && let Some(edit) = &mut doc.edit
+            {
+                edit.title.replace_text("Rollout   Plan  v2");
+                edit.body.replace_text("# Saved v2\n");
+            }
+            s.save_edit_artifact(false);
+        });
+        let _ = rx.try_recv(); // UpdateArtifact
+        rt.update(|s, _| {
+            // Unrelated daemon error arrives while save is in flight + user keeps typing.
+            s.apply_server_event(ServerEvent::Error {
+                thread_id: None,
+                message: "unrelated warning".into(),
+            });
+            if let Some(doc) = s.open_artifact_doc_mut()
+                && let Some(edit) = &mut doc.edit
+            {
+                edit.body.replace_text("# Saved v2\n+ extra typing\n");
+            }
+            // Our own save arrives normalized from armadad.
+            let mut confirmed = snap.clone();
+            confirmed.summary.revision = 2;
+            confirmed.summary.title = "Rollout Plan v2".into();
+            confirmed.content = "# Saved v2\n".into();
+            s.apply_server_event(ServerEvent::ArtifactUpdated {
+                artifact: confirmed,
+            });
+        });
+        let edit = rt
+            .state
+            .open_artifact_doc()
+            .and_then(|d| d.edit.as_ref())
+            .expect("editor stays open with newer typing");
+        assert!(
+            matches!(edit.phase, doc_viewer::EditPhase::Idle),
+            "own save must not trigger false conflict"
+        );
+        assert_eq!(edit.base.summary.revision, 2);
+        assert_eq!(edit.body.text, "# Saved v2\n+ extra typing\n");
+
+        // Item 13: ArtifactDeleted while dirty keeps the editor open with Copy mine banner.
+        rt.update(|s, _| {
+            s.apply_server_event(ServerEvent::ArtifactDeleted {
+                artifact_id: art_id.clone(),
+            });
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("artifact-deleted-banner")),
+            "deleting while editing must preserve dirty draft with banner"
+        );
+        rt.update(|s, _| s.close_doc());
+        let _ = rx.try_recv(); // CloseArtifact
+
+        // Item 12: ArtifactSummaryUpdated updates open snapshot's thread_id -> Send now passes target.
+        let art2 = new_id();
+        let mut s2 = summary;
+        s2.id = art2.clone();
+        let mut snap2 = snap;
+        snap2.summary = s2.clone();
+        rt.update(|s, _| {
+            s.artifacts.push(s2.clone());
+            s.open_artifact(&art2);
+        });
+        let _ = rx.try_recv(); // GetArtifact
+        rt.update(|s, _| {
+            s.apply_server_event(ServerEvent::ArtifactLoaded {
+                artifact_id: art2.clone(),
+                artifact: Some(snap2),
+                error: None,
+            });
+            let mut detached = s2.clone();
+            detached.thread_id = None;
+            s.apply_server_event(ServerEvent::ArtifactSummaryUpdated { summary: detached });
+        });
         rt.update(|s, tx| {
             s.begin_document_comment(tx);
-            if let Some(doc_viewer::OpenDoc::Artifact(doc)) = &mut s.open_doc
-                && let Some(draft) = &mut doc.composing
+            if let Some(doc) = s.open_artifact_doc_mut()
+                && let Some(c) = &mut doc.composer
             {
-                draft.body.replace_text("Please check this.");
+                c.body.replace_text("After close");
             }
-            s.submit_new_comment(true);
+            s.submit_comment_composer(true);
         });
         assert!(matches!(
             rx.try_recv(),
@@ -8844,42 +9383,5 @@ mod tests {
                 ..
             }) if tid == "thread-1"
         ));
-        assert!(
-            matches!(
-                &rt.state.open_doc,
-                Some(doc_viewer::OpenDoc::Artifact(d)) if d.composing.is_some()
-            ),
-            "draft stays until daemon echoes it"
-        );
-        rt.update(|s, _| {
-            s.apply_server_event(ServerEvent::Error {
-                thread_id: None,
-                message: "rejected".into(),
-            });
-        });
-        assert!(
-            matches!(
-                &rt.state.open_doc,
-                Some(doc_viewer::OpenDoc::Artifact(d)) if d.composing.is_some()
-            ),
-            "rejected comment keeps user text"
-        );
-
-        // Item 4: Disconnecting on a real (non-demo) artifact does not pretend writes succeed.
-        rt.update(|s, _| {
-            s.cmd_tx = None;
-            s.connection = ConnectionState::Reconnecting;
-            s.submit_new_comment(false);
-        });
-        assert_eq!(
-            rt.state.last_notice.as_deref(),
-            Some("Not connected to armadad")
-        );
-
-        // Item 12: Picking another thread in a narrow window (< 680 pt main pane) closes the
-        // overlaid document pane so the newly selected thread is visible.
-        rt.state.main_pane_narrow.set(true);
-        rt.update(|s, _| s.select_thread("thread-2"));
-        assert!(rt.state.open_doc.is_none());
     }
 }

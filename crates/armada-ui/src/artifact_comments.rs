@@ -17,7 +17,7 @@ use rune_kit::{
     TextArea,
 };
 
-use crate::doc_viewer::{ArtifactDoc, OpenDoc, VIEWPORT_KEY};
+use crate::doc_viewer::{ArtifactDoc, DocFocus, OpenDoc, VIEWPORT_KEY};
 use crate::{AppState, Mode, glyph, theme};
 
 /// Artifact pane width at or above which comments dock as a right-hand margin rail beside the
@@ -29,14 +29,54 @@ pub(crate) const RAIL_WIDTH: f32 = 276.0;
 const CONTEXT_CHARS: usize = 32;
 
 /// Key of the active new-comment textarea for programmatic focus.
-pub(crate) const NEW_COMMENT_INPUT_KEY: &str = "artifact-new-comment-input/input";
+pub(crate) const NEW_COMMENT_INPUT_KEY: &str = "artifact-new-comment-input";
 
-/// A draft comment being composed on either a quoted selection or the whole document.
-pub(crate) struct CommentDraft {
-    pub(crate) anchor: CommentAnchor,
+pub(crate) fn reply_input_key(comment_id: &str) -> String {
+    format!("artifact-reply-input-{comment_id}")
+}
+
+/// Whether the active comment composer is creating a new thread or replying to an existing one.
+pub(crate) enum CommentTarget {
+    New {
+        anchor: CommentAnchor,
+        comment_id: String,
+    },
+    Reply {
+        comment_id: String,
+    },
+}
+
+/// Unified draft composer for both new comments and replies, keeping stable client-chosen IDs
+/// across errors, disconnects, and close/reopen so retries never post duplicates.
+pub(crate) struct CommentComposer {
+    pub(crate) target: CommentTarget,
+    pub(crate) message_id: String,
     pub(crate) body: TextEdit,
-    /// Set while `AddArtifactComment` is in flight; cleared when the daemon echoes it or errors.
-    pub(crate) pending_comment_id: Option<String>,
+    pub(crate) sending: bool,
+}
+
+impl CommentComposer {
+    pub(crate) fn comment_id(&self) -> &str {
+        match &self.target {
+            CommentTarget::New { comment_id, .. } | CommentTarget::Reply { comment_id } => {
+                comment_id
+            }
+        }
+    }
+
+    pub(crate) fn focus_key(&self) -> String {
+        match &self.target {
+            CommentTarget::New { .. } => NEW_COMMENT_INPUT_KEY.to_owned(),
+            CommentTarget::Reply { comment_id } => reply_input_key(comment_id),
+        }
+    }
+
+    pub(crate) fn anchor(&self) -> Option<&CommentAnchor> {
+        match &self.target {
+            CommentTarget::New { anchor, .. } => Some(anchor),
+            CommentTarget::Reply { .. } => None,
+        }
+    }
 }
 
 /// Structural path token inside `rune_kit::Markdown`'s element tree (`b{n}`, `i{n}`, `th`, `r{n}`, `c{n}`).
@@ -301,13 +341,11 @@ pub(crate) fn highlight_key(comment_id: &str) -> String {
 }
 
 /// Exact memo signature for the highlights drawn over the Markdown body: hashes open quoted
-/// comment anchors, the active comment highlight, and any draft quote anchor. Document-only
-/// comments and replies that don't alter quote anchors leave this hash unchanged, avoiding
-/// unnecessary Markdown rebuilds.
+/// comment anchors and any draft quote anchor. Intentionally omits `active_comment` so clicking
+/// a comment card highlights the card immediately without rebuilding a 500 KB document.
 pub(crate) fn highlight_signature(
     comments: &[CommentThread],
     draft_anchor: Option<&CommentAnchor>,
-    active_comment: Option<&str>,
 ) -> u64 {
     let mut h = DefaultHasher::new();
     for thread in comments {
@@ -320,8 +358,7 @@ pub(crate) fn highlight_signature(
             ..
         } = &thread.anchor
         {
-            let active = active_comment == Some(thread.id.as_str());
-            (thread.id.as_str(), active).hash(&mut h);
+            thread.id.hash(&mut h);
             for seg in segments {
                 (seg.range.start, seg.range.end).hash(&mut h);
             }
@@ -341,13 +378,12 @@ pub(crate) fn highlight_signature(
 pub(crate) fn highlights_for_comments(
     comments: &[CommentThread],
     draft_anchor: Option<&CommentAnchor>,
-    active_comment: Option<&str>,
     k: &Kit,
 ) -> Vec<(Vec<Range<usize>>, Highlight)> {
     let accent = theme::accent(k);
     let passive_bg = accent.subtle;
-    let active_bg = accent.selection;
-    let active_ring = accent.border;
+    let draft_bg = accent.selection;
+    let draft_ring = accent.border;
 
     let mut out = Vec::new();
     for thread in comments {
@@ -364,14 +400,10 @@ pub(crate) fn highlights_for_comments(
             if ranges.is_empty() {
                 continue;
             }
-            let is_active = active_comment == Some(thread.id.as_str());
-            let mut hl = Highlight::new()
-                .bg(if is_active { active_bg } else { passive_bg })
+            let hl = Highlight::new()
+                .bg(passive_bg)
                 .radius(3.0)
                 .key(highlight_key(&thread.id));
-            if is_active {
-                hl = hl.ring(active_ring, 1.0);
-            }
             out.push((ranges, hl));
         }
     }
@@ -380,8 +412,8 @@ pub(crate) fn highlights_for_comments(
         let ranges: Vec<Range<usize>> = segments.iter().map(|s| s.range.clone()).collect();
         if !ranges.is_empty() {
             let hl = Highlight::new()
-                .bg(active_bg)
-                .ring(active_ring, 1.0)
+                .bg(draft_bg)
+                .ring(draft_ring, 1.0)
                 .radius(3.0)
                 .key("comment-anchor-draft");
             out.push((ranges, hl));
@@ -397,7 +429,10 @@ pub(crate) fn build_selection_pill(s: &AppState, cx: &Cx<AppState>, k: &Kit, lay
     let Some(OpenDoc::Artifact(doc)) = &s.open_doc else {
         return;
     };
-    if doc.editing || doc.composing.is_some() || doc.pending_selection.is_none() {
+    if doc.edit.is_some()
+        || doc.composer.is_some()
+        || doc.pending_selection.is_none()
+    {
         return;
     }
     let Some(vp) = cx.layout(VIEWPORT_KEY) else {
@@ -442,8 +477,14 @@ pub(crate) fn build_selection_pill(s: &AppState, cx: &Cx<AppState>, k: &Kit, lay
                 .color(c.text_base)
                 .a11y_hidden(),
         )
+        .child(
+            text("⌘⇧M")
+                .font(k.ty.text_xsmall)
+                .color(c.text_faint)
+                .a11y_hidden(),
+        )
         .label("Comment on selection")
-        .help("Comment on selection");
+        .help("Comment on selection (⌘⇧M)");
 
     layer.push(k.interactive(pill));
 }
@@ -461,8 +502,12 @@ pub(crate) fn comments_panel(
 
     let mut list = col().w_full().gap(10.0);
 
-    if let Some(draft) = &doc.composing {
-        list = list.child(new_comment_card(draft, k));
+    let new_composer = doc
+        .composer
+        .as_ref()
+        .filter(|c| matches!(c.target, CommentTarget::New { .. }));
+    if let Some(composer) = new_composer {
+        list = list.child(new_comment_card(composer, k));
     }
 
     let visible: Vec<&CommentThread> = snap
@@ -471,7 +516,7 @@ pub(crate) fn comments_panel(
         .filter(|t| !t.resolved || doc.show_resolved)
         .collect();
 
-    if visible.is_empty() && doc.composing.is_none() {
+    if visible.is_empty() && new_composer.is_none() {
         list = list.child(
             col()
                 .w_full()
@@ -494,15 +539,10 @@ pub(crate) fn comments_panel(
     } else {
         for thread in visible {
             let active = doc.active_comment.as_deref() == Some(thread.id.as_str());
-            let replying = doc.replying_to.as_deref() == Some(thread.id.as_str());
-            list = list.child(comment_thread_card(
-                thread,
-                active,
-                replying,
-                &doc.reply_draft,
-                doc.pending_reply_msg_id.is_some(),
-                k,
-            ));
+            let reply_composer = doc.composer.as_ref().filter(|c| {
+                matches!(&c.target, CommentTarget::Reply { comment_id } if comment_id == &thread.id)
+            });
+            list = list.child(comment_thread_card(thread, active, reply_composer, k));
         }
     }
 
@@ -613,6 +653,9 @@ pub(crate) fn comments_panel(
     panel.on_focus_within_change(|s: &mut AppState, within, _| {
         if within {
             s.mode = Mode::Insert;
+            s.set_doc_focus(Some(DocFocus::Comment));
+        } else {
+            s.clear_doc_focus(DocFocus::Comment);
         }
     })
 }
@@ -658,42 +701,90 @@ fn quote_snippet(anchor: &CommentAnchor, k: &Kit) -> Option<El> {
     }
 }
 
-fn new_comment_card(draft: &CommentDraft, k: &Kit) -> El {
-    let c = &k.c;
-    let sending = draft.pending_comment_id.is_some();
-    let empty = draft.body.text.trim().is_empty() || sending;
-    let header_label = match &draft.anchor {
-        CommentAnchor::Document => "Document comment",
-        CommentAnchor::Quote { .. } => "New inline comment",
-    };
-
-    let input = TextArea::new(&draft.body)
+/// Shared input + action row for both new comments and replies.
+fn composer_body_and_actions(
+    composer: &CommentComposer,
+    placeholder: &str,
+    batch_key: String,
+    send_key: String,
+    show_cancel: bool,
+    k: &Kit,
+) -> El {
+    let empty = composer.body.text.trim().is_empty() || composer.sending;
+    let input = TextArea::new(&composer.body)
         .label("Comment body")
-        .placeholder("Write a comment…")
+        .placeholder(placeholder)
         .width(None)
         .auto_grow(2, 6)
         .return_inserts_newline(true)
         .on_edit(|s: &mut AppState| match &mut s.open_doc {
-            Some(OpenDoc::Artifact(doc)) => match &mut doc.composing {
-                Some(d) => &mut d.body,
+            Some(OpenDoc::Artifact(doc)) => match &mut doc.composer {
+                Some(c) => &mut c.body,
                 None => &mut s.draft,
             },
             _ => &mut s.draft,
         })
         .on_key_preview(|s: &mut AppState, ev: &KeyEvent, _| {
             if ev.key == Key::Escape {
-                s.cancel_new_comment();
+                s.cancel_comment_composer();
                 return true;
             }
             if ev.key == Key::Enter && (ev.mods.cmd || ev.mods.ctrl) {
-                s.submit_new_comment(ev.mods.shift);
+                s.submit_comment_composer(ev.mods.shift);
                 return true;
             }
             false
         })
         .build(k)
-        .key("artifact-new-comment-input")
+        .key(composer.focus_key())
         .w_full();
+
+    col()
+        .w_full()
+        .gap(6.0)
+        .child(input)
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .justify_end()
+                .children(show_cancel.then(|| {
+                    Button::new("Cancel")
+                        .control_size(ControlSize::Small)
+                        .variant(ButtonVariant::Ghost)
+                        .on_press(|s: &mut AppState| s.cancel_comment_composer())
+                        .build(k)
+                }))
+                .child(
+                    Button::new("Comment")
+                        .control_size(ControlSize::Small)
+                        .variant(ButtonVariant::Neutral)
+                        .disabled(empty)
+                        .help("Save to review batch (⌘↵)")
+                        .on_press(|s: &mut AppState| s.submit_comment_composer(false))
+                        .build(k)
+                        .key(batch_key),
+                )
+                .child(
+                    Button::new("Send now")
+                        .control_size(ControlSize::Small)
+                        .variant(ButtonVariant::Contrast)
+                        .disabled(empty)
+                        .help("Save and send to agent immediately (⇧⌘↵)")
+                        .on_press(|s: &mut AppState| s.submit_comment_composer(true))
+                        .build(k)
+                        .key(send_key),
+                ),
+        )
+}
+
+fn new_comment_card(composer: &CommentComposer, k: &Kit) -> El {
+    let c = &k.c;
+    let anchor = composer.anchor().unwrap_or(&CommentAnchor::Document);
+    let header_label = match anchor {
+        CommentAnchor::Document => "Document comment",
+        CommentAnchor::Quote { .. } => "New inline comment",
+    };
 
     col()
         .key("artifact-new-comment-card")
@@ -718,46 +809,25 @@ fn new_comment_card(draft: &CommentDraft, k: &Kit) -> El {
                         .control_size(ControlSize::Small)
                         .variant(IconButtonVariant::GhostMuted)
                         .label("Cancel comment")
-                        .on_press(|s: &mut AppState| s.cancel_new_comment())
+                        .on_press(|s: &mut AppState| s.cancel_comment_composer())
                         .build(k),
                 ),
         )
-        .children(quote_snippet(&draft.anchor, k))
-        .child(input)
-        .child(
-            row()
-                .w_full()
-                .gap(6.0)
-                .justify_end()
-                .child(
-                    Button::new("Comment")
-                        .control_size(ControlSize::Small)
-                        .variant(ButtonVariant::Neutral)
-                        .disabled(empty)
-                        .help("Save to review batch (⌘↵)")
-                        .on_press(|s: &mut AppState| s.submit_new_comment(false))
-                        .build(k)
-                        .key("artifact-comment-batch"),
-                )
-                .child(
-                    Button::new("Send now")
-                        .control_size(ControlSize::Small)
-                        .variant(ButtonVariant::Contrast)
-                        .disabled(empty)
-                        .help("Save and send to agent immediately (⇧⌘↵)")
-                        .on_press(|s: &mut AppState| s.submit_new_comment(true))
-                        .build(k)
-                        .key("artifact-comment-send-now"),
-                ),
-        )
+        .children(quote_snippet(anchor, k))
+        .child(composer_body_and_actions(
+            composer,
+            "Write a comment…",
+            "artifact-comment-batch".into(),
+            "artifact-comment-send-now".into(),
+            false,
+            k,
+        ))
 }
 
 fn comment_thread_card(
     thread: &CommentThread,
     active: bool,
-    replying: bool,
-    reply_draft: &TextEdit,
-    reply_sending: bool,
+    reply_composer: Option<&CommentComposer>,
     k: &Kit,
 ) -> El {
     let c = &k.c;
@@ -804,74 +874,18 @@ fn comment_thread_card(
         );
     }
 
-    let reply_box = replying.then(|| {
-        let empty = reply_draft.text.trim().is_empty() || reply_sending;
-        let input = TextArea::new(reply_draft)
-            .label("Reply to comment")
-            .placeholder("Write a reply…")
-            .width(None)
-            .auto_grow(2, 5)
-            .return_inserts_newline(true)
-            .on_edit(|s: &mut AppState| match &mut s.open_doc {
-                Some(OpenDoc::Artifact(doc)) => &mut doc.reply_draft,
-                _ => &mut s.draft,
-            })
-            .on_key_preview(|s: &mut AppState, ev: &KeyEvent, _| {
-                if ev.key == Key::Escape {
-                    s.cancel_reply_comment();
-                    return true;
-                }
-                if ev.key == Key::Enter && (ev.mods.cmd || ev.mods.ctrl) {
-                    s.submit_reply_comment(ev.mods.shift);
-                    return true;
-                }
-                false
-            })
-            .build(k)
-            .key(format!("artifact-reply-input-{}", thread.id))
-            .w_full();
-
-        col()
-            .w_full()
-            .gap(6.0)
-            .pt(4.0)
-            .child(input)
-            .child(
-                row()
-                    .w_full()
-                    .gap(6.0)
-                    .justify_end()
-                    .child(
-                        Button::new("Cancel")
-                            .control_size(ControlSize::Small)
-                            .variant(ButtonVariant::Ghost)
-                            .on_press(|s: &mut AppState| s.cancel_reply_comment())
-                            .build(k),
-                    )
-                    .child(
-                        Button::new("Comment")
-                            .control_size(ControlSize::Small)
-                            .variant(ButtonVariant::Neutral)
-                            .disabled(empty)
-                            .help("Add reply to batch (⌘↵)")
-                            .on_press(|s: &mut AppState| s.submit_reply_comment(false))
-                            .build(k)
-                            .key(format!("artifact-reply-batch-{}", thread.id)),
-                    )
-                    .child(
-                        Button::new("Send now")
-                            .control_size(ControlSize::Small)
-                            .variant(ButtonVariant::Contrast)
-                            .disabled(empty)
-                            .help("Send reply immediately (⇧⌘↵)")
-                            .on_press(|s: &mut AppState| s.submit_reply_comment(true))
-                            .build(k)
-                            .key(format!("artifact-reply-send-{}", thread.id)),
-                    ),
-            )
+    let reply_box = reply_composer.map(|composer| {
+        col().w_full().pt(4.0).child(composer_body_and_actions(
+            composer,
+            "Write a reply…",
+            format!("artifact-reply-batch-{}", thread.id),
+            format!("artifact-reply-send-{}", thread.id),
+            true,
+            k,
+        ))
     });
 
-    let actions = (!replying).then(|| {
+    let actions = reply_composer.is_none().then(|| {
         row()
             .w_full()
             .gap(4.0)

@@ -63,16 +63,30 @@ struct ArtifactMeta {
 
 impl ArtifactMeta {
     fn summary(&self) -> ArtifactSummary {
+        self.summary_with_queued(&std::collections::HashSet::new(), false)
+    }
+
+    fn summary_with_queued(
+        &self,
+        pending_in_queue: &std::collections::HashSet<String>,
+        agent_visible_only: bool,
+    ) -> ArtifactSummary {
         let mut open_comments = 0u32;
         let mut unsent_messages = 0u32;
+        let mut queued_messages = 0u32;
         for thread in &self.comments {
-            if !thread.resolved {
+            if thread.resolved {
+                continue;
+            }
+            if !agent_visible_only || thread.messages.iter().any(|m| !m.is_unsent()) {
                 open_comments += 1;
-                unsent_messages += thread
-                    .messages
-                    .iter()
-                    .filter(|m| m.is_unsent())
-                    .count() as u32;
+            }
+            for msg in thread.messages.iter().filter(|m| m.is_unsent()) {
+                if pending_in_queue.contains(&msg.id) {
+                    queued_messages += 1;
+                } else {
+                    unsent_messages += 1;
+                }
             }
         }
         ArtifactSummary {
@@ -85,6 +99,7 @@ impl ArtifactMeta {
             tasks: self.tasks,
             open_comments,
             unsent_messages,
+            queued_messages,
             shared: self.share_token.is_some(),
             updated_at: self.updated_at,
         }
@@ -97,6 +112,7 @@ impl ArtifactMeta {
             missing_on_disk,
             comments: self.comments.clone(),
             share_url: None,
+            share_error: None,
             share_include_comments: self.share_include_comments,
         }
     }
@@ -176,13 +192,52 @@ impl ArtifactStore {
     }
 
     /// Lightweight summaries of all known artifacts, ordered by UUIDv7 creation time.
+    pub(crate) fn summaries_with_queued(
+        &self,
+        pending_in_queue: &std::collections::HashSet<String>,
+    ) -> Vec<ArtifactSummary> {
+        self.entries
+            .values()
+            .map(|e| e.meta.summary_with_queued(pending_in_queue, false))
+            .collect()
+    }
+
+    /// Summaries for agent tools (`list_artifacts`): `open_comments` counts only unresolved
+    /// threads that contain at least one non-unsent message visible to the agent.
+    pub(crate) fn agent_summaries(&self) -> Vec<ArtifactSummary> {
+        let empty = std::collections::HashSet::new();
+        self.entries
+            .values()
+            .map(|e| e.meta.summary_with_queued(&empty, true))
+            .collect()
+    }
+
+    /// Current summary of `id`, subtracting messages currently queued for delivery.
+    pub(crate) fn summary_with_queued(
+        &self,
+        id: &str,
+        pending_in_queue: &std::collections::HashSet<String>,
+    ) -> Option<ArtifactSummary> {
+        self.entries
+            .get(id)
+            .map(|e| e.meta.summary_with_queued(pending_in_queue, false))
+    }
+
+    #[cfg(test)]
     pub(crate) fn summaries(&self) -> Vec<ArtifactSummary> {
         self.entries.values().map(|e| e.meta.summary()).collect()
     }
 
-    /// Current summary of `id`, if known.
+    #[cfg(test)]
     pub(crate) fn summary(&self, id: &str) -> Option<ArtifactSummary> {
         self.entries.get(id).map(|e| e.meta.summary())
+    }
+
+    /// Looks up a tracked repo artifact by canonical physical file path (covering symlinks
+    /// and case-insensitive filesystems).
+    pub(crate) fn find_by_canonical_path(&self, path: &Path) -> Option<String> {
+        let key = canonical_file_key(path);
+        self.repo_index.get(&key).cloned()
     }
 
     /// Looks up a repo-backed artifact by workspace-relative `path`.
@@ -234,34 +289,47 @@ impl ArtifactStore {
     }
 
     /// Enables, updates, or revokes read-only sharing on `id`. Returns
-    /// `(snapshot, revoked_token, active_token)`. Commits memory only after persisting to disk.
+    /// `(snapshot, revoked_token, active_token)`.
+    ///
+    /// When revoking (`enabled == false`), clears the share token from memory FIRST (without
+    /// needing to read `body.md`) so even if disk persistence fails, a revoked token can never
+    /// be republished by a later edit.
     pub(crate) fn set_sharing(
         &mut self,
         id: &str,
         enabled: bool,
         include_comments: bool,
     ) -> Result<(ArtifactSnapshot, Option<String>, Option<String>), String> {
-        let (snapshot, (revoked, active)) = self.mutate_meta(id, |meta, _| {
-            let res = if enabled {
-                let token = meta.share_token.clone().unwrap_or_else(|| {
-                    format!(
-                        "{}{}",
-                        armada_proto::new_id().replace('-', ""),
-                        armada_proto::new_id().replace('-', "")
-                    )
-                });
-                meta.share_token = Some(token.clone());
-                meta.share_include_comments = include_comments;
-                (None, Some(token))
-            } else {
-                let old = meta.share_token.take();
-                meta.share_include_comments = false;
-                (old, None)
+        if !enabled {
+            validate_id(id, "artifact_id")?;
+            let (revoked, meta, missing) = {
+                let entry = self
+                    .entries
+                    .get_mut(id)
+                    .ok_or_else(|| "Artifact not found".to_owned())?;
+                let old = entry.meta.share_token.take();
+                entry.meta.share_include_comments = false;
+                entry.meta.updated_at = unix_now();
+                (old, entry.meta.clone(), entry.missing_on_disk)
             };
+            self.persist_meta(&meta)?;
+            let body = std::fs::read_to_string(self.cache_body_path(id)).unwrap_or_default();
+            return Ok((meta.snapshot(body, missing), revoked, None));
+        }
+        let (snapshot, active) = self.mutate_meta(id, |meta, _| {
+            let token = meta.share_token.clone().unwrap_or_else(|| {
+                format!(
+                    "{}{}",
+                    armada_proto::new_id().replace('-', ""),
+                    armada_proto::new_id().replace('-', "")
+                )
+            });
+            meta.share_token = Some(token.clone());
+            meta.share_include_comments = include_comments;
             meta.updated_at = unix_now();
-            Ok(res)
+            Ok(Some(token))
         })?;
-        Ok((snapshot, revoked, active))
+        Ok((snapshot, None, active))
     }
 
     /// Returns `(token, snapshot, include_comments)` for every currently shared artifact, so
@@ -507,16 +575,17 @@ impl ArtifactStore {
         let (_, full) = validate_repo_path(&ws_canon, &path)?;
         write_repo_file(&full, &body)?;
         let new_key = canonical_file_key(&full);
+        let mut next_meta = self.entries.get(id).expect("checked").meta.clone();
+        next_meta.updated_at = unix_now();
+        self.persist_meta(&next_meta)?;
         let entry = self.entries.get_mut(id).expect("checked");
         if let Some(old_key) = entry.repo_key.replace(new_key.clone()) {
             self.repo_index.remove(&old_key);
         }
         self.repo_index.insert(new_key, id.to_owned());
         entry.missing_on_disk = false;
-        entry.meta.updated_at = unix_now();
-        let meta = entry.meta.clone();
-        self.persist_meta(&meta)?;
-        Ok(meta.snapshot(body, false))
+        entry.meta = next_meta.clone();
+        Ok(next_meta.snapshot(body, false))
     }
 
     /// Moves `id` between `Global` and `Repo { path }` without changing its ID or comments.
@@ -528,7 +597,7 @@ impl ArtifactStore {
     ) -> Result<ArtifactSnapshot, String> {
         validate_id(id, "artifact_id")?;
         let (body, _) = self.revalidate(id)?;
-        let (ws_canon, old_storage, old_key) = {
+        let (ws_canon, old_storage, old_key, mut next_meta) = {
             let entry = self
                 .entries
                 .get(id)
@@ -537,6 +606,7 @@ impl ArtifactStore {
                 canonical_workspace(Path::new(&entry.meta.workspace)),
                 entry.meta.storage.clone(),
                 entry.repo_key.clone(),
+                entry.meta.clone(),
             )
         };
         if old_storage == storage {
@@ -565,21 +635,21 @@ impl ArtifactStore {
             }
         };
 
+        next_meta.storage = new_storage;
+        next_meta.updated_at = unix_now();
+        self.persist_meta_and_cache(&next_meta, &body)?;
+
         if let Some(old_key) = old_key {
             self.repo_index.remove(&old_key);
         }
         if let Some(key) = &new_key {
             self.repo_index.insert(key.clone(), id.to_owned());
         }
-
         let entry = self.entries.get_mut(id).expect("checked");
-        entry.meta.storage = new_storage;
-        entry.meta.updated_at = unix_now();
+        entry.meta = next_meta.clone();
         entry.missing_on_disk = false;
         entry.repo_key = new_key;
-        let meta = entry.meta.clone();
-        self.persist_meta_and_cache(&meta, &body)?;
-        Ok(meta.snapshot(body, false))
+        Ok(next_meta.snapshot(body, false))
     }
 
     /// Deletes an artifact's metadata (and global body) on disk BEFORE mutating in-memory state.
@@ -630,15 +700,15 @@ impl ArtifactStore {
             .collect();
         let mut updated = Vec::with_capacity(ids.len());
         for id in ids {
-            let meta = {
-                let Some(entry) = self.entries.get_mut(&id) else {
-                    continue;
-                };
-                entry.meta.thread_id = None;
-                entry.meta.clone()
+            let Some(mut next_meta) = self.entries.get(&id).map(|e| e.meta.clone()) else {
+                continue;
             };
-            if self.persist_meta(&meta).is_ok() {
-                updated.push(meta.summary());
+            next_meta.thread_id = None;
+            if self.persist_meta(&next_meta).is_ok() {
+                if let Some(entry) = self.entries.get_mut(&id) {
+                    entry.meta = next_meta.clone();
+                }
+                updated.push(next_meta.summary());
             }
         }
         updated
@@ -683,14 +753,19 @@ impl ArtifactStore {
         .map(|(snap, ())| snap)
     }
 
-    /// Appends a reply message to an existing comment thread.
-    pub(crate) fn reply_comment(
+    /// Atomically appends a reply and optionally marks the comment thread resolved in one
+    /// `mutate_meta` transaction. When `resolve && reject_if_unsent` and the thread has unsent
+    /// user drafts, fails BEFORE mutating or saving so retries never post duplicate replies.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn reply_comment_with_resolve(
         &mut self,
         artifact_id: &str,
         comment_id: &str,
         message_id: String,
         author: CommentAuthor,
         body: String,
+        resolve: bool,
+        reject_if_unsent: bool,
     ) -> Result<ArtifactSnapshot, String> {
         validate_id(comment_id, "comment_id")?;
         validate_id(&message_id, "message_id")?;
@@ -702,6 +777,16 @@ impl ArtifactStore {
             if thread.messages.iter().any(|m| m.id == message_id) {
                 return Err(format!("Comment message {message_id} already exists"));
             }
+            if resolve
+                && reject_if_unsent
+                && thread.messages.iter().any(CommentMessage::is_unsent)
+            {
+                return Err(
+                    "Cannot resolve comment thread while it has unsent user drafts; reply with \
+                     `resolve: false` or wait for the user to send their drafts"
+                        .into(),
+                );
+            }
             let now = unix_now();
             let dispatched_at = matches!(author, CommentAuthor::Agent { .. }).then_some(now);
             thread.messages.push(CommentMessage {
@@ -711,13 +796,35 @@ impl ArtifactStore {
                 created_at: now,
                 dispatched_at,
             });
-            if thread.resolved {
+            if resolve {
+                thread.resolved = true;
+            } else if thread.resolved {
                 thread.resolved = false;
             }
             meta.updated_at = now;
             Ok(())
         })
         .map(|(snap, ())| snap)
+    }
+
+    /// Appends a reply message to an existing comment thread.
+    pub(crate) fn reply_comment(
+        &mut self,
+        artifact_id: &str,
+        comment_id: &str,
+        message_id: String,
+        author: CommentAuthor,
+        body: String,
+    ) -> Result<ArtifactSnapshot, String> {
+        self.reply_comment_with_resolve(
+            artifact_id,
+            comment_id,
+            message_id,
+            author,
+            body,
+            false,
+            false,
+        )
     }
 
     /// Marks a comment thread resolved or reopened. When `reject_if_unsent` is true (used by
@@ -946,33 +1053,36 @@ impl ArtifactStore {
         new_title: Option<String>,
         body: String,
     ) -> Result<ArtifactSnapshot, String> {
-        let (storage, workspace) = {
+        let (storage, workspace, mut next_meta) = {
             let entry = self
                 .entries
                 .get(id)
                 .ok_or_else(|| "Artifact not found".to_owned())?;
-            (entry.meta.storage.clone(), entry.meta.workspace.clone())
+            (
+                entry.meta.storage.clone(),
+                entry.meta.workspace.clone(),
+                entry.meta.clone(),
+            )
         };
         if let ArtifactStorage::Repo { path } = &storage {
             let ws = canonical_workspace(Path::new(&workspace));
             let (_, full) = validate_repo_path(&ws, path)?;
             write_repo_file(&full, &body)?;
         }
-        let meta = {
-            let entry = self.entries.get_mut(id).expect("checked");
-            if let Some(t) = new_title {
-                entry.meta.title = t;
-            }
-            entry.meta.revision += 1;
-            entry.meta.content_hash = content_hash(body.as_bytes());
-            entry.meta.tasks = count_tasks(&body);
-            entry.meta.updated_at = unix_now();
+        if let Some(t) = new_title {
+            next_meta.title = t;
+        }
+        next_meta.revision += 1;
+        next_meta.content_hash = content_hash(body.as_bytes());
+        next_meta.tasks = count_tasks(&body);
+        next_meta.updated_at = unix_now();
+        reanchor_all(&mut next_meta.comments, &body);
+        self.persist_meta_and_cache(&next_meta, &body)?;
+        if let Some(entry) = self.entries.get_mut(id) {
+            entry.meta = next_meta.clone();
             entry.missing_on_disk = false;
-            reanchor_all(&mut entry.meta.comments, &body);
-            entry.meta.clone()
-        };
-        self.persist_meta_and_cache(&meta, &body)?;
-        Ok(meta.snapshot(body, false))
+        }
+        Ok(next_meta.snapshot(body, false))
     }
 }
 

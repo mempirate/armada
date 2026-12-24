@@ -125,21 +125,35 @@ impl ThreadServer {
 
     /// The MCP servers for `thread`'s agent, as ACP's `mcpServers` lists them.
     pub(crate) fn for_thread(&self, thread: &str) -> Vec<Value> {
+        let entry = |name: String, args: Vec<&str>| {
+            json!({
+                "name": name,
+                "command": self.program,
+                "args": args,
+                "env": [{"name": ADDR, "value": self.addr.to_string()}],
+            })
+        };
         vec![
-            json!({
-                "name": server_name(thread),
-                "command": self.program,
-                "args": ["mcp", thread],
-                "env": [{"name": ADDR, "value": self.addr.to_string()}],
-            }),
-            json!({
-                "name": artifacts_server_name(thread),
-                "command": self.program,
-                "args": ["mcp", "artifacts", thread],
-                "env": [{"name": ADDR, "value": self.addr.to_string()}],
-            }),
+            entry(server_name(thread), vec!["mcp", thread]),
+            entry(
+                artifacts_server_name(thread),
+                vec!["mcp", "artifacts", thread],
+            ),
         ]
     }
+}
+
+fn dispatch_call<C>(
+    parse: Result<C, String>,
+    send: impl FnOnce(C, oneshot::Sender<Answer>),
+) -> Answer {
+    parse.and_then(|call| {
+        let (reply, answer) = oneshot::channel();
+        send(call, reply);
+        answer
+            .blocking_recv()
+            .unwrap_or_else(|_| Err(threads::STOPPING.to_owned()))
+    })
 }
 
 /// Answers the call that comes over `stream`.
@@ -150,42 +164,50 @@ fn answer(
 ) {
     let _ = stream.set_read_timeout(Some(CALL_TIMEOUT));
     let mut line = String::new();
-    let read = BufReader::new(stream.take(CALL_LIMIT)).read_line(&mut line);
-    // Anything else that connects is hung up on.
-    let Some(asked) = read
-        .ok()
-        .and_then(|_| serde_json::from_str::<Asked>(&line).ok())
-    else {
+    let Ok(bytes) = BufReader::new(stream.take(CALL_LIMIT)).read_line(&mut line) else {
+        return;
+    };
+    if bytes == 0 {
+        return;
+    }
+    let mut stream = stream;
+    if !line.ends_with('\n') && bytes as u64 >= CALL_LIMIT {
+        let err: Answer = Err(format!(
+            "Tool call exceeded maximum size ({} KiB)",
+            CALL_LIMIT / 1024
+        ));
+        let _ = writeln!(stream, "{}", json!(err));
+        return;
+    }
+    // Anything else that connects (e.g. HTTP probe) is hung up on.
+    let Ok(asked) = serde_json::from_str::<Asked>(&line) else {
         return;
     };
     let answer = if threads::TOOLS.contains(&asked.tool.as_str()) {
-        threads::Call::parse(&asked.tool, asked.arguments).and_then(|call| {
-            let (reply, answer) = oneshot::channel();
-            threads_req(threads::Request {
-                caller: asked.thread,
-                call,
-                reply,
-            });
-            answer
-                .blocking_recv()
-                .unwrap_or_else(|_| Err(threads::STOPPING.to_owned()))
-        })
+        dispatch_call(
+            threads::Call::parse(&asked.tool, asked.arguments),
+            |call, reply| {
+                threads_req(threads::Request {
+                    caller: asked.thread,
+                    call,
+                    reply,
+                });
+            },
+        )
     } else if artifact_tools::TOOLS.contains(&asked.tool.as_str()) {
-        artifact_tools::Call::parse(&asked.tool, asked.arguments).and_then(|call| {
-            let (reply, answer) = oneshot::channel();
-            artifacts_req(artifact_tools::Request {
-                caller: asked.thread,
-                call,
-                reply,
-            });
-            answer
-                .blocking_recv()
-                .unwrap_or_else(|_| Err(threads::STOPPING.to_owned()))
-        })
+        dispatch_call(
+            artifact_tools::Call::parse(&asked.tool, asked.arguments),
+            |call, reply| {
+                artifacts_req(artifact_tools::Request {
+                    caller: asked.thread,
+                    call,
+                    reply,
+                });
+            },
+        )
     } else {
         Err(format!("There is no tool `{}`", asked.tool))
     };
-    let mut stream = stream;
     let _ = writeln!(stream, "{}", json!(answer));
 }
 

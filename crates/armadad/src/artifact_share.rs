@@ -10,7 +10,8 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, RwLock, mpsc};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use armada_proto::{ArtifactSnapshot, ArtifactStorage, CommentAnchor, CommentAuthor};
@@ -19,7 +20,6 @@ use rune_mermaid::DiagramStyle;
 use serde_json::Value;
 
 use crate::Inbox;
-use crate::clients::ClientId;
 
 /// Default loopback port for serving shared read-only artifact HTML to Tailscale Serve.
 pub(crate) const DEFAULT_SHARE_PORT: u16 = 7743;
@@ -31,111 +31,56 @@ const SHARE_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src 
 const MAX_HTTP_REQ_BYTES: u64 = 8 * 1024;
 /// Maximum simultaneous loopback HTTP connections handled by the share server.
 const MAX_CONCURRENT_CONNS: usize = 32;
+/// Maximum total wall-clock time for reading an HTTP request and writing its response.
+const HTTP_DEADLINE: Duration = Duration::from_secs(5);
 /// Hard timeout for each `tailscale` CLI invocation so interactive prompts never hang shutdown.
 const TAILSCALE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Standard macOS Tailscale app bundle CLI fallback when `tailscale` is not on `PATH`.
 const MACOS_TAILSCALE_APP_BIN: &str = "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
 
-/// Desired state of Tailscale Serve's `/a` route, coalesced by [`TailscaleWorker`].
-#[derive(Clone, Debug)]
-enum DesiredServe {
-    Enable {
-        port: u16,
-        client: Option<ClientId>,
-        artifact_id: Option<String>,
-    },
-    Disable {
-        port: u16,
-    },
-}
-
-struct WorkerState {
-    desired: Option<DesiredServe>,
-    shutdown: bool,
-}
-
-/// Runs Tailscale Serve CLI operations one at a time in order on a single dedicated worker thread,
-/// coalescing rapid enable/disable toggles so routes never end up out of order.
+/// Runs Tailscale Serve CLI operations one at a time on a dedicated worker thread, coalescing
+/// rapid enable/disable toggles to the latest numbered request `(seq, enable)`.
 pub(crate) struct TailscaleWorker {
-    state: Arc<(Mutex<WorkerState>, Condvar)>,
+    tx: Option<mpsc::Sender<(u64, bool)>>,
+    join: Option<JoinHandle<()>>,
 }
 
 impl TailscaleWorker {
-    pub(crate) fn spawn(inbox: nanocode_sync::mpsc::UnboundedSender<Inbox>) -> Self {
-        let state = Arc::new((
-            Mutex::new(WorkerState {
-                desired: None,
-                shutdown: false,
-            }),
-            Condvar::new(),
-        ));
-        let shared = Arc::clone(&state);
-        let _ = std::thread::Builder::new()
+    pub(crate) fn spawn(port: u16, inbox: nanocode_sync::mpsc::UnboundedSender<Inbox>) -> Self {
+        let (tx, rx) = mpsc::channel::<(u64, bool)>();
+        let join = std::thread::Builder::new()
             .name("armada-tailscale-serve".into())
             .spawn(move || {
-                let (lock, cv) = &*shared;
-                loop {
-                    let next = {
-                        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        while guard.desired.is_none() && !guard.shutdown {
-                            guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
-                        }
-                        if guard.shutdown {
-                            return;
-                        }
-                        guard.desired.take()
-                    };
-                    let Some(cmd) = next else { continue };
-                    match cmd {
-                        DesiredServe::Enable {
-                            port,
-                            client,
-                            artifact_id,
-                        } => {
-                            let result = enable_tailscale_serve(port);
-                            let _ = inbox.send(Inbox::TailscaleShareReady {
-                                client,
-                                artifact_id,
-                                result,
-                            });
-                        }
-                        DesiredServe::Disable { port } => {
-                            disable_tailscale_serve(port);
-                        }
+                while let Ok(mut next) = rx.recv() {
+                    // Coalesce burst toggles to the latest requested state.
+                    while let Ok(newer) = rx.try_recv() {
+                        next = newer;
+                    }
+                    let (seq, enable) = next;
+                    if enable {
+                        let result = enable_tailscale_serve(port);
+                        let _ = inbox.send(Inbox::TailscaleShareReady { seq, result });
+                    } else {
+                        disable_tailscale_serve(port);
                     }
                 }
-            });
-        Self { state }
+            })
+            .ok();
+        Self { tx: Some(tx), join }
     }
 
-    pub(crate) fn request_enable(
-        &self,
-        port: u16,
-        client: Option<ClientId>,
-        artifact_id: Option<String>,
-    ) {
-        let (lock, cv) = &*self.state;
-        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        guard.desired = Some(DesiredServe::Enable {
-            port,
-            client,
-            artifact_id,
-        });
-        cv.notify_one();
+    pub(crate) fn request(&self, seq: u64, enable: bool) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send((seq, enable));
+        }
     }
 
-    pub(crate) fn request_disable(&self, port: u16) {
-        let (lock, cv) = &*self.state;
-        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        guard.desired = Some(DesiredServe::Disable { port });
-        cv.notify_one();
-    }
-
-    pub(crate) fn shut_down(&self) {
-        let (lock, cv) = &*self.state;
-        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        guard.shutdown = true;
-        cv.notify_one();
+    /// Closes the command channel and waits for any in-flight or queued disable to finish.
+    pub(crate) fn shut_down(&mut self) {
+        self.tx.take();
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
     }
 }
 
@@ -147,6 +92,8 @@ pub(crate) struct ShareHub {
     listener_started: bool,
     dns_name: Option<String>,
     serve_active: bool,
+    last_error: Option<String>,
+    seq: u64,
     worker: Option<TailscaleWorker>,
 }
 
@@ -160,13 +107,15 @@ impl ShareHub {
             .and_then(|s| s.parse::<u16>().ok())
             .filter(|&p| p > 0)
             .unwrap_or(DEFAULT_SHARE_PORT);
-        let worker = allow_tailscale.then(|| TailscaleWorker::spawn(inbox));
+        let worker = allow_tailscale.then(|| TailscaleWorker::spawn(port, inbox));
         Self {
             port,
             cache: Arc::new(RwLock::new(HashMap::new())),
             listener_started: false,
             dns_name: None,
             serve_active: false,
+            last_error: None,
+            seq: 0,
             worker,
         }
     }
@@ -179,29 +128,52 @@ impl ShareHub {
         self.worker.is_some()
     }
 
-    pub(crate) fn set_tailscale_ready(&mut self, dns_name: String) {
-        self.dns_name = Some(dns_name);
-        self.serve_active = true;
+    pub(crate) fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
     }
 
-    pub(crate) fn set_serve_inactive(&mut self) {
+    pub(crate) fn set_error(&mut self, err: Option<String>) {
+        self.last_error = err;
+    }
+
+    /// Applies an enable result if `seq` matches the latest request (ignoring outdated results).
+    pub(crate) fn apply_ready(&mut self, seq: u64, result: Result<String, String>) -> bool {
+        if seq != self.seq || self.active_count() == 0 {
+            return false;
+        }
+        match result {
+            Ok(dns_name) => {
+                self.dns_name = Some(dns_name);
+                self.serve_active = true;
+                self.last_error = None;
+            }
+            Err(err) => {
+                self.serve_active = false;
+                self.last_error = Some(err);
+            }
+        }
+        true
+    }
+
+    pub(crate) fn request_enable(&mut self) {
+        self.seq = self.seq.wrapping_add(1);
+        self.last_error = None;
+        if let Some(worker) = &self.worker {
+            worker.request(self.seq, true);
+        }
+    }
+
+    pub(crate) fn request_disable(&mut self) {
+        self.seq = self.seq.wrapping_add(1);
         self.serve_active = false;
-    }
-
-    pub(crate) fn request_enable(&self, client: Option<ClientId>, artifact_id: Option<String>) {
+        self.last_error = None;
         if let Some(worker) = &self.worker {
-            worker.request_enable(self.port, client, artifact_id);
+            worker.request(self.seq, false);
         }
     }
 
-    pub(crate) fn request_disable(&self) {
-        if let Some(worker) = &self.worker {
-            worker.request_disable(self.port);
-        }
-    }
-
-    pub(crate) fn shut_down(&self) {
-        if let Some(worker) = &self.worker {
+    pub(crate) fn shut_down(&mut self) {
+        if let Some(worker) = &mut self.worker {
             worker.shut_down();
         }
     }
@@ -271,17 +243,43 @@ impl ShareHub {
     }
 }
 
-/// Handles one HTTP/1.1 connection on the loopback share server within strict byte and time caps.
+/// Wraps a `TcpStream` with a single overall deadline so slow-drip clients cannot extend
+/// a connection indefinitely across multiple reads.
+struct DeadlineReader<'a> {
+    stream: &'a TcpStream,
+    deadline: Instant,
+}
+
+impl Read for DeadlineReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let Some(remaining) = self.deadline.checked_duration_since(Instant::now()) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "request deadline exceeded",
+            ));
+        };
+        let _ = self.stream.set_read_timeout(Some(remaining));
+        (&*self.stream).read(buf)
+    }
+}
+
+/// Handles one HTTP/1.1 connection on the loopback share server within strict byte and wall-clock caps.
 fn serve_connection(mut stream: TcpStream, cache: &RwLock<HashMap<String, String>>) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let deadline = Instant::now() + HTTP_DEADLINE;
     let response = {
-        let limited = (&stream).take(MAX_HTTP_REQ_BYTES);
+        let limited = DeadlineReader {
+            stream: &stream,
+            deadline,
+        }
+        .take(MAX_HTTP_REQ_BYTES);
         let mut reader = BufReader::new(limited);
         handle_http_request(&mut reader, cache)
     };
-    let _ = stream.write_all(response.as_bytes());
-    let _ = stream.flush();
+    if let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        let _ = stream.set_write_timeout(Some(remaining));
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.flush();
+    }
 }
 
 /// Reads an HTTP/1.1 request line + headers up to the blank line within [`MAX_HTTP_REQ_BYTES`],
@@ -421,32 +419,44 @@ pub(crate) fn tailscale_bin() -> Result<PathBuf, String> {
     ))
 }
 
-/// Runs a `tailscale` subprocess with a hard [`TAILSCALE_TIMEOUT`], killing the child if it hangs
-/// (e.g. waiting on an interactive "Enable Serve" confirmation prompt), and returns `(ok, text)`.
+/// Runs a `tailscale` subprocess with a hard [`TAILSCALE_TIMEOUT`], reading stdout and stderr
+/// concurrently on background threads so large outputs (e.g. big tailnets) never deadlock the pipe,
+/// and setting `TAILSCALE_BE_CLI=1` so the macOS Tailscale app binary runs in CLI mode.
 fn run_tailscale(bin: &Path, args: &[&str]) -> Result<(bool, String, String), String> {
     let mut child = Command::new(bin)
         .args(args)
+        .env("TAILSCALE_BE_CLI", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|err| format!("Could not start `{} {}`: {err}", bin.display(), args.join(" ")))?;
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let out_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut p) = stdout_pipe.take() {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut p) = stderr_pipe.take() {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+
     let deadline = Instant::now() + TAILSCALE_TIMEOUT;
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => {
-                let out = child
-                    .wait_with_output()
-                    .map_err(|err| format!("Reading tailscale output: {err}"))?;
-                return Ok((
-                    out.status.success(),
-                    String::from_utf8_lossy(&out.stdout).into_owned(),
-                    String::from_utf8_lossy(&out.stderr).into_owned(),
-                ));
-            }
+            Ok(Some(status)) => break status,
             Ok(None) if Instant::now() >= deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = out_reader.join();
+                let _ = err_reader.join();
                 return Err(format!(
                     "`tailscale {}` timed out after {}s (Serve may need to be enabled for your \
                      tailnet in the Tailscale admin console)",
@@ -454,14 +464,19 @@ fn run_tailscale(bin: &Path, args: &[&str]) -> Result<(bool, String, String), St
                     TAILSCALE_TIMEOUT.as_secs()
                 ));
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
             Err(err) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = out_reader.join();
+                let _ = err_reader.join();
                 return Err(format!("Waiting on tailscale: {err}"));
             }
         }
-    }
+    };
+    let stdout = String::from_utf8_lossy(&out_reader.join().unwrap_or_default()).into_owned();
+    let stderr = String::from_utf8_lossy(&err_reader.join().unwrap_or_default()).into_owned();
+    Ok((status.success(), stdout, stderr))
 }
 
 fn format_cli_detail(stdout: &str, stderr: &str) -> String {
@@ -475,16 +490,18 @@ fn format_cli_detail(stdout: &str, stderr: &str) -> String {
     }
 }
 
-/// Strictly inspects `tailscale serve status --json`:
+/// Inspects `tailscale serve status --json` and returns `Ok(has_our_route)`:
 /// - Fails on unreadable/malformed non-empty JSON (never treats parse errors as "no conflict").
-/// - Refuses if Funnel (`AllowFunnel`) is enabled on `:443` (Serve would disable Funnel or expose
-///   `/a` publicly).
-/// - Refuses if `/a` on `:443` is mapped to a file path, text handler, or any proxy other than
-///   `expected_target`.
-pub(crate) fn parse_serve_safety(status_json: &str, expected_target: &str) -> Result<(), String> {
+/// - When `reject_funnel` is true, refuses if Funnel (`AllowFunnel`) is enabled on `:443`.
+/// - Refuses if `/a` on `:443` is mapped to any handler other than our exact `expected_target`.
+pub(crate) fn inspect_serve_route(
+    status_json: &str,
+    expected_target: &str,
+    reject_funnel: bool,
+) -> Result<bool, String> {
     let trimmed = status_json.trim();
     if trimmed.is_empty() || trimmed == "{}" || trimmed == "null" {
-        return Ok(());
+        return Ok(false);
     }
     let val: Value = serde_json::from_str(trimmed).map_err(|err| {
         format!(
@@ -492,7 +509,9 @@ pub(crate) fn parse_serve_safety(status_json: &str, expected_target: &str) -> Re
              Tailscale Serve configuration"
         )
     })?;
-    if let Some(funnel) = val.get("AllowFunnel").and_then(Value::as_object) {
+    if reject_funnel
+        && let Some(funnel) = val.get("AllowFunnel").and_then(Value::as_object)
+    {
         for (host_port, enabled) in funnel {
             if enabled.as_bool() == Some(true) && host_port.ends_with(":443") {
                 return Err(format!(
@@ -502,6 +521,7 @@ pub(crate) fn parse_serve_safety(status_json: &str, expected_target: &str) -> Re
             }
         }
     }
+    let mut found_ours = false;
     if let Some(web) = val.get("Web").and_then(Value::as_object) {
         for (host_port, host_cfg) in web {
             if !host_port.ends_with(":443") {
@@ -531,9 +551,15 @@ pub(crate) fn parse_serve_safety(status_json: &str, expected_target: &str) -> Re
                      tailscale serve --bg --set-path {SHARE_PATH_PREFIX} {expected_target}"
                 ));
             }
+            found_ours = true;
         }
     }
-    Ok(())
+    Ok(found_ours)
+}
+
+#[cfg(test)]
+pub(crate) fn parse_serve_safety(status_json: &str, expected_target: &str) -> Result<(), String> {
+    inspect_serve_route(status_json, expected_target, true).map(|_| ())
 }
 
 /// Extracts a verified online MagicDNS hostname from `tailscale status --json`, rejecting
@@ -565,12 +591,13 @@ pub(crate) fn parse_online_dns_name(status_json: &str) -> Result<String, String>
 }
 
 /// Configures Tailscale Serve for `/a -> http://127.0.0.1:<port>/a` (restoring the `/a` prefix
-/// stripped by Serve) and returns the node's confirmed MagicDNS hostname.
+/// stripped by Serve), verifies the route actually appeared in `serve status`, and returns the
+/// node's confirmed MagicDNS hostname.
 pub(crate) fn enable_tailscale_serve(port: u16) -> Result<String, String> {
     let bin = tailscale_bin()?;
     let target = format!("http://127.0.0.1:{port}{SHARE_PATH_PREFIX}");
 
-    let (ok, stdout, stderr) = run_tailscale(&bin, &["status", "--json"])?;
+    let (ok, stdout, stderr) = run_tailscale(&bin, &["status", "--json", "--peers=false"])?;
     if !ok {
         return Err(format!(
             "Tailscale is not ready: {}",
@@ -586,7 +613,7 @@ pub(crate) fn enable_tailscale_serve(port: u16) -> Result<String, String> {
             format_cli_detail(&serve_out, &serve_err)
         ));
     }
-    parse_serve_safety(&serve_out, &target)?;
+    inspect_serve_route(&serve_out, &target, true)?;
 
     let (en_ok, en_out, en_err) = run_tailscale(
         &bin,
@@ -598,11 +625,28 @@ pub(crate) fn enable_tailscale_serve(port: u16) -> Result<String, String> {
             format_cli_detail(&en_out, &en_err)
         ));
     }
+
+    // Confirm the route is actually registered (Tailscale may exit 0 while printing an
+    // admin-console URL to enable Serve on the tailnet).
+    let (verify_ok, verify_out, verify_err) = run_tailscale(&bin, &["serve", "status", "--json"])?;
+    if !verify_ok {
+        return Err(format!(
+            "Could not verify Tailscale Serve route: {}",
+            format_cli_detail(&verify_out, &verify_err)
+        ));
+    }
+    let active = inspect_serve_route(&verify_out, &target, true)?;
+    if !active {
+        let detail = format_cli_detail(&en_out, &en_err);
+        return Err(format!(
+            "Tailscale Serve did not activate `{SHARE_PATH_PREFIX}`: {detail}"
+        ));
+    }
     Ok(dns_name)
 }
 
-/// Tears down Armada's `/a` Tailscale Serve handler once no shared artifacts remain, re-checking
-/// route ownership first so a foreign `/a` route is never deleted.
+/// Tears down Armada's `/a` Tailscale Serve handler once no shared artifacts remain, checking
+/// ownership only (even if Funnel is enabled, Armada should still remove its own route).
 pub(crate) fn disable_tailscale_serve(port: u16) {
     let Ok(bin) = tailscale_bin() else {
         return;
@@ -611,7 +655,7 @@ pub(crate) fn disable_tailscale_serve(port: u16) {
     let Ok((ok, stdout, _)) = run_tailscale(&bin, &["serve", "status", "--json"]) else {
         return;
     };
-    if !ok || parse_serve_safety(&stdout, &target).is_err() {
+    if !ok || !matches!(inspect_serve_route(&stdout, &target, false), Ok(true)) {
         return;
     }
     let _ = run_tailscale(&bin, &["serve", "--set-path", SHARE_PATH_PREFIX, "off"]);
@@ -706,7 +750,9 @@ fn render_markdown_body(src: &str) -> String {
     // so nested links/tags inside image alt text can never break out of the `alt="..."` attribute.
     let mut image_alt: Option<(Option<String>, String)> = None;
     let mut in_table_head = false;
-    let mut pending_li: Option<String> = None;
+    // `(buf, had_paragraph)` handles both tight lists (`<li>...`) and loose lists (`<li><p>...`)
+    // where `[~] ` may be split across multiple `Event::Text` tokens.
+    let mut pending_li: Option<(String, bool)> = None;
 
     for event in Parser::new_ext(src, opts) {
         if in_mermaid {
@@ -754,41 +800,48 @@ fn render_markdown_body(src: &str) -> String {
             continue;
         }
 
-        // Handle GFM task markers and Rune's `[~] ` in-progress task items (which `rune-markdown`
-        // may split across multiple `Event::Text` tokens).
-        if let Some(mut buf) = pending_li.take() {
+        // Handle GFM task markers and Rune's `[~] ` in-progress task items (including loose lists
+        // where `Start(Tag::Paragraph)` precedes the first text token).
+        if let Some((mut buf, had_p)) = pending_li.take() {
             match &event {
+                Event::Start(Tag::Paragraph) if buf.is_empty() && !had_p => {
+                    pending_li = Some((buf, true));
+                    continue;
+                }
                 Event::TaskListMarker(checked) if buf.is_empty() => {
                     let (cls, mark) = if *checked {
                         ("task-box done", "&#10003;")
                     } else {
                         ("task-box", "&nbsp;")
                     };
+                    let p = if had_p { "<p>" } else { "" };
                     let _ = write!(
                         out,
-                        "<li class=\"task-item\"><span class=\"{cls}\">{mark}</span>"
+                        "<li class=\"task-item\">{p}<span class=\"{cls}\">{mark}</span>"
                     );
                     continue;
                 }
                 Event::Text(t) => {
                     buf.push_str(t);
                     if let Some(rest) = buf.strip_prefix("[~] ") {
-                        out.push_str(
-                            "<li class=\"task-item\"><span class=\"task-box active\">&#9679;</span>",
+                        let p = if had_p { "<p>" } else { "" };
+                        let _ = write!(
+                            out,
+                            "<li class=\"task-item\">{p}<span class=\"task-box active\">&#9679;</span>"
                         );
                         out.push_str(&escape_html(rest));
                         continue;
                     }
                     if "[~] ".starts_with(&buf) {
-                        pending_li = Some(buf);
+                        pending_li = Some((buf, had_p));
                         continue;
                     }
-                    out.push_str("<li>");
+                    out.push_str(if had_p { "<li><p>" } else { "<li>" });
                     out.push_str(&escape_html(&buf));
                     continue;
                 }
                 _ => {
-                    out.push_str("<li>");
+                    out.push_str(if had_p { "<li><p>" } else { "<li>" });
                     if !buf.is_empty() {
                         out.push_str(&escape_html(&buf));
                     }
@@ -830,7 +883,7 @@ fn render_markdown_body(src: &str) -> String {
                     let _ = write!(out, "<ol start=\"{start}\">");
                 }
                 Tag::Item => {
-                    pending_li = Some(String::new());
+                    pending_li = Some((String::new(), false));
                 }
                 Tag::Table(_) => out.push_str("<table>"),
                 Tag::TableHead => {
@@ -1028,6 +1081,7 @@ mod tests {
                 },
                 open_comments: comments.len() as u32,
                 unsent_messages: 0,
+                queued_messages: 0,
                 shared: true,
                 updated_at: 1_700_000_000,
             },
@@ -1035,6 +1089,7 @@ mod tests {
             missing_on_disk: false,
             comments,
             share_url: None,
+            share_error: None,
             share_include_comments: false,
         }
     }
@@ -1072,6 +1127,12 @@ flowchart TD
         assert!(html.contains("<svg"), "Mermaid fence should render static inline SVG");
         assert!(html.contains("task-box done"));
         assert!(html.contains("task-box active"));
+
+        // Loose list items (separated by blank lines) also render `[~]` as an active checkbox.
+        let loose = "- [~] Loose active\n\n- [ ] Loose open\n";
+        let loose_html = render_html(&sample_snapshot(loose, Vec::new()), false);
+        assert!(loose_html.contains("task-box active"));
+        assert!(!loose_html.contains("[~]"));
     }
 
     #[test]
@@ -1138,9 +1199,11 @@ flowchart TD
         let text_handler = r#"{"Web":{"box.ts.net:443":{"Handlers":{"/a":{"Text":"hello"}}}}}"#;
         assert!(parse_serve_safety(text_handler, target).is_err());
 
-        // Funnel enabled on :443 is refused.
-        let funnel = r#"{"AllowFunnel":{"box.ts.net:443":true}}"#;
-        assert!(parse_serve_safety(funnel, target).is_err());
+        // Funnel enabled on :443 is refused when enabling, but ownership check for disable
+        // still succeeds so Armada can remove its own `/a` route cleanly.
+        let funnel_and_ours = r#"{"AllowFunnel":{"box.ts.net:443":true},"Web":{"box.ts.net:443":{"Handlers":{"/a":{"Proxy":"http://127.0.0.1:7743/a"}}}}}"#;
+        assert!(parse_serve_safety(funnel_and_ours, target).is_err());
+        assert_eq!(inspect_serve_route(funnel_and_ours, target, false), Ok(true));
     }
 
     #[test]

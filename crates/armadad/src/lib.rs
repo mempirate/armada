@@ -195,8 +195,7 @@ pub(crate) enum Inbox {
     Artifacts(artifact_tools::Request),
     /// Tailscale Serve finished configuring `/a` for artifact sharing off the main loop.
     TailscaleShareReady {
-        client: Option<ClientId>,
-        artifact_id: Option<String>,
+        seq: u64,
         result: std::result::Result<String, String>,
     },
     /// A fresh listing of Nanocode's sessions.
@@ -994,7 +993,7 @@ impl DaemonState {
             for (token, snap, include_comments) in persisted_shares {
                 state.share.put(&token, &snap, include_comments);
             }
-            if let Err(err) = state.start_share_setup(None, None) {
+            if let Err(err) = state.start_share_setup() {
                 eprintln!("armadad: could not restore artifact sharing on startup: {err}");
             }
         }
@@ -1002,6 +1001,7 @@ impl DaemonState {
     }
 
     fn snapshot_event(&self) -> ServerEvent {
+        let pending = self.pending_dispatch_ids();
         ServerEvent::StateSnapshot {
             threads: self.threads.iter().map(|t| t.snapshot.clone()).collect(),
             workspaces: self
@@ -1011,45 +1011,52 @@ impl DaemonState {
                 .collect(),
             models: self.models.clone(),
             usage: self.usage.values().cloned().collect(),
-            artifacts: self.artifacts.summaries(),
+            artifacts: self.artifacts.summaries_with_queued(&pending),
         }
     }
 
-    fn enrich_share(&self, snapshot: &mut ArtifactSnapshot) {
-        snapshot.share_url = self
+    fn enrich_artifact(&self, snapshot: &mut ArtifactSnapshot) {
+        let pending = self.pending_dispatch_ids();
+        if let Some(summary) = self
             .artifacts
-            .share_token(&snapshot.summary.id)
-            .and_then(|tok| self.share.url_for(tok));
+            .summary_with_queued(&snapshot.summary.id, &pending)
+        {
+            snapshot.summary = summary;
+        }
+        let shared = self.artifacts.share_token(&snapshot.summary.id);
+        snapshot.share_url = shared.and_then(|tok| self.share.url_for(tok));
+        snapshot.share_error = shared
+            .filter(|_| snapshot.share_url.is_none())
+            .and_then(|_| self.share.last_error().map(str::to_owned));
     }
 
     /// Starts the loopback share HTTP listener (aborting if the port is already occupied so we
-    /// never expose another process) and queues a serialized Tailscale Serve enable.
-    fn start_share_setup(
-        &mut self,
-        client: Option<ClientId>,
-        artifact_id: Option<String>,
-    ) -> std::result::Result<(), String> {
+    /// never expose another process) and queues a numbered Tailscale Serve enable.
+    fn start_share_setup(&mut self) -> std::result::Result<(), String> {
         if !self.share.tailscale_enabled() {
             return Ok(());
         }
-        self.share.ensure_listener()?;
+        if let Err(err) = self.share.ensure_listener() {
+            self.share.set_error(Some(err.clone()));
+            return Err(err);
+        }
         if !self.share.serve_active() {
-            self.share.request_enable(client, artifact_id);
+            self.share.request_enable();
         }
         Ok(())
     }
 
-    /// Tears down Tailscale Serve `/a` once no shared artifacts remain.
+    /// Tears down Tailscale Serve `/a` once no shared artifacts remain (even if an earlier enable
+    /// was still in flight, so revoking mid-enable always issues `off`).
     fn stop_share_if_unused(&mut self) {
-        if self.share.active_count() == 0 && self.share.serve_active() {
-            self.share.set_serve_inactive();
+        if self.share.active_count() == 0 {
             self.share.request_disable();
         }
     }
 
     fn publish_artifact(&mut self, snapshot: &ArtifactSnapshot) {
         let mut enriched = snapshot.clone();
-        self.enrich_share(&mut enriched);
+        self.enrich_artifact(&mut enriched);
         if let Some(tok) = self.artifacts.share_token(&enriched.summary.id) {
             self.share
                 .put(tok, &enriched, enriched.share_include_comments);
@@ -1058,6 +1065,16 @@ impl DaemonState {
             summary: enriched.summary.clone(),
         });
         self.clients.send_artifact_update(&enriched);
+    }
+
+    /// Rebroadcasts updated summary/queued counts for any artifacts whose queued comment state changed.
+    fn republish_artifact_ids(&mut self, ids: impl IntoIterator<Item = String>) {
+        let unique: HashSet<String> = ids.into_iter().collect();
+        for id in unique {
+            if let Ok((snap, _)) = self.artifacts.get(&id) {
+                self.publish_artifact(&snap);
+            }
+        }
     }
 
     fn refresh_workspace_artifacts(&mut self, workspace: &Path) {
@@ -1181,6 +1198,7 @@ impl DaemonState {
             self.threads[idx]
                 .queued_dispatches
                 .insert(queued_id, (artifact_id.to_owned(), dispatched_ids));
+            self.republish_artifact_ids([artifact_id.to_owned()]);
         }
     }
 
@@ -1481,7 +1499,17 @@ impl DaemonState {
                 let answer = ServerEvent::WorkspaceOpened { requested, path };
                 self.clients.send(client, &answer);
             }
-            Inbox::Answer(client, answer) => self.clients.send(client, &answer),
+            Inbox::Answer(client, mut answer) => {
+                if let ServerEvent::MarkdownFileLoaded {
+                    path: Some(resolved),
+                    artifact_id,
+                    ..
+                } = &mut answer
+                {
+                    *artifact_id = self.artifacts.find_by_canonical_path(Path::new(resolved));
+                }
+                self.clients.send(client, &answer);
+            }
             Inbox::Switched(client, path, switched) => {
                 if let Err(message) = switched {
                     self.reply_error(client, None, message);
@@ -1532,37 +1560,22 @@ impl DaemonState {
                 let answer = self.artifact_call(&request.caller, request.call);
                 let _ = request.reply.send(answer);
             }
-            Inbox::TailscaleShareReady {
-                client,
-                artifact_id,
-                result,
-            } => match result {
-                Ok(dns_name) => {
-                    self.share.set_tailscale_ready(dns_name);
-                    // Republish all shared artifacts (handles both freshly shared and restored).
+            Inbox::TailscaleShareReady { seq, result } => {
+                if self.share.apply_ready(seq, result) {
+                    if let Some(err) = self.share.last_error() {
+                        eprintln!("armadad: Tailscale Serve setup failed: {err}");
+                    }
+                    let pending = self.pending_dispatch_ids();
                     let ids: Vec<String> = self
                         .artifacts
-                        .summaries()
+                        .summaries_with_queued(&pending)
                         .into_iter()
                         .filter(|s| s.shared)
                         .map(|s| s.id)
                         .collect();
-                    for id in ids {
-                        if let Ok((snap, _)) = self.artifacts.get(&id) {
-                            self.publish_artifact(&snap);
-                        }
-                    }
-                    let _ = artifact_id;
+                    self.republish_artifact_ids(ids);
                 }
-                Err(message) => {
-                    self.share.set_serve_inactive();
-                    if let Some(client) = client {
-                        self.reply_error(client, None, message);
-                    } else {
-                        eprintln!("armadad: Tailscale Serve setup failed: {message}");
-                    }
-                }
-            },
+            }
             Inbox::Sessions(sessions) => self.add_sessions(sessions),
             Inbox::History {
                 thread_id,
@@ -1892,8 +1905,11 @@ impl DaemonState {
                 queued.retain(|p| p.id != prompt_id);
                 // A prompt that already started is no longer queued; that's not an error.
                 if queued.len() != before {
-                    self.threads[idx].queued_dispatches.remove(&prompt_id);
+                    let removed = self.threads[idx].queued_dispatches.remove(&prompt_id);
                     self.broadcast_queue(idx);
+                    if let Some((aid, _)) = removed {
+                        self.republish_artifact_ids([aid]);
+                    }
                 }
             }
             ClientRequest::SteerQueued {
@@ -1919,11 +1935,19 @@ impl DaemonState {
                     .filter(|p| p.steering)
                     .map(|p| p.id.clone())
                     .collect();
-                self.threads[idx]
-                    .queued_dispatches
-                    .retain(|id, _| steering_ids.contains(id));
+                let mut dropped_artifacts = Vec::new();
+                self.threads[idx].queued_dispatches.retain(|id, (aid, _)| {
+                    let keep = steering_ids.contains(id);
+                    if !keep {
+                        dropped_artifacts.push(aid.clone());
+                    }
+                    keep
+                });
                 if !queued.is_empty() {
                     self.broadcast_queue(idx);
+                }
+                if !dropped_artifacts.is_empty() {
+                    self.republish_artifact_ids(dropped_artifacts);
                 }
                 for from in queued.into_iter().filter_map(|prompt| prompt.from) {
                     let text = format!("Dropped a waiting message from \"{}\"", from.title);
@@ -2066,6 +2090,7 @@ impl DaemonState {
                     let answer = ServerEvent::MarkdownFileLoaded {
                         requested: path,
                         path: resolved,
+                        artifact_id: None,
                         content,
                         error,
                     };
@@ -2074,7 +2099,7 @@ impl DaemonState {
             }
             ClientRequest::GetArtifact { artifact_id } => match self.artifacts.get(&artifact_id) {
                 Ok((mut snapshot, changed)) => {
-                    self.enrich_share(&mut snapshot);
+                    self.enrich_artifact(&mut snapshot);
                     self.clients.subscribe_artifact(client, artifact_id.clone());
                     self.clients.send(
                         client,
@@ -2263,10 +2288,13 @@ impl DaemonState {
                 include_comments,
             } => {
                 if enabled {
-                    // Verify we own the loopback listener BEFORE persisting or configuring Serve.
-                    if let Err(err) =
-                        self.start_share_setup(Some(client), Some(artifact_id.clone()))
+                    // Verify we own the loopback listener first (never exposing another process),
+                    // then persist sharing BEFORE requesting Tailscale Serve so unknown/invalid
+                    // artifact IDs never touch Tailscale configuration.
+                    if self.share.tailscale_enabled()
+                        && let Err(err) = self.share.ensure_listener()
                     {
+                        self.share.set_error(Some(err.clone()));
                         return self.reply_error(client, None, err);
                     }
                     match self
@@ -2275,14 +2303,17 @@ impl DaemonState {
                     {
                         Ok((snapshot, _, Some(tok))) => {
                             self.share.put(&tok, &snapshot, include_comments);
+                            if self.share.tailscale_enabled() && !self.share.serve_active() {
+                                self.share.request_enable();
+                            }
                             self.publish_artifact(&snapshot);
                         }
                         Ok((snapshot, _, None)) => self.publish_artifact(&snapshot),
                         Err(msg) => self.reply_error(client, None, msg),
                     }
                 } else {
-                    // Take the page down immediately before saving metadata; if persist fails,
-                    // memory retains the token so a retry can still clear disk.
+                    // Take the page down immediately before saving metadata; `set_sharing` also
+                    // clears the token in memory first so even a save error cannot republish it.
                     if let Some(tok) = self.artifacts.share_token(&artifact_id).map(str::to_owned) {
                         self.share.remove(&tok);
                     }
@@ -2291,7 +2322,10 @@ impl DaemonState {
                             self.stop_share_if_unused();
                             self.publish_artifact(&snapshot);
                         }
-                        Err(msg) => self.reply_error(client, None, msg),
+                        Err(msg) => {
+                            self.stop_share_if_unused();
+                            self.reply_error(client, None, msg);
+                        }
                     }
                 }
             }
@@ -2538,6 +2572,18 @@ impl DaemonState {
                 if changed {
                     self.publish_artifact(&snapshot);
                 }
+                // Refuse mid-pagination reads when the artifact changed since the agent started
+                // reading page 0, so a stitched full-body rewrite can never silently drop edits.
+                if args.offset > 0
+                    && let Some(&seen_rev) = self.threads[caller_idx].seen_artifacts.get(&id)
+                    && seen_rev != snapshot.summary.revision
+                {
+                    return Err(format!(
+                        "Artifact changed from rev {seen_rev} to rev {} while you were reading \
+                         pages; call `read_artifact` with `offset: 0` to re-read from the start.",
+                        snapshot.summary.revision
+                    ));
+                }
                 self.threads[caller_idx]
                     .seen_artifacts
                     .insert(snapshot.summary.id.clone(), snapshot.summary.revision);
@@ -2614,25 +2660,19 @@ impl DaemonState {
                     &thread_id,
                     &workspace,
                     args.scope,
-                    &self.artifacts.summaries(),
+                    &self.artifacts.agent_summaries(),
                 ))
             }
             artifact_tools::Call::ReplyComment(args) => {
-                let mut snapshot = self.artifacts.reply_comment(
+                let snapshot = self.artifacts.reply_comment_with_resolve(
                     &args.artifact_id,
                     &args.comment_id,
                     new_id(),
                     CommentAuthor::Agent { thread_id },
                     args.body,
+                    args.resolve,
+                    true,
                 )?;
-                if args.resolve {
-                    snapshot = self.artifacts.resolve_comment(
-                        &args.artifact_id,
-                        &args.comment_id,
-                        true,
-                        true,
-                    )?;
-                }
                 self.publish_artifact(&snapshot);
                 // Do not advance `seen_artifacts` here: replying doesn't read the artifact body.
                 Ok(if args.resolve {
@@ -2657,8 +2697,9 @@ impl DaemonState {
         let workspace = self.threads[idx].workspace();
         self.refresh_workspace_artifacts(&workspace);
         let mut changed = Vec::new();
+        let pending = self.pending_dispatch_ids();
         for (id, seen_rev) in &mut self.threads[idx].seen_artifacts {
-            if let Some(summary) = self.artifacts.summary(id)
+            if let Some(summary) = self.artifacts.summary_with_queued(id, &pending)
                 && summary.revision > *seen_rev
             {
                 let prev = *seen_rev;
@@ -2687,7 +2728,7 @@ impl DaemonState {
             } else if tool.kind == ToolKind::Artifact
                 && let Some(id) = tool.artifact_id.as_deref()
                 && (tool.subject.is_empty() || tool.subject == id)
-                && let Some(summary) = self.artifacts.summary(id)
+                && let Some(summary) = self.artifacts.summary_with_queued(id, &HashSet::new())
             {
                 tool.subject = summary.title;
             }
@@ -3827,7 +3868,10 @@ impl DaemonState {
                 }
                 if withdrawn {
                     thread.snapshot.queued.retain(|p| p.id != id);
-                    thread.queued_dispatches.remove(&id);
+                    let removed = thread.queued_dispatches.remove(&id);
+                    if let Some((aid, _)) = removed {
+                        self.republish_artifact_ids([aid]);
+                    }
                 } else {
                     let thread_id = thread.snapshot.id.clone();
                     let text = "Too late to take that back: the agent has it".to_owned();
@@ -3928,6 +3972,23 @@ impl DaemonState {
                         prompt.steering = false;
                     }
                 }
+                // Drop any leftover queued_dispatches entries whose prompts left the queue (e.g.
+                // a steered prompt that was interrupted before being read) so those comments never
+                // stay stuck as "queued" forever.
+                let still_queued: HashSet<String> = thread
+                    .snapshot
+                    .queued
+                    .iter()
+                    .map(|p| p.id.clone())
+                    .collect();
+                let mut orphaned_artifacts = Vec::new();
+                thread.queued_dispatches.retain(|pid, (aid, _)| {
+                    let keep = still_queued.contains(pid);
+                    if !keep {
+                        orphaned_artifacts.push(aid.clone());
+                    }
+                    keep
+                });
                 let harness = thread.snapshot.harness;
                 // Antigravity's turns leave alone the agent the thread may still have.
                 if self.threads[idx].agent.is_none() {
@@ -3940,6 +4001,9 @@ impl DaemonState {
                 self.save_thread(idx);
                 if let Some((message_id, (counter, shared))) = ended.zip(counted) {
                     self.count_turn(idx, message_id, counter, shared);
+                }
+                if !orphaned_artifacts.is_empty() {
+                    self.republish_artifact_ids(orphaned_artifacts);
                 }
                 self.refresh_workspace_artifacts(&workspace);
                 self.rescan_workspace(workspace);
@@ -7353,17 +7417,28 @@ mod tests {
                 include_comments: false,
             },
         );
-        assert!(state.artifacts.summary(&aid).unwrap().shared);
+        let empty = HashSet::new();
+        assert!(state.artifacts.summary_with_queued(&aid, &empty).unwrap().shared);
         assert_eq!(state.share.active_count(), 1);
         let token = state.artifacts.share_token(&aid).unwrap().to_owned();
         assert_eq!(state.share.url_for(&token), None);
 
-        // Once Tailscale confirms, share_url resolves to the tailnet HTTPS URL.
+        // Stale seq result is ignored; error sets share_error; matching Ok confirms HTTPS URL.
         state.handle(Inbox::TailscaleShareReady {
-            client: None,
-            artifact_id: Some(aid.clone()),
+            seq: 999,
+            result: Ok("wrong.tail99.ts.net".into()),
+        });
+        assert_eq!(state.share.url_for(&token), None);
+        state.handle(Inbox::TailscaleShareReady {
+            seq: 0,
+            result: Err("Serve disabled on tailnet".into()),
+        });
+        assert_eq!(state.share.last_error(), Some("Serve disabled on tailnet"));
+        state.handle(Inbox::TailscaleShareReady {
+            seq: 0,
             result: Ok("box.tail99.ts.net".into()),
         });
+        assert_eq!(state.share.last_error(), None);
         assert_eq!(
             state.share.url_for(&token).as_deref(),
             Some(format!("https://box.tail99.ts.net/a/{token}").as_str())
@@ -7378,8 +7453,103 @@ mod tests {
                 include_comments: false,
             },
         );
-        assert!(!state.artifacts.summary(&aid).unwrap().shared);
+        assert!(!state.artifacts.summary_with_queued(&aid, &empty).unwrap().shared);
         assert_eq!(state.artifacts.share_token(&aid), None);
         assert_eq!(state.share.active_count(), 0);
+    }
+
+    #[test]
+    fn daemon_artifact_atomic_reply_resolve_and_mid_pagination_edit_guard() {
+        let mut state = daemon(Registry::default(), Vec::new());
+        let t1 = create(&mut state, None);
+        let aid = new_id();
+        let cid = new_id();
+        let m1 = new_id();
+        state.handle_request(
+            0,
+            ClientRequest::CreateArtifact {
+                id: aid.clone(),
+                thread_id: t1.clone(),
+                title: "Spec".into(),
+                content: "# Spec\n\nBody.\n".into(),
+                storage: ArtifactStorage::Global,
+                attach: false,
+            },
+        );
+        state.handle_request(
+            0,
+            ClientRequest::AddArtifactComment {
+                artifact_id: aid.clone(),
+                comment_id: cid.clone(),
+                message_id: m1,
+                anchor: armada_proto::CommentAnchor::Document,
+                body: "Unsent user draft".into(),
+                send_now: false,
+                target_thread_id: None,
+            },
+        );
+
+        // Agent `list_artifacts` omits threads containing only unsent user drafts from open_comments.
+        let listed = state
+            .artifact_call(
+                &t1,
+                artifact_tools::Call::List(artifact_tools::ListArgs {
+                    scope: artifact_tools::ListScope::Workspace,
+                }),
+            )
+            .unwrap();
+        assert!(listed.contains("0 open comments"), "{listed}");
+
+        // Agent `reply_artifact_comment` with `resolve: true` while unsent draft exists fails
+        // atomically WITHOUT posting a duplicate reply message.
+        let err = state
+            .artifact_call(
+                &t1,
+                artifact_tools::Call::ReplyComment(artifact_tools::ReplyArgs {
+                    artifact_id: aid.clone(),
+                    comment_id: cid.clone(),
+                    body: "Done!".into(),
+                    resolve: true,
+                }),
+            )
+            .unwrap_err();
+        assert!(err.contains("unsent user drafts"), "{err}");
+        let (snap, _) = state.artifacts.get(&aid).unwrap();
+        assert_eq!(snap.comments[0].messages.len(), 1, "no duplicate reply saved");
+        assert!(!snap.comments[0].resolved);
+
+        // Read page 0 at rev 1, then user edits to rev 2; reading page 2 (`offset > 0`) errors.
+        state
+            .artifact_call(
+                &t1,
+                artifact_tools::Call::Read(artifact_tools::ReadArgs {
+                    artifact_id: Some(aid.clone()),
+                    path: None,
+                    include_comments: true,
+                    offset: 0,
+                }),
+            )
+            .unwrap();
+        state.handle_request(
+            0,
+            ClientRequest::UpdateArtifact {
+                artifact_id: aid.clone(),
+                base_revision: 1,
+                title: None,
+                content: "# Spec\n\nUser edited.\n".into(),
+            },
+        );
+        let page_err = state
+            .artifact_call(
+                &t1,
+                artifact_tools::Call::Read(artifact_tools::ReadArgs {
+                    artifact_id: Some(aid),
+                    path: None,
+                    include_comments: false,
+                    offset: 10,
+                }),
+            )
+            .unwrap_err();
+        assert!(page_err.contains("offset: 0"), "{page_err}");
     }
 }

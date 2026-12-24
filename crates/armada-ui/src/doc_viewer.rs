@@ -3,25 +3,25 @@
 //! interactive tasklists, raw Markdown editing, conflict resolution, comments, and sharing.
 #![forbid(unsafe_code)]
 
+use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
 
 use armada_proto::links::local_link_candidates;
 use armada_proto::{
-    ArtifactSnapshot, ArtifactStorage, ArtifactSummary, ClientRequest, CommentAnchor,
-    CommentAuthor, CommentMessage, CommentThread, TaskCounts, TaskState, is_markdown_path, new_id,
-    unix_now,
+    ARTIFACT_TITLE_LIMIT, ArtifactSnapshot, ArtifactStorage, ArtifactSummary, ClientRequest,
+    CommentAnchor, CommentAuthor, CommentMessage, CommentThread, TaskCounts, TaskState,
+    is_markdown_path, new_id, unix_now,
 };
-use rune::{
-    Cx, El, Key, KeyEvent, ScrollSpec, SelectionChange, TextEdit, Tx, col, el, icon, row, text,
-};
+use rune::{Cx, El, ScrollSpec, SelectionChange, TextEdit, Tx, col, el, icon, row, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, Callout, CalloutVariant, ControlSize, CopyButton,
-    IconButton, IconButtonVariant, Kit, Markdown, Placement, Popover, Spinner, Switch, TextArea,
-    TextInput,
+    Divider, IconButton, IconButtonVariant, Kit, Markdown, Placement, Popover, Spinner, Switch,
+    TextArea, TextInput,
 };
 
 use crate::artifact_comments::{
-    self, CommentDraft, NEW_COMMENT_INPUT_KEY, RAIL_MIN_WIDTH, highlight_signature,
+    self, CommentComposer, CommentTarget, RAIL_MIN_WIDTH, highlight_key, highlight_signature,
     highlights_for_comments, map_selection_to_anchor,
 };
 use crate::diagrams::{self, DiagramRoom};
@@ -31,14 +31,27 @@ use crate::{AppState, Mode, glyph, transcript};
 pub(crate) const DEFAULT_SPLIT_RATIO: f32 = 0.48;
 /// Horizontal padding inside the document pane's scrollable viewport.
 const DOC_PAD_X: f32 = 28.0;
-/// Key of the document pane root (measured for responsive comment rail vs drawer).
+/// Width below which secondary artifact controls (Share, Expand, path) tuck into `⋯` so the
+/// title stays readable.
+const NARROW_HEADER_WIDTH: f32 = 540.0;
+/// Key of the document pane root (measured for responsive header and comment rail vs drawer).
 const PANE_KEY: &str = "doc-pane";
 /// Key of the document pane's scroll viewport (measured for Mermaid diagram widths and pill bounds).
 pub(crate) const VIEWPORT_KEY: &str = "doc-viewer";
-/// Key of the artifact raw Markdown body editor input.
-const BODY_EDITOR_INPUT_KEY: &str = "artifact-body-editor/input";
+/// Key of the rendered Markdown wrapper used to convert highlight rects to local coordinates.
+const MD_WRAP_KEY: &str = "artifact-md-wrap";
+/// Key of the artifact raw Markdown body editor (`TextArea` focuses directly on its root key).
+const BODY_EDITOR_KEY: &str = "artifact-body-editor";
 /// Synthetic message id for code-block copy checkmarks inside the document viewer.
 const DOC_COPY_ID: &str = "__doc_viewer__";
+
+/// Which input area inside the document pane currently holds keyboard focus.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DocFocus {
+    Edit,
+    Comment,
+    MoreMenu,
+}
 
 /// What the right-hand document pane currently displays.
 pub(crate) enum OpenDoc {
@@ -46,14 +59,81 @@ pub(crate) enum OpenDoc {
     Artifact(Box<ArtifactDoc>),
 }
 
-/// Unsaved editor or comment drafts stashed per artifact ID when the user closes or switches away.
+/// Lifecycle phase of an active raw Markdown editing session.
+pub(crate) enum EditPhase {
+    Idle,
+    Saving {
+        sent_title: String,
+        sent_body: String,
+    },
+    Conflict {
+        latest: Box<ArtifactSnapshot>,
+        message: String,
+    },
+}
+
+/// Self-contained raw Markdown editing session carrying its own `base` snapshot so restored
+/// drafts always compare against the revision they were edited from.
+pub(crate) struct EditState {
+    pub(crate) base: ArtifactSnapshot,
+    pub(crate) title: TextEdit,
+    pub(crate) body: TextEdit,
+    pub(crate) phase: EditPhase,
+    /// Last `(normalized_title, body)` sent to the daemon; retained across unrelated errors or
+    /// disconnects so our own save arriving later is still recognized cleanly.
+    pub(crate) last_sent: Option<(String, String)>,
+}
+
+impl EditState {
+    fn new(base: ArtifactSnapshot) -> Self {
+        let title = TextEdit::new(&base.summary.title);
+        let body = TextEdit::new(&base.content).with_return_inserts_newline(true);
+        Self {
+            base,
+            title,
+            body,
+            phase: EditPhase::Idle,
+            last_sent: None,
+        }
+    }
+
+    pub(crate) fn is_dirty(&self) -> bool {
+        let norm = normalize_title_ui(&self.title.text);
+        (!norm.is_empty() && norm != self.base.summary.title) || self.body.text != self.base.content
+    }
+
+    fn is_saving(&self) -> bool {
+        matches!(self.phase, EditPhase::Saving { .. })
+    }
+
+    fn conflict(&self) -> Option<(&ArtifactSnapshot, &str)> {
+        match &self.phase {
+            EditPhase::Conflict { latest, message } => Some((latest.as_ref(), message.as_str())),
+            _ => None,
+        }
+    }
+
+    /// Whether `snap` matches what this edit session sent in its latest `UpdateArtifact`.
+    fn matches_sent(&self, snap: &ArtifactSnapshot) -> Option<(String, String)> {
+        let (sent_title, sent_body) = match &self.phase {
+            EditPhase::Saving {
+                sent_title,
+                sent_body,
+            } => (sent_title.as_str(), sent_body.as_str()),
+            _ => {
+                let (t, b) = self.last_sent.as_ref()?;
+                (t.as_str(), b.as_str())
+            }
+        };
+        (snap.content == sent_body && snap.summary.title == sent_title)
+            .then(|| (sent_title.to_owned(), sent_body.to_owned()))
+    }
+}
+
+/// Unsaved editor or comment state stashed per artifact ID when closing or switching away.
 pub(crate) struct SavedArtifactDraft {
-    pub(crate) editing: bool,
-    pub(crate) draft_title: TextEdit,
-    pub(crate) draft_body: TextEdit,
-    pub(crate) composing: Option<CommentDraft>,
-    pub(crate) replying_to: Option<String>,
-    pub(crate) reply_draft: TextEdit,
+    pub(crate) edit: Option<EditState>,
+    pub(crate) composer: Option<CommentComposer>,
 }
 
 /// A read-only preview of a local Markdown file opened inside Armada.
@@ -66,6 +146,9 @@ pub(crate) struct MarkdownDoc {
     pub(crate) path: PathBuf,
     /// Loaded UTF-8 Markdown content, or `None` while loading / on error.
     pub(crate) content: Option<String>,
+    /// Existing local file names found in inline code spans, cached once per load so redraws
+    /// never hit the disk on the UI thread.
+    pub(crate) known_files: Rc<HashSet<String>>,
     /// Globally unique generation counter for `rune::memo` (never resets across reopens).
     pub(crate) load_gen: u64,
     /// Error text when reading or reloading failed.
@@ -80,35 +163,42 @@ pub(crate) struct MarkdownDoc {
 pub(crate) struct ArtifactDoc {
     pub(crate) id: String,
     pub(crate) snapshot: Option<ArtifactSnapshot>,
+    /// Existing local file names found in inline code spans, cached once per body load.
+    pub(crate) known_files: Rc<HashSet<String>>,
     /// Globally unique generation counter bumped only when body/missing state changes.
     pub(crate) load_gen: u64,
     pub(crate) loading: bool,
     pub(crate) error: Option<String>,
-    /// True when editing raw Markdown source instead of rendered preview.
-    pub(crate) editing: bool,
-    /// True while an `UpdateArtifact` request is in flight; editor stays open until confirmed.
-    pub(crate) saving: bool,
-    pub(crate) draft_title: TextEdit,
-    pub(crate) draft_body: TextEdit,
-    /// Latest server snapshot + reason when a conflict occurred while the editor has unsaved text.
-    pub(crate) conflict: Option<(ArtifactSnapshot, String)>,
+    /// Active raw Markdown editing session (`None` = preview mode).
+    pub(crate) edit: Option<EditState>,
+    /// True if the artifact was deleted while the user still had unsaved edits open.
+    pub(crate) deleted_while_editing: bool,
     /// Settled selection mapped to source ranges (captured on `!dragging`).
     pub(crate) pending_selection: Option<CommentAnchor>,
-    /// Active new-comment composer card (quoted selection or document comment).
-    pub(crate) composing: Option<CommentDraft>,
+    /// Unified composer for either a new comment or an inline reply.
+    pub(crate) composer: Option<CommentComposer>,
     /// Highlighted comment thread ID (clicking a card scrolls to its anchor).
     pub(crate) active_comment: Option<String>,
-    /// Comment thread currently showing an inline reply composer.
-    pub(crate) replying_to: Option<String>,
-    pub(crate) reply_draft: TextEdit,
-    /// Set while `ReplyArtifactComment` is in flight; cleared when echoed or on error.
-    pub(crate) pending_reply_msg_id: Option<String>,
     /// Explicit user override for comments visibility (`None` = auto).
     pub(crate) comments_open: Option<bool>,
     /// Whether resolved comments are shown in the comments panel.
     pub(crate) show_resolved: bool,
+    /// Which document-pane input currently has focus (for Esc routing).
+    pub(crate) doc_focus: Option<DocFocus>,
     /// Whether the Tailscale Serve share popover is open.
     pub(crate) share_popover_open: bool,
+    /// Whether the artifact management (`⋯`) popover is open.
+    pub(crate) more_popover_open: bool,
+    /// Destination path input for moving a global artifact into the repo.
+    pub(crate) move_repo_path: TextEdit,
+    /// True while a `SetArtifactStorage` move-to-repo request is in flight.
+    pub(crate) move_pending: bool,
+    /// Error from the last move-to-repo attempt (keeps popover open with Replace option).
+    pub(crate) move_repo_error: Option<String>,
+    /// Two-step confirmation state for deleting / unlinking the artifact.
+    pub(crate) delete_confirm: bool,
+    /// When deleting a repo-backed artifact, whether to also delete the file from disk.
+    pub(crate) delete_repo_file: bool,
 }
 
 impl ArtifactDoc {
@@ -118,102 +208,61 @@ impl ArtifactDoc {
         loading: bool,
         load_gen: u64,
     ) -> Self {
-        let (draft_title, draft_body) = match &snapshot {
-            Some(s) => (
-                TextEdit::new(&s.summary.title),
-                TextEdit::new(&s.content).with_return_inserts_newline(true),
-            ),
-            None => (
-                TextEdit::new(""),
-                TextEdit::new("").with_return_inserts_newline(true),
-            ),
-        };
+        let known_files = snapshot
+            .as_ref()
+            .map(scan_artifact_files)
+            .unwrap_or_default();
+        let suggested = snapshot
+            .as_ref()
+            .map(|s| suggest_repo_path(&s.summary.title))
+            .unwrap_or_default();
         Self {
             id,
             snapshot,
+            known_files: Rc::new(known_files),
             load_gen,
             loading,
             error: None,
-            editing: false,
-            saving: false,
-            draft_title,
-            draft_body,
-            conflict: None,
+            edit: None,
+            deleted_while_editing: false,
             pending_selection: None,
-            composing: None,
+            composer: None,
             active_comment: None,
-            replying_to: None,
-            reply_draft: TextEdit::new("").with_return_inserts_newline(true),
-            pending_reply_msg_id: None,
             comments_open: None,
             show_resolved: false,
+            doc_focus: None,
             share_popover_open: false,
+            more_popover_open: false,
+            move_repo_path: TextEdit::new(suggested),
+            move_pending: false,
+            move_repo_error: None,
+            delete_confirm: false,
+            delete_repo_file: false,
         }
-    }
-
-    pub(crate) fn is_dirty(&self) -> bool {
-        let Some(snap) = &self.snapshot else {
-            return !self.draft_body.text.is_empty() || !self.draft_title.text.is_empty();
-        };
-        self.draft_title.text.trim() != snap.summary.title || self.draft_body.text != snap.content
-    }
-
-    fn has_unsaved_work(&self) -> bool {
-        (self.editing && self.is_dirty())
-            || self
-                .composing
-                .as_ref()
-                .is_some_and(|d| !d.body.text.trim().is_empty())
-            || (self.replying_to.is_some() && !self.reply_draft.text.trim().is_empty())
-    }
-
-    fn sync_drafts_from(&mut self, snap: &ArtifactSnapshot) {
-        self.draft_title = TextEdit::new(&snap.summary.title);
-        self.draft_body = TextEdit::new(&snap.content).with_return_inserts_newline(true);
     }
 
     fn take_saved_draft(&mut self) -> Option<SavedArtifactDraft> {
-        if !self.has_unsaved_work() {
-            return None;
+        let edit = self.edit.take().filter(|e| e.is_dirty() || e.conflict().is_some());
+        let mut composer = self
+            .composer
+            .take()
+            .filter(|c| !c.body.text.trim().is_empty());
+        if let Some(c) = &mut composer {
+            // Keep stable `message_id` / `comment_id` across close/reopen so retries never duplicate!
+            c.sending = false;
         }
-        let mut composing = self.composing.take().filter(|d| !d.body.text.trim().is_empty());
-        if let Some(d) = &mut composing {
-            d.pending_comment_id = None;
-        }
-        let has_reply = self.replying_to.is_some() && !self.reply_draft.text.trim().is_empty();
-        Some(SavedArtifactDraft {
-            editing: self.editing && self.is_dirty(),
-            draft_title: std::mem::replace(&mut self.draft_title, TextEdit::new("")),
-            draft_body: std::mem::replace(
-                &mut self.draft_body,
-                TextEdit::new("").with_return_inserts_newline(true),
-            ),
-            composing,
-            replying_to: has_reply.then(|| self.replying_to.take()).flatten(),
-            reply_draft: if has_reply {
-                std::mem::replace(
-                    &mut self.reply_draft,
-                    TextEdit::new("").with_return_inserts_newline(true),
-                )
-            } else {
-                TextEdit::new("").with_return_inserts_newline(true)
-            },
-        })
+        (edit.is_some() || composer.is_some()).then_some(SavedArtifactDraft { edit, composer })
     }
 
     fn restore_saved_draft(&mut self, saved: SavedArtifactDraft) {
-        if saved.editing {
-            self.editing = true;
-            self.draft_title = saved.draft_title;
-            self.draft_body = saved.draft_body;
+        if let Some(mut edit) = saved.edit {
+            if edit.is_saving() {
+                edit.phase = EditPhase::Idle;
+            }
+            self.edit = Some(edit);
         }
-        if let Some(c) = saved.composing {
-            self.composing = Some(c);
-            self.comments_open = Some(true);
-        }
-        if let Some(r) = saved.replying_to {
-            self.replying_to = Some(r);
-            self.reply_draft = saved.reply_draft;
+        if let Some(c) = saved.composer {
+            self.composer = Some(c);
             self.comments_open = Some(true);
         }
     }
@@ -247,6 +296,84 @@ impl MarkdownDoc {
         let s = rel.display().to_string();
         (!s.is_empty()).then_some(s)
     }
+}
+
+/// Normalizes an artifact title the same way `armadad` does (collapsing whitespace, capping length).
+fn normalize_title_ui(raw: &str) -> String {
+    raw.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(ARTIFACT_TITLE_LIMIT)
+        .collect()
+}
+
+/// Scans backtick inline code spans once on document load and records which ones name existing
+/// local files, eliminating per-redraw filesystem `stat()` calls on 500 KB documents.
+fn scan_known_code_files(
+    content: &str,
+    doc_dir: Option<&Path>,
+    ws_dir: Option<&Path>,
+) -> HashSet<String> {
+    let mut seen = HashSet::new();
+    let mut known = HashSet::new();
+    let bytes = content.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let start_ticks = i;
+            while i < bytes.len() && bytes[i] == b'`' {
+                i += 1;
+            }
+            let tick_len = i - start_ticks;
+            // Skip fenced code blocks (3+ backticks).
+            if tick_len >= 3 {
+                continue;
+            }
+            let body_start = i;
+            let mut found = None;
+            while i < bytes.len() {
+                if bytes[i] == b'\n' {
+                    break;
+                }
+                if bytes[i] == b'`' {
+                    let close_start = i;
+                    while i < bytes.len() && bytes[i] == b'`' {
+                        i += 1;
+                    }
+                    if i - close_start == tick_len {
+                        found = Some(&content[body_start..close_start]);
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            if let Some(code) = found {
+                let trimmed = code.trim();
+                if !trimmed.is_empty()
+                    && trimmed.len() <= 240
+                    && seen.insert(trimmed.to_owned())
+                    && (transcript::names_file(doc_dir, trimmed)
+                        || transcript::names_file(ws_dir, trimmed))
+                {
+                    known.insert(trimmed.to_owned());
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    known
+}
+
+fn scan_artifact_files(snap: &ArtifactSnapshot) -> HashSet<String> {
+    let ws = Path::new(&snap.summary.workspace);
+    let doc_dir = match &snap.summary.storage {
+        ArtifactStorage::Repo { path } => ws.join(path).parent().map(Path::to_path_buf),
+        ArtifactStorage::Global => None,
+    };
+    scan_known_code_files(&snap.content, doc_dir.as_deref(), Some(ws))
 }
 
 /// Lexically normalizes `.` and `..` path components without touching disk, so links like
@@ -317,6 +444,20 @@ fn tracked_artifact_for_path<'a>(
 }
 
 impl AppState {
+    pub(crate) fn open_artifact_doc(&self) -> Option<&ArtifactDoc> {
+        match &self.open_doc {
+            Some(OpenDoc::Artifact(doc)) => Some(doc),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn open_artifact_doc_mut(&mut self) -> Option<&mut ArtifactDoc> {
+        match &mut self.open_doc {
+            Some(OpenDoc::Artifact(doc)) => Some(doc),
+            _ => None,
+        }
+    }
+
     /// Returns a globally monotonic generation number so reopened documents never reuse stale memos.
     pub(crate) fn next_doc_gen(&mut self) -> u64 {
         self.doc_gen = self.doc_gen.wrapping_add(1).max(1);
@@ -325,43 +466,117 @@ impl AppState {
 
     /// The currently open artifact's ID, if the document pane is showing an artifact.
     pub(crate) fn open_artifact_id(&self) -> Option<&str> {
-        match &self.open_doc {
-            Some(OpenDoc::Artifact(doc)) => Some(doc.id.as_str()),
-            _ => None,
-        }
+        self.open_artifact_doc().map(|doc| doc.id.as_str())
     }
 
     /// Whether the document pane is currently in raw Markdown edit mode.
     pub(crate) fn editing_artifact(&self) -> bool {
-        matches!(&self.open_doc, Some(OpenDoc::Artifact(doc)) if doc.editing)
+        self.open_artifact_doc().is_some_and(|doc| doc.edit.is_some())
+    }
+
+    pub(crate) fn set_doc_focus(&mut self, focus: Option<DocFocus>) {
+        if let Some(doc) = self.open_artifact_doc_mut() {
+            doc.doc_focus = focus;
+        }
+    }
+
+    pub(crate) fn clear_doc_focus(&mut self, focus: DocFocus) {
+        if let Some(doc) = self.open_artifact_doc_mut()
+            && doc.doc_focus == Some(focus)
+        {
+            doc.doc_focus = None;
+        }
+    }
+
+    /// Handles `Esc` for open artifact popovers or focused document fields BEFORE thread-level
+    /// `Esc` runs, so pressing Esc in the editor, a comment, or a popover never stops a running
+    /// agent or closes an expanded document.
+    pub(crate) fn escape_doc(&mut self, tx: &mut Tx) -> bool {
+        let Some(doc) = self.open_artifact_doc_mut() else {
+            return false;
+        };
+        if doc.share_popover_open {
+            doc.share_popover_open = false;
+            return true;
+        }
+        if doc.more_popover_open {
+            doc.more_popover_open = false;
+            doc.move_pending = false;
+            doc.move_repo_error = None;
+            doc.delete_confirm = false;
+            doc.delete_repo_file = false;
+            return true;
+        }
+        match doc.doc_focus {
+            Some(DocFocus::Comment) => {
+                doc.composer = None;
+                doc.doc_focus = None;
+                tx.blur();
+                true
+            }
+            Some(DocFocus::Edit) => {
+                let dirty = doc.edit.as_ref().is_some_and(EditState::is_dirty);
+                if !dirty {
+                    self.cancel_edit_artifact();
+                } else {
+                    if let Some(d) = self.open_artifact_doc_mut() {
+                        d.doc_focus = None;
+                    }
+                    self.last_notice =
+                        Some("Unsaved edits kept — click Cancel to discard or ⌘S to save".into());
+                }
+                tx.blur();
+                true
+            }
+            Some(DocFocus::MoreMenu) => {
+                doc.doc_focus = None;
+                tx.blur();
+                true
+            }
+            None => false,
+        }
     }
 
     /// Stashes any unsaved editor or comment drafts from the open artifact and unsubscribes from
     /// `armadad` when leaving `prev`.
     fn leave_open_artifact(&mut self, next_id: Option<&str>) {
-        if let Some(OpenDoc::Artifact(prev)) = &mut self.open_doc
-            && next_id != Some(prev.id.as_str())
+        let prev_id = self.open_artifact_id().map(str::to_owned);
+        if let Some(prev_id) = prev_id
+            && next_id != Some(prev_id.as_str())
         {
-            if let Some(saved) = prev.take_saved_draft() {
-                self.artifact_drafts.insert(prev.id.clone(), saved);
+            let saved = self
+                .open_artifact_doc_mut()
+                .and_then(ArtifactDoc::take_saved_draft);
+            if let Some(saved) = saved {
+                self.artifact_drafts.insert(prev_id.clone(), saved);
             } else {
-                self.artifact_drafts.remove(&prev.id);
+                self.artifact_drafts.remove(&prev_id);
             }
             if let Some(tx) = &self.cmd_tx {
                 let _ = tx.send(ClientRequest::CloseArtifact {
-                    artifact_id: prev.id.clone(),
+                    artifact_id: prev_id,
                 });
             }
         }
     }
 
     /// Opens artifact `id` in the right-hand document pane, subscribing to live updates and
-    /// restoring any stashed unsaved editor or comment draft.
+    /// restoring any stashed unsaved editor or comment draft. If `id` is already open, keeps
+    /// the existing document (preserving any restored drafts) and only re-requests if needed.
     pub(crate) fn open_artifact(&mut self, id: &str) {
-        if let Some(OpenDoc::Artifact(doc)) = &self.open_doc
-            && doc.id == id
-            && (doc.snapshot.is_some() || doc.loading)
-        {
+        if self.open_artifact_id() == Some(id) {
+            let need_fetch = self
+                .open_artifact_doc()
+                .is_some_and(|d| !d.loading && d.snapshot.is_none());
+            if need_fetch && let Some(tx) = &self.cmd_tx {
+                let _ = tx.send(ClientRequest::GetArtifact {
+                    artifact_id: id.to_owned(),
+                });
+                if let Some(doc) = self.open_artifact_doc_mut() {
+                    doc.loading = true;
+                    doc.error = None;
+                }
+            }
             return;
         }
         self.leave_open_artifact(Some(id));
@@ -407,12 +622,12 @@ impl AppState {
         requested: String,
         path: PathBuf,
         history: Vec<PathBuf>,
-        existing: Option<(String, u64)>,
+        existing: Option<(String, u64, Rc<HashSet<String>>)>,
     ) {
         self.leave_open_artifact(None);
-        let (content, load_gen) = match existing {
-            Some((text, rev)) => (Some(text), rev),
-            None => (None, self.next_doc_gen()),
+        let (content, load_gen, known_files) = match existing {
+            Some((text, rev, known)) => (Some(text), rev, known),
+            None => (None, self.next_doc_gen(), Rc::new(HashSet::new())),
         };
         let (loading, error) = if let Some(tx) = &self.cmd_tx {
             let _ = tx.send(ClientRequest::ReadMarkdownFile {
@@ -428,6 +643,7 @@ impl AppState {
             base,
             path,
             content,
+            known_files,
             load_gen,
             error,
             loading,
@@ -519,21 +735,26 @@ impl AppState {
         match self.open_doc.take() {
             Some(OpenDoc::MarkdownFile(doc)) => {
                 let path_str = doc.path.display().to_string();
-                let existing = doc.content.map(|c| (c, doc.load_gen));
+                let existing = doc
+                    .content
+                    .map(|c| (c, doc.load_gen, Rc::clone(&doc.known_files)));
                 self.request_markdown(doc.base, path_str, doc.path, doc.history, existing);
             }
             Some(OpenDoc::Artifact(mut doc)) => {
-                doc.loading = true;
-                let _ = tx.send(ClientRequest::GetArtifact {
-                    artifact_id: doc.id.clone(),
-                });
+                if !doc.deleted_while_editing {
+                    doc.loading = true;
+                    let _ = tx.send(ClientRequest::GetArtifact {
+                        artifact_id: doc.id.clone(),
+                    });
+                }
                 self.open_doc = Some(OpenDoc::Artifact(doc));
             }
             None => {}
         }
     }
 
-    /// Clears in-flight loading/saving state when the daemon connection drops, keeping drafts intact.
+    /// Clears in-flight loading/saving state when the daemon connection drops, keeping drafts
+    /// and stable IDs intact so retries never lose work or post duplicates.
     pub(crate) fn on_disconnect_doc(&mut self) {
         match &mut self.open_doc {
             Some(OpenDoc::MarkdownFile(doc)) if doc.loading => {
@@ -544,11 +765,15 @@ impl AppState {
             }
             Some(OpenDoc::Artifact(doc)) => {
                 doc.loading = false;
-                doc.saving = false;
-                if let Some(c) = &mut doc.composing {
-                    c.pending_comment_id = None;
+                doc.move_pending = false;
+                if let Some(edit) = &mut doc.edit
+                    && edit.is_saving()
+                {
+                    edit.phase = EditPhase::Idle;
                 }
-                doc.pending_reply_msg_id = None;
+                if let Some(c) = &mut doc.composer {
+                    c.sending = false;
+                }
                 if doc.snapshot.is_none() {
                     doc.error = Some("Disconnected from armadad (reconnecting…)".into());
                 }
@@ -557,14 +782,22 @@ impl AppState {
         }
     }
 
-    /// Clears in-flight save or comment submission flags on a daemon error without losing drafts.
-    pub(crate) fn on_daemon_error_doc(&mut self) {
-        if let Some(OpenDoc::Artifact(doc)) = &mut self.open_doc {
-            doc.saving = false;
-            if let Some(c) = &mut doc.composing {
-                c.pending_comment_id = None;
-            }
-            doc.pending_reply_msg_id = None;
+    /// Handles a daemon error without dropping any editor draft, comment ID, or open move menu.
+    pub(crate) fn on_daemon_error_doc(&mut self, message: &str) {
+        let Some(doc) = self.open_artifact_doc_mut() else {
+            return;
+        };
+        if let Some(edit) = &mut doc.edit
+            && edit.is_saving()
+        {
+            edit.phase = EditPhase::Idle;
+        }
+        if let Some(c) = &mut doc.composer {
+            c.sending = false;
+        }
+        if doc.move_pending {
+            doc.move_pending = false;
+            doc.move_repo_error = Some(message.to_owned());
         }
     }
 
@@ -598,21 +831,32 @@ impl AppState {
         true
     }
 
-    /// Handles `ServerEvent::MarkdownFileLoaded`; returns whether visible state changed.
+    /// Handles `ServerEvent::MarkdownFileLoaded`; promotes symlinked tracked repo files directly
+    /// into full artifact mode when `artifact_id` is present.
     pub(crate) fn markdown_file_loaded(
         &mut self,
         requested: String,
         path: Option<String>,
+        artifact_id: Option<String>,
         content: Option<String>,
         error: Option<String>,
     ) -> bool {
+        let matches_open = matches!(
+            &self.open_doc,
+            Some(OpenDoc::MarkdownFile(doc)) if doc.requested == requested
+        );
+        if !matches_open {
+            return false;
+        }
+        if let Some(aid) = artifact_id {
+            self.open_artifact(&aid);
+            return true;
+        }
         let next_gen = self.next_doc_gen();
+        let workspace = self.new_thread_workspace();
         let Some(OpenDoc::MarkdownFile(doc)) = &mut self.open_doc else {
             return false;
         };
-        if doc.requested != requested {
-            return false;
-        }
         doc.loading = false;
         if let Some(resolved) = path {
             doc.path = PathBuf::from(resolved);
@@ -620,6 +864,11 @@ impl AppState {
         if let Some(text) = content {
             if doc.content.as_deref() != Some(text.as_str()) {
                 doc.load_gen = next_gen;
+                doc.known_files = Rc::new(scan_known_code_files(
+                    &text,
+                    doc.path.parent(),
+                    workspace.as_deref().map(Path::new),
+                ));
                 doc.content = Some(text);
             }
             doc.error = None;
@@ -629,11 +878,21 @@ impl AppState {
         true
     }
 
-    /// Shared handler for `ArtifactLoaded`, `ArtifactUpdated`, and `ArtifactConflict`:
-    /// - Never overwrites a dirty editor draft (even when comments or sharing change).
-    /// - Closes raw edit mode ONLY when an in-flight `saving` request is confirmed.
-    /// - Clears pending comment/reply drafts ONLY once the server echoes their IDs.
-    /// - Bumps `load_gen` ONLY when `content` or `missing_on_disk` actually changed.
+    /// Applies an incoming `ArtifactSummaryUpdated` broadcast to both the sidebar list AND the
+    /// open artifact snapshot's summary (so thread closure / queued comment counts stay live).
+    pub(crate) fn artifact_summary_updated(&mut self, summary: ArtifactSummary) -> bool {
+        self.upsert_artifact_summary(summary.clone());
+        if let Some(doc) = self.open_artifact_doc_mut()
+            && doc.id == summary.id
+            && let Some(snap) = &mut doc.snapshot
+        {
+            snap.summary = summary;
+        }
+        true
+    }
+
+    /// Single unified state-machine update for `ArtifactLoaded`, `ArtifactUpdated`, and
+    /// `ArtifactConflict`.
     fn apply_artifact_snapshot(
         &mut self,
         snap: ArtifactSnapshot,
@@ -641,100 +900,86 @@ impl AppState {
     ) -> bool {
         self.upsert_artifact_summary(snap.summary.clone());
         let next_gen = self.next_doc_gen();
-        let Some(OpenDoc::Artifact(doc)) = &mut self.open_doc else {
+        let Some(doc) = self.open_artifact_doc_mut() else {
             return true;
         };
         if doc.id != snap.summary.id {
             return true;
         }
         doc.loading = false;
+        doc.error = None;
 
-        // Clear any pending new-comment or reply draft once the daemon echoes its ID back.
-        if let Some(draft) = &doc.composing
-            && let Some(cid) = &draft.pending_comment_id
-            && snap.comments.iter().any(|c| &c.id == cid)
-        {
-            doc.active_comment = Some(cid.clone());
-            doc.composing = None;
+        // Close the move-to-repo popover once the move succeeds.
+        if doc.move_pending && matches!(snap.summary.storage, ArtifactStorage::Repo { .. }) {
+            doc.move_pending = false;
+            doc.move_repo_error = None;
+            doc.more_popover_open = false;
         }
-        if let Some(mid) = &doc.pending_reply_msg_id
+
+        // Clear the comment composer once the daemon echoes its stable message_id.
+        if let Some(c) = &doc.composer
             && snap
                 .comments
                 .iter()
-                .any(|c| c.messages.iter().any(|m| &m.id == mid))
+                .any(|t| t.messages.iter().any(|m| m.id == c.message_id))
         {
-            doc.replying_to = None;
-            doc.reply_draft = TextEdit::new("").with_return_inserts_newline(true);
-            doc.pending_reply_msg_id = None;
+            doc.active_comment = Some(c.comment_id().to_owned());
+            doc.composer = None;
         }
 
-        let prev_rev = doc.snapshot.as_ref().map(|s| s.summary.revision);
         let body_changed = doc.snapshot.as_ref().is_none_or(|cur| {
             cur.content != snap.content || cur.missing_on_disk != snap.missing_on_disk
         });
-        let rev_changed = prev_rev.is_some_and(|r| r != snap.summary.revision);
-
-        // Case 1: Explicit conflict (e.g. stale UpdateArtifact or ToggleArtifactTask).
-        if let Some(msg) = conflict_msg {
-            doc.saving = false;
-            if doc.editing {
-                doc.conflict = Some((snap, msg));
-            } else {
-                if body_changed {
-                    doc.load_gen = next_gen;
-                }
-                doc.sync_drafts_from(&snap);
-                doc.snapshot = Some(snap);
-                self.last_notice = Some(msg);
-            }
-            return true;
-        }
-
-        // Case 2: In-flight save confirmed by a matching update.
-        if doc.saving
-            && (snap.content == doc.draft_body.text
-                && snap.summary.title == doc.draft_title.text.trim())
-        {
-            doc.saving = false;
-            doc.editing = false;
-            doc.conflict = None;
-            doc.error = None;
-            if body_changed {
-                doc.load_gen = next_gen;
-            }
-            doc.sync_drafts_from(&snap);
-            doc.snapshot = Some(snap);
-            return true;
-        }
-
-        // Case 3: User has unsaved edits in raw mode — NEVER overwrite their draft!
-        if doc.editing && doc.is_dirty() {
-            if rev_changed {
-                doc.saving = false;
-                doc.conflict = Some((
-                    snap,
-                    "This artifact changed while you were editing.".into(),
-                ));
-            } else {
-                // Non-body update (comments, sharing, etc.): keep snapshot fresh without
-                // disturbing the dirty title/body editor.
-                if body_changed {
-                    doc.load_gen = next_gen;
-                }
-                doc.snapshot = Some(snap);
-                doc.error = None;
-            }
-            return true;
-        }
-
-        // Case 4: Preview mode or clean editor.
         if body_changed {
             doc.load_gen = next_gen;
+            doc.known_files = Rc::new(scan_artifact_files(&snap));
         }
-        doc.sync_drafts_from(&snap);
+
+        let mut notice = None;
+        if let Some(mut edit) = doc.edit.take() {
+            if let Some(msg) = conflict_msg {
+                edit.phase = EditPhase::Conflict {
+                    latest: Box::new(snap.clone()),
+                    message: msg,
+                };
+                doc.edit = Some(edit);
+            } else if let Some((sent_title, sent_body)) = edit.matches_sent(&snap) {
+                // Our own save landed! Close editor if untouched since sending; otherwise
+                // keep the user's newer typing on top of the confirmed snapshot.
+                let cur_title = normalize_title_ui(&edit.title.text);
+                let title_unchanged = cur_title.is_empty() || cur_title == sent_title;
+                if edit.body.text == sent_body && title_unchanged {
+                    doc.edit = None;
+                } else {
+                    edit.base = snap.clone();
+                    edit.phase = EditPhase::Idle;
+                    edit.last_sent = None;
+                    doc.edit = Some(edit);
+                }
+            } else {
+                let server_diverged = snap.summary.revision != edit.base.summary.revision
+                    || snap.content != edit.base.content
+                    || snap.summary.title != edit.base.summary.title;
+                if server_diverged {
+                    if edit.is_dirty() {
+                        edit.phase = EditPhase::Conflict {
+                            latest: Box::new(snap.clone()),
+                            message: "This artifact changed while you were editing.".into(),
+                        };
+                    } else {
+                        edit = EditState::new(snap.clone());
+                    }
+                }
+                doc.edit = Some(edit);
+            }
+        } else {
+            notice = conflict_msg;
+        }
+
         doc.snapshot = Some(snap);
-        doc.error = None;
-        doc.conflict = None;
+        if let Some(msg) = notice {
+            self.last_notice = Some(msg);
+        }
         true
     }
 
@@ -748,7 +993,7 @@ impl AppState {
         match artifact {
             Some(snap) => self.apply_artifact_snapshot(snap, None),
             None => {
-                let Some(OpenDoc::Artifact(doc)) = &mut self.open_doc else {
+                let Some(doc) = self.open_artifact_doc_mut() else {
                     return false;
                 };
                 if doc.id != artifact_id {
@@ -761,12 +1006,10 @@ impl AppState {
         }
     }
 
-    /// Handles `ServerEvent::ArtifactUpdated`; returns whether visible state changed.
     pub(crate) fn artifact_updated(&mut self, artifact: ArtifactSnapshot) -> bool {
         self.apply_artifact_snapshot(artifact, None)
     }
 
-    /// Handles `ServerEvent::ArtifactConflict`; returns whether visible state changed.
     pub(crate) fn artifact_conflict(
         &mut self,
         artifact: ArtifactSnapshot,
@@ -775,20 +1018,33 @@ impl AppState {
         self.apply_artifact_snapshot(artifact, Some(message))
     }
 
-    /// Handles `ServerEvent::ArtifactDeleted`; returns whether visible state changed.
+    /// Handles `ServerEvent::ArtifactDeleted`; preserves any dirty unsaved editor draft so the
+    /// user can copy their work before closing.
     pub(crate) fn artifact_deleted(&mut self, artifact_id: &str) -> bool {
         self.artifact_drafts.remove(artifact_id);
         let before = self.artifacts.len();
         self.artifacts.retain(|a| a.id != artifact_id);
-        let closed = if self.open_artifact_id() == Some(artifact_id) {
-            self.open_doc = None;
-            self.doc_expanded = false;
-            self.last_notice = Some("Artifact was deleted".into());
-            true
-        } else {
-            false
-        };
-        closed || self.artifacts.len() != before
+        let is_open = self.open_artifact_id() == Some(artifact_id);
+        if is_open {
+            let has_dirty_edit = self
+                .open_artifact_doc()
+                .and_then(|d| d.edit.as_ref())
+                .is_some_and(EditState::is_dirty);
+            if has_dirty_edit {
+                if let Some(doc) = self.open_artifact_doc_mut() {
+                    doc.deleted_while_editing = true;
+                    doc.share_popover_open = false;
+                    doc.more_popover_open = false;
+                }
+                self.last_notice = Some("Artifact was deleted — copy your draft before closing".into());
+            } else {
+                self.open_doc = None;
+                self.doc_expanded = false;
+                self.last_notice = Some("Artifact was deleted".into());
+            }
+            return true;
+        }
+        self.artifacts.len() != before
     }
 
     fn upsert_artifact_summary(&mut self, summary: ArtifactSummary) {
@@ -813,7 +1069,7 @@ impl AppState {
             return false;
         }
         let next_gen = self.next_doc_gen();
-        let Some(OpenDoc::Artifact(doc)) = &mut self.open_doc else {
+        let Some(doc) = self.open_artifact_doc_mut() else {
             return false;
         };
         let Some(snap) = &mut doc.snapshot else {
@@ -822,6 +1078,7 @@ impl AppState {
         mutate(snap);
         if bump_body_gen {
             doc.load_gen = next_gen;
+            doc.known_files = Rc::new(scan_artifact_files(snap));
         }
         let updated = snap.clone();
         self.demo_artifacts
@@ -831,12 +1088,10 @@ impl AppState {
     }
 
     /// Toggles a task checkbox at `marker_offset` inside the open artifact.
-    pub(crate) fn toggle_artifact_task(&mut self, marker_offset: usize, checked: bool) {
+    /// Normal click toggles `[ ]` ↔ `[x]` (checking `[~]`); Shift+Click toggles `[~]` in-progress.
+    pub(crate) fn toggle_artifact_task(&mut self, marker_offset: usize, checked: bool, shift: bool) {
         let (artifact_id, base_revision, expected, next) = {
-            let Some(OpenDoc::Artifact(doc)) = &self.open_doc else {
-                return;
-            };
-            let Some(snap) = &doc.snapshot else {
+            let Some(snap) = self.open_artifact_doc().and_then(|d| d.snapshot.as_ref()) else {
                 return;
             };
             if snap.missing_on_disk {
@@ -848,7 +1103,13 @@ impl AppState {
             let Some(expected) = TaskState::from_marker(marker) else {
                 return;
             };
-            let next = if checked {
+            let next = if shift {
+                if expected == TaskState::Active {
+                    TaskState::Open
+                } else {
+                    TaskState::Active
+                }
+            } else if checked {
                 TaskState::Done
             } else {
                 TaskState::Open
@@ -891,7 +1152,7 @@ impl AppState {
 
     /// Enters raw Markdown editing mode on the open artifact and focuses the body editor.
     pub(crate) fn start_edit_artifact(&mut self, tx: Option<&mut Tx>) {
-        let Some(OpenDoc::Artifact(doc)) = &mut self.open_doc else {
+        let Some(doc) = self.open_artifact_doc_mut() else {
             return;
         };
         let Some(snap) = doc.snapshot.clone() else {
@@ -900,114 +1161,175 @@ impl AppState {
         if snap.missing_on_disk {
             return;
         }
-        doc.sync_drafts_from(&snap);
-        doc.conflict = None;
-        doc.saving = false;
-        doc.editing = true;
+        doc.share_popover_open = false;
+        doc.more_popover_open = false;
+        doc.edit = Some(EditState::new(snap));
         self.mode = Mode::Insert;
         if let Some(tx) = tx {
-            tx.focus(BODY_EDITOR_INPUT_KEY, false);
+            tx.focus(BODY_EDITOR_KEY, false);
         }
     }
 
-    /// Cancels raw Markdown editing and restores preview mode.
-    pub(crate) fn cancel_edit_artifact(&mut self) {
-        let next_gen = self.next_doc_gen();
-        let Some(OpenDoc::Artifact(doc)) = &mut self.open_doc else {
+    /// `⌘E`: toggles raw Markdown edit mode on the open artifact without risking unsaved edits.
+    pub(crate) fn toggle_edit_artifact(&mut self, tx: &mut Tx) -> bool {
+        let state = self.open_artifact_doc().and_then(|doc| {
+            let snap = doc.snapshot.as_ref()?;
+            (!snap.missing_on_disk).then(|| {
+                (
+                    doc.edit.is_some(),
+                    doc.edit.as_ref().is_some_and(EditState::is_dirty),
+                )
+            })
+        });
+        let Some((editing, dirty)) = state else {
+            return false;
+        };
+        if !editing {
+            self.start_edit_artifact(Some(tx));
+        } else if !dirty {
+            self.cancel_edit_artifact();
+        } else {
+            self.last_notice = Some("Save (⌘S) or cancel unsaved edits first".into());
+        }
+        true
+    }
+
+    /// `⌘⇧M`: opens the comment composer for the current selection, or a document comment if none.
+    pub(crate) fn trigger_comment_shortcut(&mut self, tx: &mut Tx) -> bool {
+        let has_sel = match self.open_artifact_doc() {
+            Some(doc) if doc.edit.is_none() && doc.snapshot.is_some() => {
+                doc.pending_selection.is_some()
+            }
+            _ => return false,
+        };
+        if has_sel {
+            self.begin_selection_comment(tx);
+        } else {
+            self.begin_document_comment(tx);
+        }
+        true
+    }
+
+    /// Copies the user's editor draft body to the clipboard.
+    pub(crate) fn copy_edit_draft(&mut self, tx: &mut Tx) {
+        let Some(body) = self
+            .open_artifact_doc()
+            .and_then(|d| d.edit.as_ref())
+            .map(|e| e.body.text.clone())
+        else {
             return;
         };
-        if let Some((latest, _)) = doc.conflict.take() {
-            doc.sync_drafts_from(&latest);
-            doc.snapshot = Some(latest);
-            doc.load_gen = next_gen;
-        } else if let Some(snap) = doc.snapshot.clone() {
-            doc.sync_drafts_from(&snap);
-        }
-        doc.saving = false;
-        doc.editing = false;
+        tx.copy(body);
+        self.last_notice = Some("Copied your draft to clipboard".into());
     }
 
-    /// Saves the raw Markdown editor draft. Keeps the editor open in `saving` state until the
-    /// daemon confirms the update so conflicts or errors never lose the user's draft.
+    /// Focuses the comment thread for an inline highlight clicked in the rendered document.
+    pub(crate) fn focus_comment_from_highlight(&mut self, comment_id: &str, tx: &mut Tx) {
+        let Some(doc) = self.open_artifact_doc_mut() else {
+            return;
+        };
+        if doc.edit.is_some() || doc.pending_selection.is_some() {
+            return;
+        }
+        doc.active_comment = Some(comment_id.to_owned());
+        doc.comments_open = Some(true);
+        tx.scroll_into_view(format!("artifact-comment-card-{comment_id}"));
+    }
+
+    /// Cancels raw Markdown editing and returns to preview mode.
+    pub(crate) fn cancel_edit_artifact(&mut self) {
+        if let Some(doc) = self.open_artifact_doc_mut() {
+            doc.edit = None;
+            if doc.doc_focus == Some(DocFocus::Edit) {
+                doc.doc_focus = None;
+            }
+        }
+    }
+
+    /// Saves the raw Markdown editor draft. Keeps the editor open in `EditPhase::Saving` until
+    /// the daemon confirms the update so conflicts or errors never lose the user's draft.
     pub(crate) fn save_edit_artifact(&mut self, force_latest: bool) {
-        let (artifact_id, base_revision, title, content) = {
-            let Some(OpenDoc::Artifact(doc)) = &self.open_doc else {
+        let (artifact_id, base_revision, title_param, sent_title, sent_body) = {
+            let Some(doc) = self.open_artifact_doc() else {
                 return;
             };
-            if doc.saving || (!force_latest && doc.conflict.is_some()) {
+            if doc.deleted_while_editing {
                 return;
             }
-            let Some(snap) = &doc.snapshot else {
+            let Some(edit) = &doc.edit else {
                 return;
             };
-            let base_revision = if force_latest {
-                doc.conflict
-                    .as_ref()
-                    .map_or(snap.summary.revision, |(latest, _)| latest.summary.revision)
+            if edit.is_saving() || (!force_latest && edit.conflict().is_some()) {
+                return;
+            }
+            let base_snap = if force_latest {
+                edit.conflict().map_or(&edit.base, |(latest, _)| latest)
             } else {
-                snap.summary.revision
+                &edit.base
             };
-            let title_trimmed = doc.draft_title.text.trim().to_owned();
-            let title = (!title_trimmed.is_empty() && title_trimmed != snap.summary.title)
-                .then_some(title_trimmed);
+            let norm_title = normalize_title_ui(&edit.title.text);
+            let expected_title = if norm_title.is_empty() {
+                base_snap.summary.title.clone()
+            } else {
+                norm_title.clone()
+            };
+            let title_param =
+                (!norm_title.is_empty() && norm_title != base_snap.summary.title).then_some(norm_title);
             (
-                snap.summary.id.clone(),
-                base_revision,
-                title,
-                doc.draft_body.text.clone(),
+                doc.id.clone(),
+                base_snap.summary.revision,
+                title_param,
+                expected_title,
+                edit.body.text.clone(),
             )
         };
-
-        if let Some(tx) = &self.cmd_tx {
-            if let Some(OpenDoc::Artifact(doc)) = &mut self.open_doc {
-                doc.saving = true;
-                if force_latest {
-                    doc.conflict = None;
-                }
+        if let Some(tx) = self.cmd_tx.clone() {
+            if let Some(doc) = self.open_artifact_doc_mut()
+                && let Some(edit) = &mut doc.edit
+            {
+                edit.phase = EditPhase::Saving {
+                    sent_title: sent_title.clone(),
+                    sent_body: sent_body.clone(),
+                };
+                edit.last_sent = Some((sent_title, sent_body.clone()));
             }
             let _ = tx.send(ClientRequest::UpdateArtifact {
                 artifact_id,
                 base_revision,
-                title,
-                content,
+                title: title_param,
+                content: sent_body,
             });
         } else if self.mutate_demo_artifact(true, |snap| {
-            if let Some(t) = title {
+            if let Some(t) = title_param {
                 snap.summary.title = t;
             }
-            snap.content = content;
+            snap.content = sent_body;
             snap.summary.revision += 1;
-        }) && let Some(OpenDoc::Artifact(doc)) = &mut self.open_doc
+        }) && let Some(doc) = self.open_artifact_doc_mut()
         {
-            doc.editing = false;
-            doc.saving = false;
-            doc.conflict = None;
+            doc.edit = None;
         }
     }
 
     /// Discards local edits in favor of the latest conflicting server snapshot.
     pub(crate) fn accept_conflict_latest(&mut self) {
-        let next_gen = self.next_doc_gen();
-        let Some(OpenDoc::Artifact(doc)) = &mut self.open_doc else {
+        let Some(doc) = self.open_artifact_doc_mut() else {
             return;
         };
-        if let Some((latest, _)) = doc.conflict.take() {
-            doc.sync_drafts_from(&latest);
-            doc.snapshot = Some(latest);
-            doc.load_gen = next_gen;
-            doc.saving = false;
+        if let Some(edit) = &mut doc.edit
+            && let Some((latest, _)) = edit.conflict().map(|(l, m)| (l.clone(), m.to_owned()))
+        {
+            *edit = EditState::new(latest);
         }
     }
 
     /// Recreates a missing repo-backed artifact file on disk from its cached copy.
     pub(crate) fn recreate_artifact_file(&mut self) {
-        let Some(OpenDoc::Artifact(doc)) = &self.open_doc else {
+        let Some(artifact_id) = self.open_artifact_id().map(str::to_owned) else {
             return;
         };
         if let Some(tx) = &self.cmd_tx {
-            let _ = tx.send(ClientRequest::RecreateArtifactFile {
-                artifact_id: doc.id.clone(),
-            });
+            let _ = tx.send(ClientRequest::RecreateArtifactFile { artifact_id });
         } else {
             self.last_notice = Some("Not connected to armadad".into());
         }
@@ -1015,15 +1337,76 @@ impl AppState {
 
     /// Detaches a repo-backed artifact to global storage.
     pub(crate) fn detach_artifact_to_global(&mut self) {
-        let Some(OpenDoc::Artifact(doc)) = &self.open_doc else {
+        let Some(artifact_id) = self.open_artifact_id().map(str::to_owned) else {
             return;
         };
+        self.close_more_popover();
         if let Some(tx) = &self.cmd_tx {
             let _ = tx.send(ClientRequest::SetArtifactStorage {
-                artifact_id: doc.id.clone(),
+                artifact_id,
                 storage: ArtifactStorage::Global,
                 overwrite: false,
             });
+        } else {
+            self.mutate_demo_artifact(false, |snap| {
+                snap.summary.storage = ArtifactStorage::Global;
+                snap.missing_on_disk = false;
+            });
+        }
+    }
+
+    /// Moves a global artifact into the workspace repository at the path typed in the menu.
+    /// Keeps the popover open until `ArtifactUpdated` confirms so overwrite errors can offer
+    /// an inline "Replace existing" button without making the user re-open and re-type.
+    pub(crate) fn move_artifact_to_repo(&mut self, overwrite: bool) {
+        let (artifact_id, path) = match self.open_artifact_doc() {
+            Some(doc) => (doc.id.clone(), doc.move_repo_path.text.trim().to_owned()),
+            None => return,
+        };
+        if path.is_empty() {
+            if let Some(doc) = self.open_artifact_doc_mut() {
+                doc.move_repo_error = Some("Enter a workspace-relative .md path".into());
+            }
+            return;
+        }
+        if let Some(tx) = self.cmd_tx.clone() {
+            if let Some(doc) = self.open_artifact_doc_mut() {
+                doc.move_pending = true;
+                doc.move_repo_error = None;
+            }
+            let _ = tx.send(ClientRequest::SetArtifactStorage {
+                artifact_id,
+                storage: ArtifactStorage::Repo { path },
+                overwrite,
+            });
+        } else {
+            self.close_more_popover();
+            self.mutate_demo_artifact(false, |snap| {
+                snap.summary.storage = ArtifactStorage::Repo { path };
+            });
+        }
+    }
+
+    /// Deletes or unlinks the open artifact (confirmed inside the `⋯` popover).
+    pub(crate) fn delete_open_artifact(&mut self) {
+        let (artifact_id, delete_file) = match self.open_artifact_doc() {
+            Some(doc) => {
+                let is_repo = doc
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|s| matches!(s.summary.storage, ArtifactStorage::Repo { .. }));
+                (doc.id.clone(), is_repo && doc.delete_repo_file)
+            }
+            None => return,
+        };
+        self.close_more_popover();
+        if let Some(tx) = &self.cmd_tx {
+            let _ = tx.send(ClientRequest::DeleteArtifact {
+                artifact_id,
+                delete_file,
+            });
+        } else if self.demo_artifacts.remove(&artifact_id).is_some() {
+            self.artifact_deleted(&artifact_id);
         } else {
             self.last_notice = Some("Not connected to armadad".into());
         }
@@ -1034,10 +1417,10 @@ impl AppState {
         if change.dragging() {
             return;
         }
-        let Some(OpenDoc::Artifact(doc)) = &mut self.open_doc else {
+        let Some(doc) = self.open_artifact_doc_mut() else {
             return;
         };
-        if doc.editing {
+        if doc.edit.is_some() {
             doc.pending_selection = None;
             return;
         }
@@ -1052,216 +1435,185 @@ impl AppState {
         }
     }
 
-    fn begin_comment(&mut self, anchor: CommentAnchor, tx: &mut Tx) {
-        let Some(OpenDoc::Artifact(doc)) = &mut self.open_doc else {
+    fn open_comment_composer(&mut self, target: CommentTarget, tx: &mut Tx) {
+        let Some(doc) = self.open_artifact_doc_mut() else {
             return;
         };
-        if let Some(existing) = &doc.composing
+        if let Some(existing) = &doc.composer
             && !existing.body.text.trim().is_empty()
         {
+            let focus = existing.focus_key();
             doc.comments_open = Some(true);
             self.mode = Mode::Insert;
-            tx.focus(NEW_COMMENT_INPUT_KEY, false);
+            tx.focus(focus, false);
             self.last_notice = Some("Finish or cancel the open comment draft first".into());
             return;
         }
         let mut body = TextEdit::new("").with_return_inserts_newline(true);
         body.focused = true;
-        doc.composing = Some(CommentDraft {
-            anchor,
+        let composer = CommentComposer {
+            target,
+            message_id: new_id(),
             body,
-            pending_comment_id: None,
-        });
+            sending: false,
+        };
+        let focus = composer.focus_key();
+        if let CommentTarget::Reply { comment_id } = &composer.target {
+            doc.active_comment = Some(comment_id.clone());
+        }
+        doc.composer = Some(composer);
         doc.comments_open = Some(true);
         self.mode = Mode::Insert;
-        tx.focus(NEW_COMMENT_INPUT_KEY, false);
+        tx.focus(focus, false);
     }
 
     /// Starts composing an inline comment anchored to the current snapshotted selection.
     pub(crate) fn begin_selection_comment(&mut self, tx: &mut Tx) {
-        let anchor = match &mut self.open_doc {
-            Some(OpenDoc::Artifact(doc)) => doc.pending_selection.take(),
-            _ => None,
-        };
+        let anchor = self
+            .open_artifact_doc_mut()
+            .and_then(|d| d.pending_selection.take());
         if let Some(anchor) = anchor {
-            self.begin_comment(anchor, tx);
+            self.open_comment_composer(
+                CommentTarget::New {
+                    anchor,
+                    comment_id: new_id(),
+                },
+                tx,
+            );
         }
     }
 
     /// Starts composing a document-level comment on the open artifact.
     pub(crate) fn begin_document_comment(&mut self, tx: &mut Tx) {
-        self.begin_comment(CommentAnchor::Document, tx);
+        self.open_comment_composer(
+            CommentTarget::New {
+                anchor: CommentAnchor::Document,
+                comment_id: new_id(),
+            },
+            tx,
+        );
     }
 
-    pub(crate) fn cancel_new_comment(&mut self) {
-        if let Some(OpenDoc::Artifact(doc)) = &mut self.open_doc {
-            doc.composing = None;
+    pub(crate) fn start_reply_comment(&mut self, comment_id: &str, tx: &mut Tx) {
+        self.open_comment_composer(
+            CommentTarget::Reply {
+                comment_id: comment_id.to_owned(),
+            },
+            tx,
+        );
+    }
+
+    pub(crate) fn cancel_comment_composer(&mut self) {
+        if let Some(doc) = self.open_artifact_doc_mut() {
+            doc.composer = None;
+            if doc.doc_focus == Some(DocFocus::Comment) {
+                doc.doc_focus = None;
+            }
         }
     }
 
     fn detached_target_thread(&self) -> Option<String> {
-        let detached = match &self.open_doc {
-            Some(OpenDoc::Artifact(doc)) => doc
-                .snapshot
-                .as_ref()
-                .is_some_and(|s| s.summary.thread_id.is_none()),
-            _ => false,
-        };
+        let detached = self
+            .open_artifact_doc()
+            .and_then(|d| d.snapshot.as_ref())
+            .is_some_and(|s| s.summary.thread_id.is_none());
         detached
             .then(|| self.current_thread().map(|t| t.id.clone()))
             .flatten()
     }
 
-    /// Saves the active new-comment draft, keeping it in place until the daemon echoes it back
-    /// (so a rejected or disconnected submit never loses the user's text).
-    pub(crate) fn submit_new_comment(&mut self, send_now: bool) {
-        let target_thread_id = send_now
-            .then(|| self.detached_target_thread())
-            .flatten();
-        let (artifact_id, anchor, body) = {
-            let Some(OpenDoc::Artifact(doc)) = &self.open_doc else {
+    /// Submits the active new-comment or reply composer, reusing its stable `comment_id` and
+    /// `message_id` across retries so disconnects or errors can never post duplicates.
+    pub(crate) fn submit_comment_composer(&mut self, send_now: bool) {
+        let target_thread_id = send_now.then(|| self.detached_target_thread()).flatten();
+        let (artifact_id, req_kind, message_id, body) = {
+            let Some(doc) = self.open_artifact_doc() else {
                 return;
             };
-            let Some(draft) = &doc.composing else {
+            let Some(c) = &doc.composer else {
                 return;
             };
-            if draft.pending_comment_id.is_some() {
+            if c.sending {
                 return;
             }
-            let body = draft.body.text.trim().to_owned();
+            let body = c.body.text.trim().to_owned();
             if body.is_empty() {
                 return;
             }
-            (doc.id.clone(), draft.anchor.clone(), body)
+            let kind = match &c.target {
+                CommentTarget::New { anchor, comment_id } => {
+                    (comment_id.clone(), Some(anchor.clone()))
+                }
+                CommentTarget::Reply { comment_id } => (comment_id.clone(), None),
+            };
+            (doc.id.clone(), kind, c.message_id.clone(), body)
         };
-        let comment_id = new_id();
-        let message_id = new_id();
+        let (comment_id, maybe_anchor) = req_kind;
 
-        if let Some(tx) = &self.cmd_tx {
-            if let Some(OpenDoc::Artifact(doc)) = &mut self.open_doc
-                && let Some(draft) = &mut doc.composing
+        if let Some(tx) = self.cmd_tx.clone() {
+            if let Some(doc) = self.open_artifact_doc_mut()
+                && let Some(c) = &mut doc.composer
             {
-                draft.pending_comment_id = Some(comment_id.clone());
+                c.sending = true;
             }
-            let _ = tx.send(ClientRequest::AddArtifactComment {
-                artifact_id,
-                comment_id,
-                message_id,
-                anchor,
-                body,
-                send_now,
-                target_thread_id,
-            });
-        } else if self.mutate_demo_artifact(false, |snap| {
-            let now = unix_now();
-            snap.comments.push(CommentThread {
-                id: comment_id.clone(),
-                anchor,
-                messages: vec![CommentMessage {
+            let req = match maybe_anchor {
+                Some(anchor) => ClientRequest::AddArtifactComment {
+                    artifact_id,
+                    comment_id,
+                    message_id,
+                    anchor,
+                    body,
+                    send_now,
+                    target_thread_id,
+                },
+                None => ClientRequest::ReplyArtifactComment {
+                    artifact_id,
+                    comment_id,
+                    message_id,
+                    body,
+                    send_now,
+                    target_thread_id,
+                },
+            };
+            let _ = tx.send(req);
+        } else {
+            let cid = comment_id.clone();
+            if self.mutate_demo_artifact(false, |snap| {
+                let now = unix_now();
+                let msg = CommentMessage {
                     id: message_id,
                     author: CommentAuthor::User,
                     body,
                     created_at: now,
                     dispatched_at: send_now.then_some(now),
-                }],
-                resolved: false,
-                created_at: now,
-            });
-            recompute_demo_comment_counts(snap);
-        }) && let Some(OpenDoc::Artifact(doc)) = &mut self.open_doc
-        {
-            doc.active_comment = Some(comment_id);
-            doc.composing = None;
+                };
+                match maybe_anchor {
+                    Some(anchor) => snap.comments.push(CommentThread {
+                        id: cid.clone(),
+                        anchor,
+                        messages: vec![msg],
+                        resolved: false,
+                        created_at: now,
+                    }),
+                    None => {
+                        if let Some(t) = snap.comments.iter_mut().find(|t| t.id == cid) {
+                            t.messages.push(msg);
+                            t.resolved = false;
+                        }
+                    }
+                }
+                recompute_demo_comment_counts(snap);
+            }) && let Some(doc) = self.open_artifact_doc_mut()
+            {
+                doc.active_comment = Some(comment_id);
+                doc.composer = None;
+            }
         }
     }
 
     pub(crate) fn select_artifact_comment(&mut self, comment_id: &str) {
-        if let Some(OpenDoc::Artifact(doc)) = &mut self.open_doc {
+        if let Some(doc) = self.open_artifact_doc_mut() {
             doc.active_comment = Some(comment_id.to_owned());
-        }
-    }
-
-    pub(crate) fn start_reply_comment(&mut self, comment_id: &str, tx: &mut Tx) {
-        let Some(OpenDoc::Artifact(doc)) = &mut self.open_doc else {
-            return;
-        };
-        if let Some(existing_id) = &doc.replying_to
-            && existing_id != comment_id
-            && !doc.reply_draft.text.trim().is_empty()
-        {
-            let key = format!("artifact-reply-input-{existing_id}/input");
-            self.mode = Mode::Insert;
-            tx.focus(key, false);
-            self.last_notice = Some("Finish or cancel the open reply draft first".into());
-            return;
-        }
-        doc.replying_to = Some(comment_id.to_owned());
-        doc.reply_draft = TextEdit::new("").with_return_inserts_newline(true);
-        doc.reply_draft.focused = true;
-        doc.pending_reply_msg_id = None;
-        doc.active_comment = Some(comment_id.to_owned());
-        self.mode = Mode::Insert;
-        tx.focus(format!("artifact-reply-input-{comment_id}/input"), false);
-    }
-
-    pub(crate) fn cancel_reply_comment(&mut self) {
-        if let Some(OpenDoc::Artifact(doc)) = &mut self.open_doc {
-            doc.replying_to = None;
-            doc.pending_reply_msg_id = None;
-            doc.reply_draft = TextEdit::new("").with_return_inserts_newline(true);
-        }
-    }
-
-    pub(crate) fn submit_reply_comment(&mut self, send_now: bool) {
-        let target_thread_id = send_now
-            .then(|| self.detached_target_thread())
-            .flatten();
-        let (artifact_id, comment_id, body) = {
-            let Some(OpenDoc::Artifact(doc)) = &self.open_doc else {
-                return;
-            };
-            if doc.pending_reply_msg_id.is_some() {
-                return;
-            }
-            let Some(comment_id) = doc.replying_to.clone() else {
-                return;
-            };
-            let body = doc.reply_draft.text.trim().to_owned();
-            if body.is_empty() {
-                return;
-            }
-            (doc.id.clone(), comment_id, body)
-        };
-        let message_id = new_id();
-
-        if let Some(tx) = &self.cmd_tx {
-            if let Some(OpenDoc::Artifact(doc)) = &mut self.open_doc {
-                doc.pending_reply_msg_id = Some(message_id.clone());
-            }
-            let _ = tx.send(ClientRequest::ReplyArtifactComment {
-                artifact_id,
-                comment_id,
-                message_id,
-                body,
-                send_now,
-                target_thread_id,
-            });
-        } else if self.mutate_demo_artifact(false, |snap| {
-            let now = unix_now();
-            if let Some(thread) = snap.comments.iter_mut().find(|c| c.id == comment_id) {
-                thread.messages.push(CommentMessage {
-                    id: message_id,
-                    author: CommentAuthor::User,
-                    body,
-                    created_at: now,
-                    dispatched_at: send_now.then_some(now),
-                });
-            }
-            recompute_demo_comment_counts(snap);
-        }) && let Some(OpenDoc::Artifact(doc)) = &mut self.open_doc
-        {
-            doc.replying_to = None;
-            doc.reply_draft = TextEdit::new("").with_return_inserts_newline(true);
         }
     }
 
@@ -1276,23 +1628,21 @@ impl AppState {
                 resolved,
             });
         } else {
-            let cid = comment_id.to_owned();
             self.mutate_demo_artifact(false, |snap| {
-                if let Some(thread) = snap.comments.iter_mut().find(|c| c.id == cid) {
-                    thread.resolved = resolved;
+                if let Some(t) = snap.comments.iter_mut().find(|t| t.id == comment_id) {
+                    t.resolved = resolved;
+                    recompute_demo_comment_counts(snap);
                 }
-                recompute_demo_comment_counts(snap);
             });
         }
     }
 
-    /// Dispatches all unsent user comment messages on the open artifact to its owning thread (or
-    /// the current thread if detached).
+    /// Dispatches all unsent comment messages on the open artifact in one batch.
     pub(crate) fn send_artifact_comments_batch(&mut self) {
-        let target_thread_id = self.detached_target_thread();
         let Some(artifact_id) = self.open_artifact_id().map(str::to_owned) else {
             return;
         };
+        let target_thread_id = self.detached_target_thread();
         if let Some(tx) = &self.cmd_tx {
             let _ = tx.send(ClientRequest::SendArtifactComments {
                 artifact_id,
@@ -1302,13 +1652,13 @@ impl AppState {
         } else {
             self.mutate_demo_artifact(false, |snap| {
                 let now = unix_now();
-                for thread in &mut snap.comments {
-                    if thread.resolved {
+                for t in &mut snap.comments {
+                    if t.resolved {
                         continue;
                     }
-                    for msg in &mut thread.messages {
-                        if msg.is_unsent() {
-                            msg.dispatched_at = Some(now);
+                    for m in &mut t.messages {
+                        if m.is_unsent() {
+                            m.dispatched_at = Some(now);
                         }
                     }
                 }
@@ -1318,26 +1668,60 @@ impl AppState {
     }
 
     pub(crate) fn toggle_comments_drawer(&mut self, currently_visible: bool) {
-        if let Some(OpenDoc::Artifact(doc)) = &mut self.open_doc {
+        if let Some(doc) = self.open_artifact_doc_mut() {
             doc.comments_open = Some(!currently_visible);
         }
     }
 
     pub(crate) fn toggle_show_resolved_comments(&mut self) {
-        if let Some(OpenDoc::Artifact(doc)) = &mut self.open_doc {
+        if let Some(doc) = self.open_artifact_doc_mut() {
             doc.show_resolved = !doc.show_resolved;
         }
     }
 
     pub(crate) fn toggle_share_popover(&mut self) {
-        if let Some(OpenDoc::Artifact(doc)) = &mut self.open_doc {
+        if let Some(doc) = self.open_artifact_doc_mut() {
             doc.share_popover_open = !doc.share_popover_open;
+            if doc.share_popover_open {
+                doc.more_popover_open = false;
+                doc.move_pending = false;
+                doc.move_repo_error = None;
+                doc.delete_confirm = false;
+                doc.delete_repo_file = false;
+            }
         }
     }
 
     pub(crate) fn close_share_popover(&mut self) {
-        if let Some(OpenDoc::Artifact(doc)) = &mut self.open_doc {
+        if let Some(doc) = self.open_artifact_doc_mut() {
             doc.share_popover_open = false;
+        }
+    }
+
+    pub(crate) fn toggle_more_popover(&mut self) {
+        if let Some(doc) = self.open_artifact_doc_mut() {
+            doc.more_popover_open = !doc.more_popover_open;
+            doc.delete_confirm = false;
+            doc.delete_repo_file = false;
+            doc.move_repo_error = None;
+            if doc.more_popover_open {
+                doc.share_popover_open = false;
+                if let Some(snap) = &doc.snapshot
+                    && doc.move_repo_path.text.trim().is_empty()
+                {
+                    doc.move_repo_path = TextEdit::new(suggest_repo_path(&snap.summary.title));
+                }
+            }
+        }
+    }
+
+    pub(crate) fn close_more_popover(&mut self) {
+        if let Some(doc) = self.open_artifact_doc_mut() {
+            doc.more_popover_open = false;
+            doc.move_pending = false;
+            doc.move_repo_error = None;
+            doc.delete_confirm = false;
+            doc.delete_repo_file = false;
         }
     }
 
@@ -1356,6 +1740,7 @@ impl AppState {
             self.mutate_demo_artifact(false, |snap| {
                 snap.summary.shared = enabled;
                 snap.share_include_comments = enabled && include_comments;
+                snap.share_error = None;
                 snap.share_url = enabled.then(|| {
                     let short: String = snap.summary.id.chars().take(12).collect();
                     format!("https://armada.tailnet.ts.net/a/{short}")
@@ -1436,6 +1821,78 @@ fn doc_loading(title: &str, k: &Kit) -> El {
         )
 }
 
+fn doc_error_box(
+    key: &'static str,
+    title: String,
+    description: String,
+    reload_key: &'static str,
+    extra: Option<El>,
+    k: &Kit,
+) -> El {
+    col()
+        .key(key)
+        .w_full()
+        .max_w(diagrams::COLUMN_MAX_W)
+        .gap(10.0)
+        .child(
+            Callout::new()
+                .variant(CalloutVariant::Warning)
+                .title(title)
+                .description(description)
+                .build(k),
+        )
+        .child(
+            row()
+                .gap(8.0)
+                .child(
+                    Button::new("Retry")
+                        .control_size(ControlSize::Small)
+                        .variant(ButtonVariant::Neutral)
+                        .on_press(|s: &mut AppState| s.reload_doc())
+                        .build(k)
+                        .key(reload_key),
+                )
+                .children(extra),
+        )
+}
+
+fn missing_file_banner(k: &Kit) -> El {
+    col()
+        .key("artifact-missing-banner")
+        .w_full()
+        .gap(8.0)
+        .child(
+            Callout::new()
+                .variant(CalloutVariant::Warning)
+                .title("Repo file missing on disk")
+                .description(
+                    "Showing the last cached copy. Edits and task toggles are paused until the \
+                     file is restored or detached.",
+                )
+                .build(k),
+        )
+        .child(
+            row()
+                .gap(8.0)
+                .child(
+                    Button::new("Recreate file")
+                        .control_size(ControlSize::Small)
+                        .variant(ButtonVariant::Neutral)
+                        .on_press(|s: &mut AppState| s.recreate_artifact_file())
+                        .build(k)
+                        .key("artifact-missing-recreate"),
+                )
+                .child(
+                    Button::new("Detach to global")
+                        .control_size(ControlSize::Small)
+                        .variant(ButtonVariant::Ghost)
+                        .on_press(|s: &mut AppState| s.detach_artifact_to_global())
+                        .build(k)
+                        .key("artifact-missing-detach"),
+                ),
+        )
+}
+
 fn doc_header(left: El, right: El, k: &Kit) -> El {
     row()
         .key("doc-header")
@@ -1459,14 +1916,14 @@ fn expand_and_close_buttons(expanded: bool, k: &Kit) -> (El, El) {
     .control_size(ControlSize::Small)
     .variant(IconButtonVariant::GhostMuted)
     .label(if expanded {
-        "Show thread"
+        "Show thread beside document"
     } else {
-        "Expand full width"
+        "Expand document"
     })
     .help(if expanded {
-        "Show thread (⌘⇧E)"
+        "Split view (⌘⇧E)"
     } else {
-        "Expand full width (⌘⇧E)"
+        "Full width (⌘⇧E)"
     })
     .on_press(|s: &mut AppState| {
         s.toggle_doc_expand();
@@ -1478,11 +1935,10 @@ fn expand_and_close_buttons(expanded: bool, k: &Kit) -> (El, El) {
         .control_size(ControlSize::Small)
         .variant(IconButtonVariant::GhostMuted)
         .label("Close document")
-        .help(if expanded { "Close (Esc)" } else { "Close" })
+        .help("Close")
         .on_press(|s: &mut AppState| s.close_doc())
         .build(k)
         .key("doc-close");
-
     (expand, close)
 }
 
@@ -1616,18 +2072,10 @@ fn markdown_view(s: &AppState, doc: &MarkdownDoc, cx: &Cx<AppState>, k: &Kit) ->
         (Some(content), error, _) => {
             let copied_code = doc_copied_code(s);
             let shown_accent = s.shown_accent();
+            let known_files = Rc::clone(&doc.known_files);
             let memo_key = format!("doc-md-{}", doc.path.display());
-            let version = (
-                doc.load_gen,
-                room,
-                s.dark,
-                shown_accent,
-                copied_code,
-                workspace.as_deref(),
-            );
+            let version = (doc.load_gen, room, s.dark, shown_accent, copied_code);
             let rendered = rune::memo(memo_key, version, || {
-                let doc_dir = doc.path.parent().map(Path::to_path_buf);
-                let ws_dir = workspace.clone().map(PathBuf::from);
                 let style = diagrams::markdown_style(k, room);
                 let look = transcript::link_look(k);
                 let mut md = Markdown::new(content.as_str())
@@ -1636,9 +2084,7 @@ fn markdown_view(s: &AppState, doc: &MarkdownDoc, cx: &Cx<AppState>, k: &Kit) ->
                     .on_link_tx(|s: &mut AppState, url: &str, tx: &mut Tx| s.open_doc_link(url, tx))
                     .link_style(move |_| Some(look.clone()))
                     .code_link(c.text_base, move |code| {
-                        (transcript::names_file(doc_dir.as_deref(), code)
-                            || transcript::names_file(ws_dir.as_deref(), code))
-                        .then(|| code.to_owned())
+                        known_files.contains(code.trim()).then(|| code.to_owned())
                     });
                 md = transcript::with_code_copy(md, DOC_COPY_ID, 0, copied_code, k);
                 if content.contains("mermaid") {
@@ -1648,27 +2094,14 @@ fn markdown_view(s: &AppState, doc: &MarkdownDoc, cx: &Cx<AppState>, k: &Kit) ->
             });
 
             let reload_banner = error.as_ref().map(|err| {
-                col()
-                    .key("doc-reload-error")
-                    .w_full()
-                    .gap(8.0)
-                    .child(
-                        Callout::new()
-                            .variant(CalloutVariant::Warning)
-                            .title(format!("Couldn't reload {title}"))
-                            .description(err.clone())
-                            .build(k),
-                    )
-                    .child(
-                        row().gap(8.0).child(
-                            Button::new("Retry")
-                                .control_size(ControlSize::Small)
-                                .variant(ButtonVariant::Neutral)
-                                .on_press(|s: &mut AppState| s.reload_doc())
-                                .build(k)
-                                .key("doc-reload-retry"),
-                        ),
-                    )
+                doc_error_box(
+                    "doc-reload-error",
+                    format!("Couldn't reload {title}"),
+                    err.clone(),
+                    "doc-reload-retry",
+                    None,
+                    k,
+                )
             });
 
             col()
@@ -1680,44 +2113,27 @@ fn markdown_view(s: &AppState, doc: &MarkdownDoc, cx: &Cx<AppState>, k: &Kit) ->
         }
         (None, Some(error), false) => {
             let fallback_path = doc.path.clone();
-            col()
-                .w_full()
-                .max_w(diagrams::COLUMN_MAX_W)
-                .gap(12.0)
-                .child(
-                    Callout::new()
-                        .variant(CalloutVariant::Warning)
-                        .title(format!("Couldn't open {title}"))
-                        .description(error.clone())
-                        .build(k),
-                )
-                .child(
-                    row()
-                        .gap(8.0)
-                        .child(
-                            Button::new("Reload")
-                                .control_size(ControlSize::Small)
-                                .variant(ButtonVariant::Neutral)
-                                .on_press(|s: &mut AppState| s.reload_doc())
-                                .build(k)
-                                .key("doc-error-reload"),
-                        )
-                        .child(
-                            Button::new("Open externally")
-                                .control_size(ControlSize::Small)
-                                .variant(ButtonVariant::Ghost)
-                                .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                                    if let Err(err) = tx.open_path(&fallback_path) {
-                                        s.last_notice = Some(format!(
-                                            "Couldn't open {}: {err}",
-                                            fallback_path.display()
-                                        ));
-                                    }
-                                })
-                                .build(k)
-                                .key("doc-error-external"),
-                        ),
-                )
+            let open_ext = Button::new("Open externally")
+                .control_size(ControlSize::Small)
+                .variant(ButtonVariant::Ghost)
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    if let Err(err) = tx.open_path(&fallback_path) {
+                        s.last_notice = Some(format!(
+                            "Couldn't open {}: {err}",
+                            fallback_path.display()
+                        ));
+                    }
+                })
+                .build(k)
+                .key("doc-error-external");
+            doc_error_box(
+                "doc-open-error",
+                format!("Couldn't open {title}"),
+                error.clone(),
+                "doc-error-reload",
+                Some(open_ext),
+                k,
+            )
         }
         (None, _, _) => doc_loading(&title, k),
     };
@@ -1734,8 +2150,8 @@ fn artifact_view(s: &AppState, doc: &ArtifactDoc, cx: &Cx<AppState>, k: &Kit) ->
         .or_else(|| s.artifacts.iter().find(|a| a.id == doc.id));
     let title = summary.map_or_else(|| "Artifact".to_owned(), |a| a.title.clone());
     let pane_w = cx.layout_with(PANE_KEY, |r| r[2]).unwrap_or(0.0);
-    // Keep the artifact title readable on narrower splits by hiding the path subtitle below 540 pt.
-    let storage_label = (pane_w >= 540.0)
+    let narrow_header = pane_w > 0.0 && pane_w < NARROW_HEADER_WIDTH;
+    let storage_label = (!narrow_header && pane_w >= NARROW_HEADER_WIDTH)
         .then(|| {
             summary.map(|a| match &a.storage {
                 ArtifactStorage::Global => "Global".to_owned(),
@@ -1756,13 +2172,15 @@ fn artifact_view(s: &AppState, doc: &ArtifactDoc, cx: &Cx<AppState>, k: &Kit) ->
     let (expand, close) = expand_and_close_buttons(s.doc_expanded, k);
     let is_wide = pane_w >= RAIL_MIN_WIDTH;
     let comments_visible = doc.snapshot.as_ref().is_some_and(|snap| {
-        doc.composing.is_some()
+        doc.composer.is_some()
             || doc
                 .comments_open
                 .unwrap_or(is_wide && !snap.comments.is_empty())
     });
 
-    let right_controls = if doc.editing {
+    let right_controls = if let Some(edit) = &doc.edit {
+        let saving = edit.is_saving();
+        let blocked = saving || edit.conflict().is_some() || doc.deleted_while_editing || missing;
         row()
             .gap(4.0)
             .center_y()
@@ -1770,25 +2188,26 @@ fn artifact_view(s: &AppState, doc: &ArtifactDoc, cx: &Cx<AppState>, k: &Kit) ->
                 Button::new("Cancel")
                     .control_size(ControlSize::Small)
                     .variant(ButtonVariant::Ghost)
-                    .disabled(doc.saving)
+                    .disabled(saving)
                     .on_press(|s: &mut AppState| s.cancel_edit_artifact())
                     .build(k)
                     .key("artifact-edit-cancel"),
             )
             .child(
-                Button::new(if doc.saving { "Saving…" } else { "Save" })
+                Button::new(if saving { "Saving…" } else { "Save" })
                     .control_size(ControlSize::Small)
                     .variant(ButtonVariant::Contrast)
-                    .disabled(doc.saving || doc.conflict.is_some())
+                    .disabled(blocked)
                     .help("Save changes (⌘S)")
                     .on_press(|s: &mut AppState| s.save_edit_artifact(false))
                     .build(k)
                     .key("artifact-edit-save"),
             )
-            .child(expand)
+            .children((!narrow_header).then_some(expand))
             .child(close)
     } else {
         let unsent = summary.map_or(0, |a| a.unsent_messages);
+        let queued = summary.map_or(0, |a| a.queued_messages);
         let open_comments = summary.map_or(0, |a| a.open_comments);
         let send_batch = (unsent > 0).then(|| {
             let label = if unsent == 1 {
@@ -1803,6 +2222,12 @@ fn artifact_view(s: &AppState, doc: &ArtifactDoc, cx: &Cx<AppState>, k: &Kit) ->
                 .on_press(|s: &mut AppState| s.send_artifact_comments_batch())
                 .build(k)
                 .key("artifact-send-comments")
+        });
+        let queued_badge = (unsent == 0 && queued > 0).then(|| {
+            Badge::new(format!("{queued} queued"))
+                .variant(BadgeVariant::Subtle)
+                .build(k)
+                .key("artifact-queued-comments")
         });
         let comments_btn = doc.snapshot.is_some().then(|| {
             let label = if open_comments > 0 {
@@ -1823,7 +2248,7 @@ fn artifact_view(s: &AppState, doc: &ArtifactDoc, cx: &Cx<AppState>, k: &Kit) ->
                 .build(k)
                 .key("artifact-comments-toggle")
         });
-        let share_btn = doc.snapshot.is_some().then(|| {
+        let share_btn = (!narrow_header && doc.snapshot.is_some()).then(|| {
             let shared = summary.is_some_and(|a| a.shared);
             IconButton::new(glyph::EXTERNAL)
                 .control_size(ControlSize::Small)
@@ -1847,19 +2272,35 @@ fn artifact_view(s: &AppState, doc: &ArtifactDoc, cx: &Cx<AppState>, k: &Kit) ->
                 .control_size(ControlSize::Small)
                 .variant(IconButtonVariant::GhostMuted)
                 .label("Edit Markdown")
-                .help("Edit Markdown source")
+                .help("Edit Markdown source (⌘E)")
                 .on_press(|s: &mut AppState, tx: &mut Tx| s.start_edit_artifact(Some(tx)))
                 .build(k)
                 .key("artifact-edit")
+        });
+        let more_btn = doc.snapshot.is_some().then(|| {
+            IconButton::new(glyph::MORE)
+                .control_size(ControlSize::Small)
+                .variant(if doc.more_popover_open {
+                    IconButtonVariant::Ghost
+                } else {
+                    IconButtonVariant::GhostMuted
+                })
+                .label("Artifact actions")
+                .help("Reload, move storage, share, or delete artifact")
+                .on_press(|s: &mut AppState| s.toggle_more_popover())
+                .build(k)
+                .key("artifact-more")
         });
         row()
             .gap(4.0)
             .center_y()
             .children(send_batch)
+            .children(queued_badge)
             .children(comments_btn)
             .children(share_btn)
             .children(edit_btn)
-            .child(expand)
+            .children(more_btn)
+            .children((!narrow_header).then_some(expand))
             .child(close)
     };
 
@@ -1889,7 +2330,43 @@ fn artifact_view(s: &AppState, doc: &ArtifactDoc, cx: &Cx<AppState>, k: &Kit) ->
         }));
     let header = doc_header(left, right_controls, k);
 
-    if doc.editing {
+    if let Some(edit) = &doc.edit {
+        let deleted_banner = doc.deleted_while_editing.then(|| {
+            col()
+                .key("artifact-deleted-banner")
+                .w_full()
+                .gap(8.0)
+                .child(
+                    Callout::new()
+                        .variant(CalloutVariant::Warning)
+                        .title("Artifact was deleted")
+                        .description(
+                            "Your unsaved edits are still here. Copy them before closing.",
+                        )
+                        .build(k),
+                )
+                .child(
+                    row()
+                        .gap(8.0)
+                        .child(
+                            Button::new("Copy mine")
+                                .control_size(ControlSize::Small)
+                                .variant(ButtonVariant::Neutral)
+                                .on_press(|s: &mut AppState, tx: &mut Tx| s.copy_edit_draft(tx))
+                                .build(k)
+                                .key("artifact-deleted-copy"),
+                        )
+                        .child(
+                            Button::new("Close")
+                                .control_size(ControlSize::Small)
+                                .variant(ButtonVariant::Ghost)
+                                .on_press(|s: &mut AppState| s.close_doc())
+                                .build(k)
+                                .key("artifact-deleted-close"),
+                        ),
+                )
+        });
+        let missing_banner = (missing && !doc.deleted_while_editing).then(|| missing_file_banner(k));
         let err_banner = doc.error.as_ref().map(|err| {
             Callout::new()
                 .variant(CalloutVariant::Warning)
@@ -1898,7 +2375,7 @@ fn artifact_view(s: &AppState, doc: &ArtifactDoc, cx: &Cx<AppState>, k: &Kit) ->
                 .build(k)
                 .key("artifact-edit-refresh-error")
         });
-        let conflict_banner = doc.conflict.as_ref().map(|(_, msg)| {
+        let conflict_banner = edit.conflict().map(|(_, msg)| {
             col()
                 .key("artifact-conflict-banner")
                 .w_full()
@@ -1907,7 +2384,7 @@ fn artifact_view(s: &AppState, doc: &ArtifactDoc, cx: &Cx<AppState>, k: &Kit) ->
                     Callout::new()
                         .variant(CalloutVariant::Warning)
                         .title("Updated outside your editor")
-                        .description(msg.clone())
+                        .description(msg.to_owned())
                         .build(k),
                 )
                 .child(
@@ -1922,6 +2399,14 @@ fn artifact_view(s: &AppState, doc: &ArtifactDoc, cx: &Cx<AppState>, k: &Kit) ->
                                 .key("artifact-conflict-load"),
                         )
                         .child(
+                            Button::new("Copy mine")
+                                .control_size(ControlSize::Small)
+                                .variant(ButtonVariant::Ghost)
+                                .on_press(|s: &mut AppState, tx: &mut Tx| s.copy_edit_draft(tx))
+                                .build(k)
+                                .key("artifact-conflict-copy"),
+                        )
+                        .child(
                             Button::new("Overwrite anyway")
                                 .control_size(ControlSize::Small)
                                 .variant(ButtonVariant::Danger)
@@ -1932,45 +2417,37 @@ fn artifact_view(s: &AppState, doc: &ArtifactDoc, cx: &Cx<AppState>, k: &Kit) ->
                 )
         });
 
-        let title_input = TextInput::new(&doc.draft_title)
+        let title_input = TextInput::new(&edit.title)
             .label("Artifact title")
             .placeholder("Artifact title")
             .width(None)
             .on_edit(|s: &mut AppState| match &mut s.open_doc {
-                Some(OpenDoc::Artifact(doc)) => &mut doc.draft_title,
+                Some(OpenDoc::Artifact(doc)) => match &mut doc.edit {
+                    Some(e) => &mut e.title,
+                    None => &mut s.draft,
+                },
                 _ => &mut s.draft,
-            })
-            .on_key_preview(|s: &mut AppState, ev: &KeyEvent, _| {
-                if ev.key == Key::Escape {
-                    s.cancel_edit_artifact();
-                    return true;
-                }
-                false
             })
             .build(k)
             .key("artifact-title-input")
             .w_full();
 
-        let body_editor = TextArea::new(&doc.draft_body)
+        let body_editor = TextArea::new(&edit.body)
             .label("Artifact Markdown")
             .placeholder("Write Markdown…")
             .width(None)
             .rows(24)
             .return_inserts_newline(true)
             .on_edit(|s: &mut AppState| match &mut s.open_doc {
-                Some(OpenDoc::Artifact(doc)) => &mut doc.draft_body,
+                Some(OpenDoc::Artifact(doc)) => match &mut doc.edit {
+                    Some(e) => &mut e.body,
+                    None => &mut s.draft,
+                },
                 _ => &mut s.draft,
             })
             .on_submit(|s: &mut AppState, _| s.save_edit_artifact(false))
-            .on_key_preview(|s: &mut AppState, ev: &KeyEvent, _| {
-                if ev.key == Key::Escape {
-                    s.cancel_edit_artifact();
-                    return true;
-                }
-                false
-            })
             .build(k)
-            .key("artifact-body-editor")
+            .key(BODY_EDITOR_KEY)
             .w_full()
             .grow(1.0);
 
@@ -1981,8 +2458,13 @@ fn artifact_view(s: &AppState, doc: &ArtifactDoc, cx: &Cx<AppState>, k: &Kit) ->
             .on_focus_within_change(|s: &mut AppState, within, _| {
                 if within {
                     s.mode = Mode::Insert;
+                    s.set_doc_focus(Some(DocFocus::Edit));
+                } else {
+                    s.clear_doc_focus(DocFocus::Edit);
                 }
             })
+            .children(deleted_banner)
+            .children(missing_banner)
             .children(err_banner)
             .children(conflict_banner)
             .child(title_input)
@@ -2000,12 +2482,9 @@ fn artifact_view(s: &AppState, doc: &ArtifactDoc, cx: &Cx<AppState>, k: &Kit) ->
         (Some(snap), error, _) => {
             let copied_code = doc_copied_code(s);
             let shown_accent = s.shown_accent();
-            let draft_anchor = doc.composing.as_ref().map(|d| &d.anchor);
-            let hl_sig = highlight_signature(
-                &snap.comments,
-                draft_anchor,
-                doc.active_comment.as_deref(),
-            );
+            let draft_anchor = doc.composer.as_ref().and_then(CommentComposer::anchor);
+            let hl_sig = highlight_signature(&snap.comments, draft_anchor);
+            let known_files = Rc::clone(&doc.known_files);
             let memo_key = format!("doc-artifact-{}", snap.summary.id);
             let version = (
                 doc.load_gen,
@@ -2017,39 +2496,25 @@ fn artifact_view(s: &AppState, doc: &ArtifactDoc, cx: &Cx<AppState>, k: &Kit) ->
                 hl_sig,
             );
             let rendered = rune::memo(memo_key, version, || {
-                let ws_dir = PathBuf::from(&snap.summary.workspace);
-                let doc_dir = match &snap.summary.storage {
-                    ArtifactStorage::Repo { path } => ws_dir
-                        .join(path)
-                        .parent()
-                        .map(Path::to_path_buf)
-                        .unwrap_or_else(|| ws_dir.clone()),
-                    ArtifactStorage::Global => ws_dir.clone(),
-                };
                 let style = diagrams::markdown_style(k, room);
                 let look = transcript::link_look(k);
-                let highlights = highlights_for_comments(
-                    &snap.comments,
-                    draft_anchor,
-                    doc.active_comment.as_deref(),
-                    k,
-                );
+                let highlights = highlights_for_comments(&snap.comments, draft_anchor, k);
                 let mut md = Markdown::new(snap.content.as_str())
                     .style(style.clone())
                     .highlights(highlights)
                     .on_link_tx(|s: &mut AppState, url: &str, tx: &mut Tx| s.open_doc_link(url, tx))
                     .link_style(move |_| Some(look.clone()))
                     .code_link(c.text_base, move |code| {
-                        (transcript::names_file(Some(doc_dir.as_path()), code)
-                            || transcript::names_file(Some(ws_dir.as_path()), code))
-                        .then(|| code.to_owned())
+                        known_files.contains(code.trim()).then(|| code.to_owned())
                     });
                 if snap.missing_on_disk {
                     md = md.tasks_read_only();
                 } else {
-                    md = md.on_task(|s: &mut AppState, _, offset: usize, checked: bool| {
-                        s.toggle_artifact_task(offset, checked);
-                    });
+                    md = md.on_task_tx(
+                        |s: &mut AppState, _, offset: usize, checked: bool, tx: &mut Tx| {
+                            s.toggle_artifact_task(offset, checked, tx.mods().shift);
+                        },
+                    );
                 }
                 md = transcript::with_code_copy(md, DOC_COPY_ID, 0, copied_code, k);
                 if snap.content.contains("mermaid") {
@@ -2062,50 +2527,47 @@ fn artifact_view(s: &AppState, doc: &ArtifactDoc, cx: &Cx<AppState>, k: &Kit) ->
                     })
             });
 
-            let missing_banner = snap.missing_on_disk.then(|| {
-                col()
-                    .key("artifact-missing-banner")
-                    .w_full()
-                    .gap(8.0)
-                    .child(
-                        Callout::new()
-                            .variant(CalloutVariant::Warning)
-                            .title("Repo file missing on disk")
-                            .description(
-                                "Showing the last cached copy. Edits and task toggles are paused \
-                                 until the file is restored or detached.",
-                            )
-                            .build(k),
-                    )
-                    .child(
-                        row()
-                            .gap(8.0)
-                            .child(
-                                Button::new("Recreate file")
-                                    .control_size(ControlSize::Small)
-                                    .variant(ButtonVariant::Neutral)
-                                    .on_press(|s: &mut AppState| s.recreate_artifact_file())
-                                    .build(k)
-                                    .key("artifact-missing-recreate"),
-                            )
-                            .child(
-                                Button::new("Detach to global")
-                                    .control_size(ControlSize::Small)
-                                    .variant(ButtonVariant::Ghost)
-                                    .on_press(|s: &mut AppState| s.detach_artifact_to_global())
-                                    .build(k)
-                                    .key("artifact-missing-detach"),
-                            ),
-                    )
-            });
+            // Hit-test clicks on rendered comment highlights in wrapper-local coordinates so
+            // scrolling never skews hit rects, picking the smallest-area match for nested quotes.
+            let wrap_origin = cx.layout(MD_WRAP_KEY).map(|r| [r[0], r[1]]);
+            let local_anchors: Vec<(String, [f32; 4])> = match wrap_origin {
+                Some([wx, wy]) => snap
+                    .comments
+                    .iter()
+                    .filter(|t| !t.resolved)
+                    .filter_map(|t| {
+                        let [hx, hy, hw, hh] = cx.layout(&highlight_key(&t.id))?;
+                        Some((t.id.clone(), [hx - wx, hy - wy, hw, hh]))
+                    })
+                    .collect(),
+                None => Vec::new(),
+            };
+            let mut wrapped = col().key(MD_WRAP_KEY).w_full().child(rendered);
+            if !local_anchors.is_empty() {
+                wrapped = wrapped.on_background_press(move |s: &mut AppState, tx: &mut Tx| {
+                    if let Some(p) = tx.press_point()
+                        && let Some((cid, _)) = local_anchors
+                            .iter()
+                            .filter(|(_, [x, y, w, h])| {
+                                p.x >= *x && p.x <= *x + *w && p.y >= *y && p.y <= *y + *h
+                            })
+                            .min_by(|(_, a), (_, b)| (a[2] * a[3]).total_cmp(&(b[2] * b[3])))
+                    {
+                        s.focus_comment_from_highlight(cid, tx);
+                    }
+                });
+            }
 
+            let missing_banner = snap.missing_on_disk.then(|| missing_file_banner(k));
             let err_banner = error.as_ref().map(|err| {
-                Callout::new()
-                    .variant(CalloutVariant::Warning)
-                    .title(format!("Couldn't refresh {title}"))
-                    .description(err.clone())
-                    .build(k)
-                    .key("artifact-refresh-error")
+                doc_error_box(
+                    "artifact-refresh-error",
+                    format!("Couldn't refresh {title}"),
+                    err.clone(),
+                    "artifact-refresh-retry",
+                    None,
+                    k,
+                )
             });
 
             col()
@@ -2114,29 +2576,16 @@ fn artifact_view(s: &AppState, doc: &ArtifactDoc, cx: &Cx<AppState>, k: &Kit) ->
                 .gap(14.0)
                 .children(missing_banner)
                 .children(err_banner)
-                .child(rendered)
+                .child(wrapped)
         }
-        (None, Some(error), false) => col()
-            .w_full()
-            .max_w(diagrams::COLUMN_MAX_W)
-            .gap(12.0)
-            .child(
-                Callout::new()
-                    .variant(CalloutVariant::Warning)
-                    .title(format!("Couldn't open {title}"))
-                    .description(error.clone())
-                    .build(k),
-            )
-            .child(
-                row().gap(8.0).child(
-                    Button::new("Reload")
-                        .control_size(ControlSize::Small)
-                        .variant(ButtonVariant::Neutral)
-                        .on_press(|s: &mut AppState| s.reload_doc())
-                        .build(k)
-                        .key("artifact-error-reload"),
-                ),
-            ),
+        (None, Some(error), false) => doc_error_box(
+            "artifact-open-error",
+            format!("Couldn't open {title}"),
+            error.clone(),
+            "artifact-error-reload",
+            None,
+            k,
+        ),
         (None, _, _) => doc_loading(&title, k),
     };
 
@@ -2166,9 +2615,38 @@ fn artifact_view(s: &AppState, doc: &ArtifactDoc, cx: &Cx<AppState>, k: &Kit) ->
     pane_shell(header, body, k)
 }
 
-/// Renders the Tailscale Serve share popover anchored to the artifact header's Share button.
-pub(crate) fn build_share_popover(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
-    let Some(OpenDoc::Artifact(doc)) = &s.open_doc else {
+/// Renders artifact header popovers (Tailscale Serve sharing + `⋯` actions).
+pub(crate) fn build_popovers(s: &AppState, cx: &Cx<AppState>, k: &Kit, layer: &mut Vec<El>) {
+    let narrow = cx
+        .layout_with(PANE_KEY, |r| r[2] > 0.0 && r[2] < NARROW_HEADER_WIDTH)
+        .unwrap_or(false);
+    build_share_popover(s, narrow, k, layer);
+    build_more_popover(s, narrow, k, layer);
+}
+
+fn suggest_repo_path(title: &str) -> String {
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in title.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    let slug = slug.trim_end_matches('-');
+    if slug.is_empty() {
+        "plans/artifact.md".to_owned()
+    } else {
+        format!("plans/{slug}.md")
+    }
+}
+
+/// Renders the Tailscale Serve share popover (showing error + Retry if setup failed).
+fn build_share_popover(s: &AppState, narrow: bool, k: &Kit, layer: &mut Vec<El>) {
+    let Some(doc) = s.open_artifact_doc() else {
         return;
     };
     if !doc.share_popover_open {
@@ -2181,37 +2659,66 @@ pub(crate) fn build_share_popover(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     let shared = snap.summary.shared;
     let include_comments = snap.share_include_comments;
     let share_url = snap.share_url.clone();
+    let share_error = snap.share_error.clone();
 
-    let url_row = shared.then(|| {
-        let url_text = share_url
-            .clone()
-            .unwrap_or_else(|| "Waiting for Tailscale Serve…".to_owned());
-        let copy = share_url.map(|u| {
-            CopyButton::new(u)
-                .control_size(ControlSize::Small)
-                .help("Copy share link")
-                .build(k)
-                .key("artifact-share-copy")
-        });
-        row()
-            .w_full()
-            .px(8.0)
-            .py(6.0)
-            .gap(6.0)
-            .center_y()
-            .radius(k.radius.sm)
-            .fill(c.layer_02)
-            .border(1.0, c.border_weak)
-            .child(
-                text(url_text)
-                    .font(k.ty.mono)
-                    .color(c.text_base)
-                    .truncate()
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0),
+    let status_row = shared.then(|| {
+        if let Some(err) = share_error {
+            col()
+                .key("artifact-share-error")
+                .w_full()
+                .gap(6.0)
+                .child(
+                    Callout::new()
+                        .variant(CalloutVariant::Warning)
+                        .title("Tailscale Serve unavailable")
+                        .description(err)
+                        .build(k),
+                )
+                .child(
+                    row().justify_end().child(
+                        Button::new("Retry")
+                            .control_size(ControlSize::Small)
+                            .variant(ButtonVariant::Neutral)
+                            .on_press(move |s: &mut AppState| {
+                                s.set_artifact_sharing(true, include_comments);
+                            })
+                            .build(k)
+                            .key("artifact-share-retry"),
+                    ),
+                )
+        } else {
+            let url_text = share_url
+                .clone()
+                .unwrap_or_else(|| "Waiting for Tailscale Serve…".to_owned());
+            let copy = share_url.map(|u| {
+                CopyButton::new(u)
+                    .control_size(ControlSize::Small)
+                    .help("Copy share link")
+                    .build(k)
+                    .key("artifact-share-copy")
+            });
+            col().w_full().child(
+                row()
+                    .w_full()
+                    .px(8.0)
+                    .py(6.0)
+                    .gap(6.0)
+                    .center_y()
+                    .radius(k.radius.sm)
+                    .fill(c.layer_02)
+                    .border(1.0, c.border_weak)
+                    .child(
+                        text(url_text)
+                            .font(k.ty.mono)
+                            .color(c.text_base)
+                            .truncate()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0),
+                    )
+                    .children(copy),
             )
-            .children(copy)
+        }
     });
 
     let body = col()
@@ -2238,15 +2745,309 @@ pub(crate) fn build_share_popover(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 .build(k)
                 .key("artifact-share-comments-toggle"),
         )
-        .children(url_row);
+        .children(status_row);
 
+    let anchor = if narrow { "artifact-more" } else { "artifact-share" };
     let _ = Popover::new("artifact-share-popover")
-        .anchor_key("artifact-share")
+        .anchor_key(anchor)
         .placement(Placement::BottomEnd)
         .width(310.0)
         .open(true)
         .title("Share artifact")
         .on_close(|s: &mut AppState| s.close_share_popover())
+        .child(body)
+        .build(k, layer);
+}
+
+/// Renders the artifact management (`⋯`) popover: reload, narrow-header actions (Share/Expand),
+/// move/detach storage (with overwrite recovery), and two-step delete/unlink.
+fn build_more_popover(s: &AppState, narrow: bool, k: &Kit, layer: &mut Vec<El>) {
+    let Some(doc) = s.open_artifact_doc() else {
+        return;
+    };
+    if !doc.more_popover_open {
+        return;
+    }
+    let Some(snap) = &doc.snapshot else {
+        return;
+    };
+    let c = &k.c;
+
+    let narrow_actions = narrow.then(|| {
+        let shared = snap.summary.shared;
+        col()
+            .w_full()
+            .gap(4.0)
+            .child(
+                Button::new(if shared {
+                    "Manage Tailnet share…"
+                } else {
+                    "Share on Tailnet…"
+                })
+                .control_size(ControlSize::Small)
+                .variant(ButtonVariant::Ghost)
+                .leading(icon(glyph::EXTERNAL, 13.0).color(c.icon_muted).a11y_hidden())
+                .on_press(|s: &mut AppState| s.toggle_share_popover())
+                .build(k)
+                .key("artifact-menu-share")
+                .w_full(),
+            )
+            .child(
+                Button::new(if s.doc_expanded {
+                    "Split view (⌘⇧E)"
+                } else {
+                    "Full width (⌘⇧E)"
+                })
+                .control_size(ControlSize::Small)
+                .variant(ButtonVariant::Ghost)
+                .leading(
+                    icon(
+                        if s.doc_expanded {
+                            glyph::COMPACT
+                        } else {
+                            glyph::EXPAND
+                        },
+                        13.0,
+                    )
+                    .color(c.icon_muted)
+                    .a11y_hidden(),
+                )
+                .on_press(|s: &mut AppState| {
+                    s.close_more_popover();
+                    s.toggle_doc_expand();
+                })
+                .build(k)
+                .key("artifact-menu-expand")
+                .w_full(),
+            )
+    });
+
+    let reload_btn = Button::new("Reload from disk")
+        .control_size(ControlSize::Small)
+        .variant(ButtonVariant::Ghost)
+        .leading(icon(glyph::RESTORE, 13.0).color(c.icon_muted).a11y_hidden())
+        .on_press(|s: &mut AppState| {
+            s.close_more_popover();
+            s.reload_doc();
+        })
+        .build(k)
+        .key("artifact-menu-reload")
+        .w_full();
+
+    let storage_section = match &snap.summary.storage {
+        ArtifactStorage::Global => {
+            let empty = doc.move_repo_path.text.trim().is_empty() || doc.move_pending;
+            let exists_err = doc
+                .move_repo_error
+                .as_deref()
+                .is_some_and(|e| e.contains("already exists"));
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(
+                    text("Move into repo")
+                        .font(k.ty.small_medium)
+                        .color(c.text_muted),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(6.0)
+                        .center_y()
+                        .child(
+                            TextInput::new(&doc.move_repo_path)
+                                .label("Repo path")
+                                .placeholder("plans/plan.md")
+                                .width(None)
+                                .on_edit(|s: &mut AppState| match &mut s.open_doc {
+                                    Some(OpenDoc::Artifact(d)) => &mut d.move_repo_path,
+                                    _ => &mut s.draft,
+                                })
+                                .on_submit(|s: &mut AppState, _| s.move_artifact_to_repo(false))
+                                .build(k)
+                                .key("artifact-menu-move-input")
+                                .grow(1.0)
+                                .min_w(0.0),
+                        )
+                        .child(
+                            Button::new(if doc.move_pending { "Moving…" } else { "Move" })
+                                .control_size(ControlSize::Small)
+                                .variant(ButtonVariant::Neutral)
+                                .disabled(empty)
+                                .on_press(|s: &mut AppState| s.move_artifact_to_repo(false))
+                                .build(k)
+                                .key("artifact-menu-move-repo"),
+                        ),
+                )
+                .children(doc.move_repo_error.as_ref().map(|err| {
+                    col()
+                        .key("artifact-menu-move-error")
+                        .w_full()
+                        .gap(6.0)
+                        .child(
+                            text(err.clone())
+                                .font(k.ty.text_xsmall)
+                                .color(c.danger.fg)
+                                .wrap()
+                                .w_full(),
+                        )
+                        .children(exists_err.then(|| {
+                            row().justify_end().child(
+                                Button::new("Replace existing")
+                                    .control_size(ControlSize::Small)
+                                    .variant(ButtonVariant::Danger)
+                                    .on_press(|s: &mut AppState| s.move_artifact_to_repo(true))
+                                    .build(k)
+                                    .key("artifact-menu-move-overwrite"),
+                            )
+                        }))
+                }))
+        }
+        ArtifactStorage::Repo { path } => {
+            let full = Path::new(&snap.summary.workspace).join(path);
+            col()
+                .w_full()
+                .gap(4.0)
+                .child(
+                    Button::new("Open in default app")
+                        .control_size(ControlSize::Small)
+                        .variant(ButtonVariant::Ghost)
+                        .leading(icon(glyph::EXTERNAL, 13.0).color(c.icon_muted).a11y_hidden())
+                        .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                            s.close_more_popover();
+                            if let Err(err) = tx.open_path(&full) {
+                                s.last_notice =
+                                    Some(format!("Couldn't open {}: {err}", full.display()));
+                            }
+                        })
+                        .build(k)
+                        .key("artifact-menu-external")
+                        .w_full(),
+                )
+                .child(
+                    Button::new("Detach to global")
+                        .control_size(ControlSize::Small)
+                        .variant(ButtonVariant::Ghost)
+                        .help("Stop syncing with the repo file; keep content & comments globally")
+                        .on_press(|s: &mut AppState| s.detach_artifact_to_global())
+                        .build(k)
+                        .key("artifact-menu-detach")
+                        .w_full(),
+                )
+        }
+    };
+
+    let delete_section = if doc.delete_confirm {
+        let repo_path = match &snap.summary.storage {
+            ArtifactStorage::Repo { path } => Some(path.clone()),
+            ArtifactStorage::Global => None,
+        };
+        let delete_file = doc.delete_repo_file;
+        let confirm_label = match (&repo_path, delete_file) {
+            (Some(_), true) => "Delete file & artifact",
+            (Some(_), false) => "Unlink artifact",
+            (None, _) => "Delete artifact",
+        };
+        col()
+            .w_full()
+            .gap(8.0)
+            .child(
+                text(if repo_path.is_some() {
+                    "Remove Armada metadata and comments?"
+                } else {
+                    "Permanently delete this artifact and its comments?"
+                })
+                .font(k.ty.small)
+                .color(c.text_muted)
+                .wrap()
+                .w_full(),
+            )
+            .children(repo_path.map(|p| {
+                Switch::new(delete_file)
+                    .label("Also delete repo file")
+                    .description(p)
+                    .on_toggle(|s: &mut AppState| {
+                        if let Some(d) = s.open_artifact_doc_mut() {
+                            d.delete_repo_file = !d.delete_repo_file;
+                        }
+                    })
+                    .build(k)
+                    .key("artifact-menu-delete-file-toggle")
+            }))
+            .child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .justify_end()
+                    .child(
+                        Button::new("Cancel")
+                            .control_size(ControlSize::Small)
+                            .variant(ButtonVariant::Ghost)
+                            .on_press(|s: &mut AppState| {
+                                if let Some(d) = s.open_artifact_doc_mut() {
+                                    d.delete_confirm = false;
+                                    d.delete_repo_file = false;
+                                }
+                            })
+                            .build(k)
+                            .key("artifact-menu-delete-cancel"),
+                    )
+                    .child(
+                        Button::new(confirm_label)
+                            .control_size(ControlSize::Small)
+                            .variant(ButtonVariant::Danger)
+                            .on_press(|s: &mut AppState| s.delete_open_artifact())
+                            .build(k)
+                            .key("artifact-menu-delete-confirm"),
+                    ),
+            )
+    } else {
+        let label = match snap.summary.storage {
+            ArtifactStorage::Repo { .. } => "Unlink / delete artifact…",
+            ArtifactStorage::Global => "Delete artifact…",
+        };
+        col().w_full().child(
+            Button::new(label)
+                .control_size(ControlSize::Small)
+                .variant(ButtonVariant::Ghost)
+                .leading(icon(glyph::DELETE, 13.0).color(c.danger.fg).a11y_hidden())
+                .on_press(|s: &mut AppState| {
+                    if let Some(d) = s.open_artifact_doc_mut() {
+                        d.delete_confirm = true;
+                        d.delete_repo_file = false;
+                    }
+                })
+                .build(k)
+                .key("artifact-menu-delete")
+                .w_full(),
+        )
+    };
+
+    let body = col()
+        .w_full()
+        .gap(8.0)
+        .on_focus_within_change(|s: &mut AppState, within, _| {
+            if within {
+                s.mode = Mode::Insert;
+                s.set_doc_focus(Some(DocFocus::MoreMenu));
+            } else {
+                s.clear_doc_focus(DocFocus::MoreMenu);
+            }
+        })
+        .children(narrow_actions)
+        .child(reload_btn)
+        .child(Divider::horizontal().build(k))
+        .child(storage_section)
+        .child(Divider::horizontal().build(k))
+        .child(delete_section);
+
+    let _ = Popover::new("artifact-more-popover")
+        .anchor_key("artifact-more")
+        .placement(Placement::BottomEnd)
+        .width(290.0)
+        .open(true)
+        .title("Artifact")
+        .on_close(|s: &mut AppState| s.close_more_popover())
         .child(body)
         .build(k, layer);
 }

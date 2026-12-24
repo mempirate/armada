@@ -82,9 +82,13 @@ pub struct ArtifactSummary {
     /// Number of unresolved comment threads.
     #[serde(default)]
     pub open_comments: u32,
-    /// Number of unsent user comment messages across unresolved threads.
+    /// Number of sendable unsent user comment messages across unresolved threads (excludes
+    /// messages already waiting in a queued prompt).
     #[serde(default)]
     pub unsent_messages: u32,
+    /// Number of unsent user comment messages currently waiting in a queued/steering prompt.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub queued_messages: u32,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub shared: bool,
     /// Last modification time, in Unix seconds.
@@ -104,8 +108,14 @@ pub struct ArtifactSnapshot {
     pub comments: Vec<CommentThread>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_error: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub share_include_comments: bool,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 /// One raw Markdown slice inside an inline comment anchor. Storing each segment's own text

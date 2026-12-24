@@ -31,8 +31,13 @@ pub(crate) const TOOLS: [&str; 5] = [CREATE, READ, UPDATE, LIST, REPLY_COMMENT];
 /// changed on disk or in the UI.
 pub(crate) const NOTICE_PREFIX: &str = "# Artifact updates\n";
 
-/// Maximum bytes of an artifact body returned verbatim by `read_artifact` or conflict replies.
-const READ_LIMIT: usize = 64 * 1024;
+/// Maximum bytes of an artifact body returned per `read_artifact` page (32 KiB stays well below
+/// Codex's 12k-token tool-output truncation window; callers paginate with `offset`).
+const READ_LIMIT: usize = 32 * 1024;
+/// Maximum bytes of comments appended to page 0 of `read_artifact`.
+const MAX_READ_COMMENTS_BYTES: usize = 16 * 1024;
+/// Maximum comment threads rendered on page 0 of `read_artifact`.
+const MAX_READ_COMMENTS: usize = 40;
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -209,7 +214,7 @@ pub(crate) fn describe_tool(name: &str) -> (&'static str, Value) {
                     "artifact_id": artifact_id,
                     "path": {"type": "string", "description": "Workspace-relative path of a repo-backed artifact (alternative to `artifact_id`)."},
                     "include_comments": {"type": "boolean", "description": "Include unresolved sent comment threads (default true)."},
-                    "offset": {"type": "integer", "minimum": 0, "description": "Byte offset into the Markdown body for paginating documents larger than 64 KiB (default 0)."}
+                    "offset": {"type": "integer", "minimum": 0, "description": "Byte offset into the Markdown body for paginating documents larger than 32 KiB (default 0)."}
                 },
                 "additionalProperties": false
             }),
@@ -340,17 +345,21 @@ pub(crate) fn apply_edits(original: &str, edits: &[TextEdit]) -> Result<String, 
         if edit.old_text.is_empty() {
             return Err(format!("edit #{}: `old_text` cannot be empty", idx + 1));
         }
-        let mut matches = body.match_indices(&edit.old_text);
-        let Some((pos, _)) = matches.next() else {
+        let Some(pos) = body.find(&edit.old_text) else {
             return Err(format!(
                 "edit #{}: `old_text` not found in artifact",
                 idx + 1
             ));
         };
-        if matches.next().is_some() {
-            let count = body.matches(&edit.old_text).count();
+        // Check from the next character boundary so overlapping matches (e.g. "aa" in "aaa")
+        // are rejected as ambiguous too.
+        let after_first = pos + body[pos..].chars().next().map_or(1, char::len_utf8);
+        if body
+            .get(after_first..)
+            .is_some_and(|rest| rest.contains(&edit.old_text))
+        {
             return Err(format!(
-                "edit #{}: `old_text` matched {count} times; include more surrounding context",
+                "edit #{}: `old_text` matched multiple times; include more surrounding context",
                 idx + 1
             ));
         }
@@ -432,7 +441,9 @@ pub(crate) fn format_read(
         out.push('\n');
     }
 
-    if include_comments {
+    // Render comments only on the first page (`offset == 0`) and cap their total size so
+    // large comment histories don't push body text past harness tool-output limits.
+    if include_comments && start == 0 {
         // Only show open threads that contain at least one non-unsent message.
         let visible: Vec<_> = snapshot
             .comments
@@ -444,11 +455,20 @@ pub(crate) fn format_read(
             })
             .collect();
         if !visible.is_empty() {
-            let _ = writeln!(out, "\nOpen comments ({}):", visible.len());
-            for (thread, msgs) in visible {
-                let _ = write!(out, "\n- [comment:{}]", thread.id);
+            let total_threads = visible.len();
+            let mut comment_buf = format!("\nOpen comments ({total_threads}):\n");
+            for (shown, (thread, msgs)) in visible.into_iter().enumerate() {
+                if shown >= MAX_READ_COMMENTS || comment_buf.len() >= MAX_READ_COMMENTS_BYTES {
+                    let omitted = total_threads - shown;
+                    let _ = writeln!(
+                        comment_buf,
+                        "\n[{omitted} additional open comment thread(s) omitted]"
+                    );
+                    break;
+                }
+                let _ = write!(comment_buf, "\n- [comment:{}]", thread.id);
                 match &thread.anchor {
-                    CommentAnchor::Document => out.push_str(" (Document comment)"),
+                    CommentAnchor::Document => comment_buf.push_str(" (Document comment)"),
                     CommentAnchor::Quote {
                         display_quote,
                         detached,
@@ -456,18 +476,24 @@ pub(crate) fn format_read(
                     } => {
                         let snippet: String = display_quote.trim().chars().take(120).collect();
                         let tag = if *detached { " [detached]" } else { "" };
-                        let _ = write!(out, " On \"{snippet}\"{tag}");
+                        let _ = write!(comment_buf, " On \"{snippet}\"{tag}");
                     }
                 }
-                out.push('\n');
+                comment_buf.push('\n');
                 for msg in msgs {
                     let who = match &msg.author {
                         CommentAuthor::User => "User",
                         CommentAuthor::Agent { .. } => "Agent",
                     };
-                    let _ = writeln!(out, "  - [msg:{}] {who}: {}", msg.id, msg.body.trim());
+                    let _ = writeln!(
+                        comment_buf,
+                        "  - [msg:{}] {who}: {}",
+                        msg.id,
+                        msg.body.trim()
+                    );
                 }
             }
+            out.push_str(&comment_buf);
         }
     }
     out
@@ -636,7 +662,7 @@ mod tests {
         .unwrap();
         assert_eq!(edited, "# Plan\n\n- [x] Step 1\n- [ ] Step 2 (done)\n");
 
-        // Ambiguous match fails cleanly.
+        // Ambiguous match (including overlapping "aa" in "aaa") fails cleanly.
         assert!(
             apply_edits(
                 body,
@@ -646,7 +672,18 @@ mod tests {
                 }]
             )
             .unwrap_err()
-            .contains("matched 2 times")
+            .contains("matched multiple times")
+        );
+        assert!(
+            apply_edits(
+                "aaa",
+                &[TextEdit {
+                    old_text: "aa".into(),
+                    new_text: "b".into(),
+                }]
+            )
+            .unwrap_err()
+            .contains("matched multiple times")
         );
 
         // Missing match fails cleanly.
@@ -677,6 +714,7 @@ mod tests {
                 tasks: TaskCounts::default(),
                 open_comments: 0,
                 unsent_messages: 0,
+                queued_messages: 0,
                 shared: false,
                 updated_at: 0,
             },
@@ -684,6 +722,7 @@ mod tests {
             missing_on_disk: false,
             comments: Vec::new(),
             share_url: None,
+            share_error: None,
             share_include_comments: false,
         };
         let out = format_created(&snap);
@@ -745,6 +784,7 @@ mod tests {
                 tasks: TaskCounts::default(),
                 open_comments: 1,
                 unsent_messages: 1,
+                queued_messages: 0,
                 shared: false,
                 updated_at: 0,
             },
@@ -773,6 +813,7 @@ mod tests {
                 created_at: 1,
             }],
             share_url: None,
+            share_error: None,
             share_include_comments: false,
         };
         let page1 = format_read(&snap, true, 0);
@@ -780,8 +821,10 @@ mod tests {
         assert!(page1.contains("Sent question"));
         assert!(!page1.contains("Private unsent draft"));
 
-        let page2 = format_read(&snap, false, READ_LIMIT);
+        // Page 2 omits comments even when include_comments is true.
+        let page2 = format_read(&snap, true, READ_LIMIT);
         assert!(page2.contains(&format!("showing bytes {READ_LIMIT}..")));
         assert!(!page2.contains("call read_artifact with offset="));
+        assert!(!page2.contains("Sent question"));
     }
 }

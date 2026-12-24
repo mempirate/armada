@@ -1373,6 +1373,10 @@ pub enum ServerEvent {
         /// The resolved path on armadad's machine, once found.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         path: Option<String>,
+        /// If this canonical file is already tracked as a repo artifact, its artifact ID so
+        /// symlinked or case-variant links open directly in full artifact mode.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        artifact_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         content: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

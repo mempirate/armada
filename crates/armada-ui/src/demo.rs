@@ -1280,6 +1280,7 @@ pub enum OpenDoc {
         base: Some(WORKSPACE.into()),
         path,
         content: Some(doc.into()),
+        known_files: std::rc::Rc::new(std::collections::HashSet::new()),
         load_gen: 1,
         error: None,
         loading: false,
@@ -1346,6 +1347,7 @@ flowchart TD
         },
         open_comments: 2,
         unsent_messages: 1,
+        queued_messages: 0,
         shared: false,
         updated_at: 1_700_001_200,
     };
@@ -1363,6 +1365,7 @@ flowchart TD
         },
         open_comments: 0,
         unsent_messages: 0,
+        queued_messages: 0,
         shared: false,
         updated_at: 1_700_000_900,
     };
@@ -1376,6 +1379,7 @@ flowchart TD
         tasks: TaskCounts::default(),
         open_comments: 0,
         unsent_messages: 0,
+        queued_messages: 0,
         shared: false,
         updated_at: 1_699_999_500,
     };
@@ -1449,6 +1453,7 @@ flowchart TD
         comments,
         missing_on_disk: false,
         share_url: None,
+        share_error: None,
         share_include_comments: false,
     };
     let scratch_snap = ArtifactSnapshot {
@@ -1457,6 +1462,7 @@ flowchart TD
         comments: Vec::new(),
         missing_on_disk: false,
         share_url: None,
+        share_error: None,
         share_include_comments: false,
     };
     let detached_snap = ArtifactSnapshot {
@@ -1465,6 +1471,7 @@ flowchart TD
         comments: Vec::new(),
         missing_on_disk: false,
         share_url: None,
+        share_error: None,
         share_include_comments: false,
     };
 
