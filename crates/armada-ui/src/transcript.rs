@@ -63,6 +63,8 @@ pub(crate) struct View {
     pub(crate) steps: Steps,
     /// The time now, in Unix seconds, for a running turn's duration.
     pub(crate) now: u64,
+    /// Which code/diff block in this message currently shows its copied checkmark, if any.
+    pub(crate) copied_code: Option<u64>,
 }
 
 /// Whether `part` is a step on the way to the answer: a thought or a tool call.
@@ -93,13 +95,29 @@ pub(crate) fn assistant_body(
     let is_open = |i: usize| open.is_some_and(|o| o.contains(&i));
     let mut body = col().w_full().gap(4.0);
     if msg.parts.is_empty() && !msg.content.is_empty() {
-        body = body.child(answer(&msg.content, msg.streaming, reply, k));
+        body = body.child(answer(
+            &msg.content,
+            msg.streaming,
+            &msg.id,
+            0,
+            view.copied_code,
+            reply,
+            k,
+        ));
     }
     let open = match view.steps {
         Steps::Live { count, hidden } => {
             for (i, part) in msg.parts.iter().enumerate() {
                 if !(hidden && is_step(part)) {
-                    body = body.children(part_view(msg, i, part, is_open(i), reply, k));
+                    body = body.children(part_view(
+                        msg,
+                        i,
+                        part,
+                        is_open(i),
+                        view.copied_code,
+                        reply,
+                        k,
+                    ));
                 }
             }
             body = body.children(msg.waiting().map(|call| approval_card(msg, call, k)));
@@ -124,7 +142,15 @@ pub(crate) fn assistant_body(
         let mut rail = col().w_full().gap(2.0);
         for (i, part) in steps.iter().enumerate() {
             if !matches!(part, MessagePart::Error { .. }) {
-                rail = rail.children(part_view(msg, i, part, is_open(i), reply, k));
+                rail = rail.children(part_view(
+                    msg,
+                    i,
+                    part,
+                    is_open(i),
+                    view.copied_code,
+                    reply,
+                    k,
+                ));
             }
         }
         let title = steps_label(steps, step_count, k);
@@ -147,7 +173,15 @@ pub(crate) fn assistant_body(
         .filter(|(_, p)| matches!(p, MessagePart::Error { .. }));
     let answer = rest.iter().enumerate().map(|(j, p)| (answer_from + j, p));
     for (i, part) in errors.chain(answer) {
-        body = body.children(part_view(msg, i, part, is_open(i), reply, k));
+        body = body.children(part_view(
+            msg,
+            i,
+            part,
+            is_open(i),
+            view.copied_code,
+            reply,
+            k,
+        ));
     }
     body.child(footer(msg, model, k))
 }
@@ -241,13 +275,16 @@ fn part_view(
     i: usize,
     part: &MessagePart,
     open: bool,
+    copied_code: Option<u64>,
     reply: &Reply,
     k: &Kit,
 ) -> Option<El> {
     let last = i + 1 == msg.parts.len();
     Some(match part {
         MessagePart::Text { text } if text.trim().is_empty() => return None,
-        MessagePart::Text { text } => answer(text, msg.streaming && last, reply, k),
+        MessagePart::Text { text } => {
+            answer(text, msg.streaming && last, &msg.id, i, copied_code, reply, k)
+        }
         MessagePart::Reasoning { text } if text.trim().is_empty() => return None,
         MessagePart::Reasoning { text } => {
             let streaming = msg.streaming && last;
@@ -259,11 +296,15 @@ fn part_view(
             let title = marked_with(Some(mark), label("Thought", "", false, None, k));
             let mut row = disclosure(&msg.id, i, open, "Thought".into(), title, k);
             if open {
-                row = row.child(muted_markdown(text, streaming, k).pl(22.0).pb(8.0));
+                row = row.child(
+                    muted_markdown(text, streaming, &msg.id, i, copied_code, k)
+                        .pl(22.0)
+                        .pb(8.0),
+                );
             }
             row.build(k)
         }
-        MessagePart::Tool(t) => tool_row(&msg.id, i, t, open, k),
+        MessagePart::Tool(t) => tool_row(&msg.id, i, t, open, copied_code, k),
         MessagePart::Error { message } => error_card("Error", "", message, k),
     })
 }
@@ -306,10 +347,114 @@ fn link_look(k: &Kit) -> (rune::Span, rune::LinkPaint) {
     (resting, hover)
 }
 
+/// Packs `(part_index, is_diff, block_index)` into a stable per-message code-block id.
+fn code_block_id(part_index: usize, is_diff: bool, block_index: usize) -> u64 {
+    ((part_index as u64) << 33) | (u64::from(is_diff) << 32) | (block_index as u64)
+}
+
+/// Frames a fenced code or diff block with a top-right copy button once its closing fence has
+/// arrived.
+#[allow(clippy::too_many_arguments)]
+fn code_frame(
+    card: El,
+    index: usize,
+    source: &str,
+    open: bool,
+    is_diff: bool,
+    msg_id: &str,
+    part_index: usize,
+    copied_in_part: Option<u64>,
+    k: &Kit,
+) -> El {
+    let key = if is_diff {
+        format!("diff-{index}")
+    } else {
+        format!("code-{index}")
+    };
+    let mut holder = col().key(key).w_full().child(card);
+    if !open && !source.is_empty() {
+        let block_id = code_block_id(part_index, is_diff, index);
+        let copied = copied_in_part == Some(block_id);
+        let msg_id = msg_id.to_owned();
+        let (btn_key, help) = if is_diff {
+            ("copy-diff", "Copy diff")
+        } else {
+            ("copy-code", "Copy code")
+        };
+        let button = CopyButton::new(source.to_owned())
+            .control_size(ControlSize::Small)
+            .help(help)
+            .copied_help("Copied")
+            .copied(copied)
+            .on_copy(move |s: &mut AppState, tx: &mut rune::Tx| {
+                s.note_code_copied(msg_id.clone(), block_id, tx);
+            })
+            .build(k)
+            .key(btn_key);
+        let pinned = el()
+            .radius(k.radius.sm)
+            .fill(k.c.layer_01.alpha(0.92))
+            .pin(None, Some(6.0), Some(6.0), None)
+            .child(button);
+        holder = holder.child(pinned);
+    }
+    holder
+}
+
+/// Attaches copy buttons to all fenced code and diff blocks in `md`, keeping settled code
+/// blocks memoized unless this part's copied confirmation changes.
+fn with_code_copy(
+    md: Markdown,
+    msg_id: &str,
+    part_index: usize,
+    copied_code: Option<u64>,
+    k: &Kit,
+) -> Markdown {
+    let copied_in_part = copied_code.filter(|&id| (id >> 33) as usize == part_index);
+    let key = (k.dark, crate::theme::accent(k).color, copied_in_part);
+    let (msg_code, k_code) = (msg_id.to_owned(), k.clone());
+    let (msg_diff, k_diff) = (msg_id.to_owned(), k.clone());
+    md.code_frame(move |card, c| {
+        code_frame(
+            card,
+            c.index,
+            c.source,
+            c.open,
+            false,
+            &msg_code,
+            part_index,
+            copied_in_part,
+            &k_code,
+        )
+    })
+    .code_frame_key(key)
+    .diff_frame(move |card, d| {
+        code_frame(
+            card,
+            d.index,
+            d.source,
+            d.open,
+            true,
+            &msg_diff,
+            part_index,
+            copied_in_part,
+            &k_diff,
+        )
+    })
+}
+
 /// Answer text. The images it shows (`![…](path)`) are files armadad sends; pressing one
 /// opens it. Web images aren't loaded, so they show their alt text. Inline code naming a
 /// file that exists (`src/main.rs:42`, as Claude Code cites code) is a link to it.
-pub(crate) fn answer(src: &str, streaming: bool, reply: &Reply, k: &Kit) -> El {
+pub(crate) fn answer(
+    src: &str,
+    streaming: bool,
+    msg_id: &str,
+    part_index: usize,
+    copied_code: Option<u64>,
+    reply: &Reply,
+    k: &Kit,
+) -> El {
     let workspace = reply.workspace.clone();
     let style = diagrams::markdown_style(k, reply.room);
     let look = link_look(k);
@@ -320,6 +465,7 @@ pub(crate) fn answer(src: &str, streaming: bool, reply: &Reply, k: &Kit) -> El {
         .code_link(k.c.text_base, move |code| {
             names_file(workspace.as_deref(), code).then(|| code.to_owned())
         });
+    md = with_code_copy(md, msg_id, part_index, copied_code, k);
     if src.contains("![") {
         let images = Rc::clone(&reply.images);
         md = md
@@ -335,19 +481,26 @@ pub(crate) fn answer(src: &str, streaming: bool, reply: &Reply, k: &Kit) -> El {
     md.selectable(true).streaming(streaming).build(k).py(4.0)
 }
 
-fn muted_markdown(src: &str, streaming: bool, k: &Kit) -> El {
+fn muted_markdown(
+    src: &str,
+    streaming: bool,
+    msg_id: &str,
+    part_index: usize,
+    copied_code: Option<u64>,
+    k: &Kit,
+) -> El {
     let accent = crate::theme::accent(k);
     let look = link_look(k);
-    Markdown::new(src)
-        .style(
-            MarkdownStyle::from_kit(k)
-                .text(k.c.text_weak)
-                .body_font(k.ty.ui)
-                .link(k.c.text_base)
-                .link_underline(accent.underline),
-        )
+    let style = MarkdownStyle::from_kit(k)
+        .text(k.c.text_weak)
+        .body_font(k.ty.ui)
+        .link(k.c.text_base)
+        .link_underline(accent.underline);
+    let md = Markdown::new(src)
+        .style(style)
         .link_style(move |_| Some(look.clone()))
-        .on_link_tx(open_link)
+        .on_link_tx(open_link);
+    with_code_copy(md, msg_id, part_index, copied_code, k)
         .selectable(true)
         .streaming(streaming)
         .build(k)
@@ -464,7 +617,14 @@ pub(crate) fn tool_line(t: &ToolPart, k: &Kit) -> El {
     row().w_full().h(ROW_H).center_y().child(tool_title(t, k))
 }
 
-fn tool_row(msg_id: &str, i: usize, t: &ToolPart, open: bool, k: &Kit) -> El {
+fn tool_row(
+    msg_id: &str,
+    i: usize,
+    t: &ToolPart,
+    open: bool,
+    copied_code: Option<u64>,
+    k: &Kit,
+) -> El {
     let Some(output) = t.output.as_deref().filter(|o| !o.trim().is_empty()) else {
         return tool_line(t, k);
     };
@@ -474,7 +634,9 @@ fn tool_row(msg_id: &str, i: usize, t: &ToolPart, open: bool, k: &Kit) -> El {
     if open {
         row = row.child(match t.kind {
             ToolKind::Shell => console(&t.subject, output, k),
-            ToolKind::Thread => output_frame(muted_markdown(output, false, k), k),
+            ToolKind::Thread => {
+                output_frame(muted_markdown(output, false, msg_id, i, copied_code, k), k)
+            }
             _ => output_block(output, k),
         });
     }

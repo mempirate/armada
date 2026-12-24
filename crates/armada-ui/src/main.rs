@@ -249,6 +249,9 @@ pub(crate) struct AppState {
     pub(crate) diagram_zoom: rune_kit::ZoomPan,
     /// The in-window image viewer's zoom and pan (see [`images::build_viewer`]).
     pub(crate) image_zoom: rune_kit::ImageZoom,
+    /// Which fenced code/diff block currently shows its copied checkmark (`(msg_id, block_id)`).
+    pub(crate) copied_code: Option<(String, u64)>,
+    pub(crate) copied_code_state: rune_kit::CopyButtonState,
     transcript_scroll: TranscriptScroll,
     /// Parts the user opened in assistant messages, by message id.
     open_parts: HashMap<String, BTreeSet<usize>>,
@@ -313,6 +316,8 @@ impl AppState {
             overlay: ActiveOverlay::None,
             diagram_zoom: rune_kit::ZoomPan::new(),
             image_zoom: rune_kit::ImageZoom::new(),
+            copied_code: None,
+            copied_code_state: rune_kit::CopyButtonState::new(),
             transcript_scroll: TranscriptScroll::default(),
             open_parts: HashMap::new(),
             open_steps: HashSet::new(),
@@ -836,6 +841,14 @@ impl AppState {
         self.overlay = ActiveOverlay::Image { key, title };
         self.image_zoom.reset();
         tx.focus(rune_kit::image_zoom::KEY, false);
+    }
+
+    /// Marks fenced code/diff block `block_id` in `msg_id` as copied so its button shows a
+    /// checkmark briefly.
+    pub(crate) fn note_code_copied(&mut self, msg_id: String, block_id: u64, tx: &mut Tx) {
+        self.copied_code = Some((msg_id, block_id));
+        self.copied_code_state
+            .trigger_tx(rune_kit::CopyButton::DEFAULT_DURATION, tx);
     }
 
     /// Tells armadad the shown thread's replies are read, when it has an unread one.
@@ -2916,7 +2929,13 @@ fn from_thread(from: &ThreadRef, current_workspace: Option<&str>, key: String, k
 }
 
 /// A message another thread's agent sent: on the left and neutral, unlike the user's own.
-fn received_card(msg: &ChatMessage, from: &ThreadRef, reply: &transcript::Reply, k: &Kit) -> El {
+fn received_card(
+    msg: &ChatMessage,
+    from: &ThreadRef,
+    copied_code: Option<u64>,
+    reply: &transcript::Reply,
+    k: &Kit,
+) -> El {
     let current_workspace = reply.workspace.as_deref().and_then(Path::to_str);
     let mut card = col()
         .max_w(USER_BUBBLE_MAX_W)
@@ -2933,7 +2952,15 @@ fn received_card(msg: &ChatMessage, from: &ThreadRef, reply: &transcript::Reply,
             format!("from-{}", msg.id),
             k,
         ))
-        .child(transcript::answer(&msg.content, false, reply, k));
+        .child(transcript::answer(
+            &msg.content,
+            false,
+            &msg.id,
+            0,
+            copied_code,
+            reply,
+            k,
+        ));
     if let Some(at) = sent_at(msg) {
         card = card.help(at);
     }
@@ -2959,7 +2986,7 @@ fn message_card(
 ) -> El {
     let c = &k.c;
     if let Some(from) = &msg.from {
-        return received_card(msg, from, reply, k);
+        return received_card(msg, from, view.copied_code, reply, k);
     }
     match msg.role {
         // Right-aligned in the accent, as in OpenCode; the time shows on hover.
@@ -3744,6 +3771,13 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                 };
                 let open = s.open_parts.get(&msg.id);
                 let model = message_model(s, msg);
+                let copied_code = s
+                    .copied_code_state
+                    .is_copied()
+                    .then_some(s.copied_code.as_ref())
+                    .flatten()
+                    .filter(|(id, _)| id == &msg.id)
+                    .map(|(_, block)| *block);
                 let view = transcript::View {
                     steps: if running.is_some_and(|start| i >= start) {
                         // Only the status line says how many.
@@ -3755,6 +3789,7 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                     },
                     // Only a running turn shows the clock, so only it rebuilds as it ticks.
                     now: if msg.streaming { s.now } else { 0 },
+                    copied_code,
                 };
                 // A message with images rebuilds as they arrive and decode.
                 let shows_images = !msg.attachments.is_empty()
@@ -4431,6 +4466,7 @@ fn build_app() -> App<AppState> {
                 s.overlay = s.model_menu();
             }),
             ("images", demo::with_images),
+            ("code", demo::with_code),
             ("image-viewer", |s: &mut AppState| {
                 demo::with_images(s);
                 s.overlay = ActiveOverlay::Image {
@@ -4575,6 +4611,10 @@ fn build_app() -> App<AppState> {
 /// for nothing.
 fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     let mut changed = s.image_zoom.gliding() && s.image_zoom.poll(now, tx);
+    if s.copied_code_state.poll(now) {
+        s.copied_code = None;
+        changed = true;
+    }
     if !s.clock_running() {
         return changed || s.stop_armed.take().is_some();
     }
@@ -7799,5 +7839,93 @@ mod tests {
                     && title == "plot.png"
         ));
         assert!(!rects_of(&rt, "image-preview-picture").is_empty());
+    }
+
+    #[test]
+    fn code_and_diff_blocks_have_copy_buttons_that_copy_their_source() {
+        let mut rt = headless();
+        let board = rune::clipboard::memory();
+        rt.use_clipboard(&board);
+        demo::with_code(&mut rt.state);
+        redraw(&mut rt);
+
+        let copy_code_btns: Vec<_> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| e.key.as_deref() == Some("copy-code"))
+            .collect();
+        assert_eq!(
+            copy_code_btns.len(),
+            2,
+            "both rust and sh blocks get copy buttons"
+        );
+
+        let copy_diff_btns: Vec<_> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| e.key.as_deref() == Some("copy-diff"))
+            .collect();
+        assert_eq!(copy_diff_btns.len(), 1, "diff block gets a copy button");
+
+        // Clicking the first code block's copy button copies its source and shows Copied state.
+        let r = copy_code_btns[0].rect;
+        rt.pointer_down(r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+        rt.pointer_up(r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.copied_code_state.is_copied());
+        assert_eq!(
+            board.text().as_deref().map(String::as_str),
+            Some(
+                "pub fn clamp_offset(offset: f32, max_offset: f32) -> f32 {\n    offset.clamp(0.0, max_offset.max(0.0))\n}"
+            )
+        );
+        let first_after = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("copy-code"))
+            .expect("first copy-code button");
+        assert_eq!(first_after.label.as_deref(), Some("Copied"));
+
+        // After the confirmation window elapses, it reverts to idle.
+        rt.frame(rune_kit::CopyButton::DEFAULT_DURATION + 0.1);
+        assert!(!rt.state.copied_code_state.is_copied());
+        assert_eq!(rt.state.copied_code, None);
+
+        // Clicking the diff block's copy button copies the raw diff lines.
+        let diff_r = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("copy-diff"))
+            .expect("copy-diff button")
+            .rect;
+        rt.pointer_down(diff_r[0] + diff_r[2] * 0.5, diff_r[1] + diff_r[3] * 0.5);
+        rt.pointer_up(diff_r[0] + diff_r[2] * 0.5, diff_r[1] + diff_r[3] * 0.5);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            board.text().as_deref().map(String::as_str),
+            Some(
+                "-let offset = current + delta;\n+let offset = clamp_offset(current + delta, max_offset);"
+            )
+        );
+
+        // Open streaming code blocks don't show a copy button until their closing fence arrives.
+        rt.update(|s, _| {
+            let thread = &mut s.threads[0];
+            let open_src = "```rust\nlet x = 1;";
+            thread.messages = vec![ChatMessage {
+                streaming: true,
+                parts: vec![MessagePart::Text {
+                    text: open_src.into(),
+                }],
+                ..ChatMessage::new("stream-code".into(), MessageRole::Assistant, open_src.into())
+            }];
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            !rt.elements()
+                .into_iter()
+                .any(|e| e.key.as_deref() == Some("copy-code")),
+            "no copy button while code fence is still streaming"
+        );
     }
 }

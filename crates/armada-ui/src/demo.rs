@@ -1170,3 +1170,49 @@ pub fn with_forks(s: &mut AppState) {
         )
     });
 }
+
+/// The `code` scene: a reply with multi-line code, a one-line command, and a diff block.
+pub(crate) fn with_code(s: &mut AppState) {
+    *s = state();
+    let now = unix_now();
+    let content = "\
+Here is the helper and the test command:
+
+```rust
+pub fn clamp_offset(offset: f32, max_offset: f32) -> f32 {
+    offset.clamp(0.0, max_offset.max(0.0))
+}
+```
+
+Run it with:
+
+```sh
+cargo test -p armada-ui -- --nocapture
+```
+
+And the patch:
+
+```diff
+-let offset = current + delta;
++let offset = clamp_offset(current + delta, max_offset);
+```";
+    let thread = &mut s.threads[0];
+    thread.messages = vec![
+        ChatMessage {
+            sent_at: Some(now - 20),
+            ..ChatMessage::new(
+                "code-prompt".into(),
+                MessageRole::User,
+                "Show me the helper and patch".into(),
+            )
+        },
+        ChatMessage {
+            harness: Some(HarnessKind::Claude),
+            model: Some("claude-opus-5-5".into()),
+            sent_at: Some(now - 5),
+            duration_ms: Some(3_100),
+            parts: vec![self::text(content)],
+            ..ChatMessage::new("code-reply".into(), MessageRole::Assistant, content.into())
+        },
+    ];
+}
