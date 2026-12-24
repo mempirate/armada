@@ -296,8 +296,8 @@ pub struct ChatMessage {
 /// How fast a model was over a turn, whose calls to it alternate with tools.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TurnSpeed {
-    /// From the turn's start to the first text, thought or tool call it showed. A reply that
-    /// goes on after a steer has none.
+    /// From the turn's start to the first text, thought or tool call it showed: what there is
+    /// to go by until a call finishes. A reply that goes on after a steer has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_ms: Option<u64>,
     /// The finished calls, the tokens they wrote, and the time they took together.
@@ -307,9 +307,21 @@ pub struct TurnSpeed {
     pub output: u64,
     #[serde(default)]
     pub model_ms: u64,
+    /// How many of the calls told when their first token came, and those waits added up.
+    #[serde(default)]
+    pub timed_calls: u32,
+    #[serde(default)]
+    pub waits_ms: u64,
 }
 
 impl TurnSpeed {
+    /// The time to first token: a call's on average, or the turn's until one finishes.
+    pub fn first_token_ms(&self) -> Option<u64> {
+        self.waits_ms
+            .checked_div(self.timed_calls.into())
+            .or(self.first_ms)
+    }
+
     /// The tokens written per second of model calls. The wait for each call's first token
     /// counts: some models write it all at once, after thinking unseen.
     pub fn tokens_per_second(&self) -> Option<f64> {

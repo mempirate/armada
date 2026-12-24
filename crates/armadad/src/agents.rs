@@ -387,6 +387,8 @@ where
         .direct_tools_for(|_| true)
         .direct_subagents(true);
     let claude = ClaudeHarness::from(claude)
+        // Or a call that only uses tools doesn't tell when its first token came.
+        .configure(|claude| Ok(claude.tool_input_deltas(true)))
         .direct_tools_for(|_| true)
         .direct_subagents(true);
     (codex, claude)
