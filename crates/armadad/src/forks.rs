@@ -427,7 +427,7 @@ mod tests {
             turn.result().await.unwrap();
             let (call, response) = loop {
                 let event = events.recv().await.expect("the call's event");
-                if let Some(TurnEvent::Call { call, response }) =
+                if let Some(TurnEvent::Call { call, response, .. }) =
                     decode_event(&event, &mut Default::default())
                 {
                     break (call, response.expect("the response's id"));

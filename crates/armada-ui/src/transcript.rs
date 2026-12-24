@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
 
-use armada_proto::{ChatMessage, MessagePart, ToolKind, ToolPart, ToolState};
+use armada_proto::{ChatMessage, MessagePart, ToolKind, ToolPart, ToolState, TurnSpeed};
 use rune::{Color, El, ScrollSpec, col, el, icon, row, spacer, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, Collapsible, ControlSize, CopyButton, Kit,
@@ -34,6 +34,7 @@ pub(crate) fn fingerprint(msg: &ChatMessage) -> u64 {
         msg.content.len(),
         msg.streaming,
         msg.duration_ms,
+        msg.speed,
         msg.interrupted,
         msg.changes,
     )
@@ -57,12 +58,17 @@ pub(crate) fn fingerprint(msg: &ChatMessage) -> u64 {
     h.finish()
 }
 
+/// The room a running turn's status line needs to tell its speed too.
+pub(crate) const LIVE_SPEED_MIN_W: f32 = 540.0;
+
 /// How the transcript shows turns, beyond each message's own opened parts.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct View {
     pub(crate) steps: Steps,
     /// The time now, in Unix seconds, for a running turn's duration.
     pub(crate) now: u64,
+    /// Whether a running turn's status line has room for its speed.
+    pub(crate) live_speed: bool,
     /// Which code/diff block in this message currently shows its copied checkmark, if any.
     pub(crate) copied_code: Option<u64>,
 }
@@ -126,7 +132,8 @@ pub(crate) fn assistant_body(
                 return body;
             }
             let elapsed = msg.sent_at.map(|at| view.now.saturating_sub(at));
-            return body.child(status_line(msg, elapsed, count, hidden, k));
+            let speed = msg.speed.filter(|_| view.live_speed);
+            return body.child(status_line(msg, elapsed, speed, (count, hidden), k));
         }
         Steps::Settled { open } => open,
     };
@@ -740,9 +747,16 @@ pub(crate) fn activity(reply: Option<&ChatMessage>) -> &'static str {
     }
 }
 
-/// The live status line: what the turn that writes `msg` is doing now, and how long it has
-/// run (`elapsed`, in seconds). It ends in what shows or hides the turn's `steps`.
-fn status_line(msg: &ChatMessage, elapsed: Option<u64>, steps: usize, hidden: bool, k: &Kit) -> El {
+/// The live status line: what the turn that writes `msg` is doing now, how long it has run
+/// (`elapsed`, in seconds) and its `speed` so far. It ends in what shows or hides the turn's
+/// `steps`.
+fn status_line(
+    msg: &ChatMessage,
+    elapsed: Option<u64>,
+    speed: Option<TurnSpeed>,
+    (steps, hidden): (usize, bool),
+    k: &Kit,
+) -> El {
     let status = activity(Some(msg));
     let waits = msg.waiting().next().is_some();
     let mark = if waits {
@@ -750,13 +764,15 @@ fn status_line(msg: &ChatMessage, elapsed: Option<u64>, steps: usize, hidden: bo
     } else {
         Spinner::new().size(12.0).build(k)
     };
+    let mut meta: Vec<String> = elapsed.map(format_elapsed).into_iter().collect();
+    meta.extend(speed.into_iter().flat_map(speed_meta));
     row()
         .h(ROW_H)
         .gap(8.0)
         .center_y()
         .child(mark)
         .child(text(status).font(k.ty.ui).color(k.c.text_weak))
-        .children(elapsed.map(|secs| faint(format_elapsed(secs), k)))
+        .children((!meta.is_empty()).then(|| with_detail(&meta, speed, None, k)))
         .children((steps > 0).then(|| {
             let noun = if steps == 1 { "step" } else { "steps" };
             let what = if hidden { "Show" } else { "Hide" };
@@ -770,20 +786,19 @@ fn status_line(msg: &ChatMessage, elapsed: Option<u64>, steps: usize, hidden: bo
         }))
 }
 
-/// The settled lane: copy the answer, then a faint "Model · 12s" ("· Interrupted" when the
-/// user stopped it, or how else they ended it).
+/// The settled lane: copy the answer, then a faint "Model · 12s · 0.8s TTFT · 97 tok/s"
+/// ("· Interrupted" when the user stopped it, or how else they ended it).
 fn footer(msg: &ChatMessage, model: &str, k: &Kit) -> El {
-    let mut meta = match msg.duration_ms {
-        Some(ms) => format!("{model} · {}", format_duration(ms)),
-        None => model.to_owned(),
-    };
+    let mut meta = vec![model.to_owned()];
+    meta.extend(msg.duration_ms.map(format_duration));
+    meta.extend(msg.speed.into_iter().flat_map(speed_meta));
     if msg.interrupted {
-        meta.push_str(" · Interrupted");
+        meta.push("Interrupted".to_owned());
     } else if let Some(MessagePart::Tool(last)) = msg.parts.last()
         && last.state != ToolState::Completed
         && declined(msg)
     {
-        meta.push_str(" · Stopped when you declined");
+        meta.push("Stopped when you declined".to_owned());
     }
     row()
         .h(ROW_H)
@@ -795,7 +810,7 @@ fn footer(msg: &ChatMessage, model: &str, k: &Kit) -> El {
                 .help("Copy answer")
                 .build(k)
         }))
-        .child(faint(meta, k))
+        .child(with_detail(&meta, msg.speed, msg.duration_ms, k).truncate())
         .children(msg.changes.map(|changes| {
             let whose = if changes.shared {
                 "Lines changed during this turn, by other threads in this workspace too"
@@ -810,6 +825,46 @@ fn footer(msg: &ChatMessage, model: &str, k: &Kit) -> El {
                 .child(faint("·", k))
                 .child(crate::line_changes(changes.lines, k))
         }))
+}
+
+/// "0.8s TTFT" and "97 tok/s", as far as they're known.
+fn speed_meta(speed: TurnSpeed) -> impl Iterator<Item = String> {
+    let first = speed.first_ms.map(format_duration);
+    let first = first.map(|first| format!("{first} TTFT"));
+    let rate = speed.tokens_per_second();
+    let rate = rate.map(|rate| format!("{} tok/s", format_rate(rate)));
+    first.into_iter().chain(rate)
+}
+
+/// `meta`, faint, with [`speed_detail`] on hover.
+fn with_detail(meta: &[String], speed: Option<TurnSpeed>, duration_ms: Option<u64>, k: &Kit) -> El {
+    let meta = faint(meta.join(" · "), k);
+    match speed.and_then(|speed| speed_detail(speed, duration_ms)) {
+        Some(detail) => meta.key("speed").help(detail),
+        None => meta,
+    }
+}
+
+/// What a reply's tok/s is made of, and where the rest of its time went:
+/// "3 model calls wrote 550 tokens in 5.7s · 42s elsewhere".
+fn speed_detail(speed: TurnSpeed, duration_ms: Option<u64>) -> Option<String> {
+    speed.tokens_per_second()?;
+    let calls = match speed.calls {
+        1 => "1 model call".to_owned(),
+        n => format!("{n} model calls"),
+    };
+    let (output, took) = (speed.output, format_duration(speed.model_ms));
+    let mut detail = format!("{calls} wrote {output} tokens in {took}");
+    if let Some(rest) = duration_ms.and_then(|ms| ms.checked_sub(speed.model_ms)) {
+        detail.push_str(&format!(" · {} elsewhere", format_duration(rest)));
+    }
+    Some(detail)
+}
+
+/// Tokens per second: `7.4`, `97`.
+fn format_rate(rate: f64) -> String {
+    let digits = usize::from(rate < 9.95);
+    format!("{rate:.digits$}")
 }
 
 /// Whether the user declined one of `msg`'s tool calls.
@@ -850,5 +905,26 @@ mod tests {
         assert_eq!(format_elapsed(0), "0s");
         assert_eq!(format_elapsed(65), "1m 05s");
         assert_eq!(format_elapsed(3_720), "1h 02m");
+    }
+
+    #[test]
+    fn a_replys_speed_reads_compactly() {
+        assert_eq!([7.44, 9.96, 96.8].map(format_rate), ["7.4", "10", "97"]);
+        let speed = TurnSpeed {
+            first_ms: Some(1_200),
+            calls: 3,
+            output: 550,
+            model_ms: 5_700,
+        };
+        assert_eq!(
+            speed_detail(speed, Some(48_200)).unwrap(),
+            "3 model calls wrote 550 tokens in 5.7s · 42s elsewhere"
+        );
+        // Antigravity tells no tokens.
+        let first_only = TurnSpeed {
+            first_ms: Some(1_200),
+            ..Default::default()
+        };
+        assert_eq!(speed_detail(first_only, Some(48_200)), None);
     }
 }

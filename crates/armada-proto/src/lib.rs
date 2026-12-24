@@ -250,6 +250,9 @@ pub struct ChatMessage {
     /// How long the turn took, once it has finished.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
+    /// How fast the model was over the turn, as far as armadad saw it run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<TurnSpeed>,
     /// What the turn that ends here did to the repository's files, once that's counted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changes: Option<TurnChanges>,
@@ -270,6 +273,31 @@ pub struct ChatMessage {
     /// A user message sent into a running turn, which the agent read mid-turn.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub steered: bool,
+}
+
+/// How fast a model was over a turn, whose calls to it alternate with tools.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TurnSpeed {
+    /// From the turn's start to the first text, thought or tool call it showed. A reply that
+    /// goes on after a steer has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_ms: Option<u64>,
+    /// The finished calls, the tokens they wrote, and the time they took together.
+    #[serde(default)]
+    pub calls: u32,
+    #[serde(default)]
+    pub output: u64,
+    #[serde(default)]
+    pub model_ms: u64,
+}
+
+impl TurnSpeed {
+    /// The tokens written per second of model calls. The wait for each call's first token
+    /// counts: some models write it all at once, after thinking unseen.
+    pub fn tokens_per_second(&self) -> Option<f64> {
+        (self.output > 0 && self.model_ms > 0)
+            .then(|| self.output as f64 * 1_000.0 / self.model_ms as f64)
+    }
 }
 
 /// A thread, as messages between threads and references name it.
@@ -304,6 +332,7 @@ impl ChatMessage {
             sent_at: None,
             parts: Vec::new(),
             duration_ms: None,
+            speed: None,
             changes: None,
             interrupted: false,
             rewind_point: false,
@@ -1141,6 +1170,13 @@ pub enum ServerEvent {
         thread_id: String,
         message_id: String,
         changes: TurnChanges,
+    },
+    /// How fast the running turn has been so far, for the reply it writes: sent when it first
+    /// shows something, and after each model call.
+    TurnTimed {
+        thread_id: String,
+        message_id: String,
+        speed: TurnSpeed,
     },
     /// Streamed answer text for a message; apply with [`ChatMessage::push_text`].
     Delta {

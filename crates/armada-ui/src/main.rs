@@ -1681,6 +1681,14 @@ impl AppState {
                     None => false,
                 }
             }
+            ServerEvent::TurnTimed {
+                thread_id,
+                message_id,
+                speed,
+            } => self.update_message(&thread_id, &message_id, |m| {
+                m.speed = Some(speed);
+                true
+            }),
             ServerEvent::Delta {
                 thread_id,
                 message_id,
@@ -3789,6 +3797,8 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                     },
                     // Only a running turn shows the clock, so only it rebuilds as it ticks.
                     now: if msg.streaming { s.now } else { 0 },
+                    live_speed: msg.streaming
+                        && composer_footer_width(s, cx.window_size().0) >= transcript::LIVE_SPEED_MIN_W,
                     copied_code,
                 };
                 // A message with images rebuilds as they arrive and decode.
@@ -5023,6 +5033,40 @@ mod tests {
         rt.state.now = 0;
         redraw(&mut rt);
         assert_eq!(rt.state.now, 0);
+    }
+
+    #[test]
+    fn a_running_turn_shows_its_speed_as_calls_finish_where_theres_room() {
+        for (width, roomy) in [(1120.0, true), (700.0, false)] {
+            let env = Env {
+                system_dark: false,
+                scale: 2.0,
+            };
+            let mut rt = build_app().headless_runtime((width, 720.0), env);
+            rt.state = demo::state();
+            let thread = rt.state.current_thread_mut().expect("demo thread");
+            thread.messages.extend(demo::streaming_turn());
+            let thread_id = thread.id.clone();
+            let shows = |rt: &Runtime<AppState>, what: &str| {
+                let texts = texts_in(rt, "msg-msg-4");
+                texts.iter().any(|text| text.contains(what))
+            };
+            redraw(&mut rt);
+            assert_eq!(shows(&rt, "900ms TTFT · 91 tok/s"), roomy, "{width}");
+            let timed = ServerEvent::TurnTimed {
+                thread_id,
+                message_id: "msg-4".into(),
+                speed: armada_proto::TurnSpeed {
+                    first_ms: Some(900),
+                    calls: 3,
+                    output: 600,
+                    model_ms: 5_000,
+                },
+            };
+            assert!(rt.state.apply_server_event(timed));
+            redraw(&mut rt);
+            assert_eq!(shows(&rt, "900ms TTFT · 120 tok/s"), roomy, "{width}");
+        }
     }
 
     #[test]

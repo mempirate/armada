@@ -8,7 +8,8 @@ use armada_proto::{
     ToolState,
 };
 use nanocode::agent::events::{
-    AgentEvent, AgentEventData, AgentEventKind, AssistantMessage, RunEvent, ToolCall, ToolStatus,
+    AgentEvent, AgentEventData, AgentEventKind, AssistantMessage, ModelCallTiming, RunEvent,
+    ToolCall, ToolStatus,
 };
 use nanocode::agent::session::ToolOutcome;
 use nanocode::durability::TranscriptItem;
@@ -45,9 +46,11 @@ pub(crate) enum TurnEvent {
     Error(String),
     /// How many tokens the context holds, from a harness that tells no more than that.
     Context(u64),
-    /// A model call ended: what it used, and the id of its response.
+    /// A model call ended: what it used, how long it took (unless it was replayed from the
+    /// session), and the id of its response.
     Call {
         call: CallUse,
+        took_ms: Option<u64>,
         response: Option<String>,
     },
     /// The agent read the steer with this id: its prompt belongs in the transcript here.
@@ -56,13 +59,18 @@ pub(crate) enum TurnEvent {
     Background(Vec<String>),
 }
 
-/// The part of a `model_call.completed` payload that sizes the context. `input_tokens`
-/// counts cached input too: Nanocode adds Claude's cache reads and writes back in.
+/// The part of a `model_call.completed` payload that sizes the context and times the call.
+/// `input_tokens` counts cached input too: Nanocode adds Claude's cache reads and writes back
+/// in.
 #[derive(Deserialize)]
 struct ModelCallPayload {
     #[serde(default)]
     response_id: Option<String>,
     usage: Option<ModelCallUsage>,
+    #[serde(default)]
+    duration_ns: u64,
+    #[serde(default)]
+    timing: ModelCallTiming,
 }
 
 #[derive(Deserialize)]
@@ -179,8 +187,12 @@ pub(crate) fn decode_event(
                 written: cache.cache_write_tokens,
                 output: usage.output_tokens,
             };
-            let response = payload.response_id;
-            (call.input + call.output > 0).then_some(TurnEvent::Call { call, response })
+            let took_ms = (!payload.timing.replayed).then_some(payload.duration_ns / 1_000_000);
+            (call.input + call.output > 0).then_some(TurnEvent::Call {
+                call,
+                took_ms,
+                response: payload.response_id,
+            })
         }
         AgentEventKind::RunSteered => match event.data().ok()? {
             AgentEventData::Run(RunEvent::Steered(steered)) => {
@@ -1081,14 +1093,16 @@ mod tests {
     #[test]
     fn model_calls_report_the_context_size() {
         let mut streamed = HashSet::new();
-        let call = |usage: Value| {
+        let timed = |usage: Value, replayed: bool| {
             let payload = json!({
                 "call_index": 2, "model": "claude-opus-5-5", "attempt": 1,
-                "connection_generation": 0, "status": "end_turn", "duration_ns": 1,
+                "connection_generation": 0, "status": "end_turn", "duration_ns": 2_500_000_000_u64,
                 "time_to_first_event_ns": 1, "tool_calls": 0, "usage": usage,
+                "timing": {"replayed": replayed, "total_ns": 2_500_000_000_u64},
             });
             event(1, "model.call.completed", payload)
         };
+        let call = |usage: Value| timed(usage, false);
         // Cached input counts: the whole context was sent, cache hit or not.
         let usage = json!({
             "input_tokens": 41_000,
@@ -1097,7 +1111,7 @@ mod tests {
             "total_tokens": 42_200,
         });
         assert!(matches!(
-            decode_event(&call(usage), &mut streamed),
+            decode_event(&call(usage.clone()), &mut streamed),
             Some(TurnEvent::Call {
                 call: CallUse {
                     input: 41_000,
@@ -1105,8 +1119,14 @@ mod tests {
                     written: 500,
                     output: 1_200,
                 },
+                took_ms: Some(2_500),
                 ..
             })
+        ));
+        // It took no time to read back from the session, which says nothing of the model.
+        assert!(matches!(
+            decode_event(&timed(usage, true), &mut streamed),
+            Some(TurnEvent::Call { took_ms: None, .. })
         ));
         assert!(decode_event(&call(Value::Null), &mut streamed).is_none());
     }

@@ -7,8 +7,8 @@ use armada_proto::{
     ContextReport,
     EffortLevel, FileChange, HarnessKind, LineChanges, MessagePart, MessageRole, ModelEntry,
     QueuedPrompt, SkillSummary, Subagent, SubagentState, ThreadRef, ThreadSnapshot, ThreadStatus,
-    TokenUse, ToolKind, ToolPart, ToolState, TurnChanges, Unstaged, UsageGroup, UsageLimits,
-    UsageWindow, WorkspaceSummary, unix_now,
+    TokenUse, ToolKind, ToolPart, ToolState, TurnChanges, TurnSpeed, Unstaged, UsageGroup,
+    UsageLimits, UsageWindow, WorkspaceSummary, unix_now,
 };
 
 use crate::{ActiveOverlay, AppState, ConnectionState};
@@ -550,6 +550,12 @@ pub(crate) fn finished_turn() -> ChatMessage {
         ),
     ];
     ChatMessage {
+        speed: Some(TurnSpeed {
+            first_ms: Some(1_200),
+            calls: 9,
+            output: 2_410,
+            model_ms: 24_800,
+        }),
         changes: Some(TurnChanges {
             lines: LineChanges {
                 added: 3,
@@ -586,6 +592,12 @@ pub(crate) fn streaming_turn() -> [ChatMessage; 2] {
     // Started 14 seconds ago, so the status line's clock shows a running time.
     let answer = ChatMessage {
         sent_at: Some(unix_now() - 14),
+        speed: Some(TurnSpeed {
+            first_ms: Some(900),
+            calls: 2,
+            output: 310,
+            model_ms: 3_400,
+        }),
         ..assistant("msg-4", parts, true, None)
     };
     [prompt, answer]

@@ -14,9 +14,9 @@ use antigravity::{AntigravityCompact, AntigravityFork, AntigravityTurn, Conversa
 use armada_proto::{
     Attachment, ChatMessage, ClientRequest, EffortLevel, HarnessKind, ImageSource, LineChanges,
     MAX_SHOWN_IMAGE_BYTES, MessagePart, MessageRole, ModelEntry, QueuedPrompt, ServerEvent,
-    SkillSummary, ThreadRef, ThreadSnapshot, ThreadStatus, ToolState, TurnChanges, Unstaged,
-    UsageLimits, WorkspaceSummary, b64, image_mime, is_id, new_id, normalize_title, prompt_title,
-    unix_now, workspace_name,
+    SkillSummary, ThreadRef, ThreadSnapshot, ThreadStatus, ToolState, TurnChanges, TurnSpeed,
+    Unstaged, UsageLimits, WorkspaceSummary, b64, image_mime, is_id, new_id, normalize_title,
+    prompt_title, unix_now, workspace_name,
 };
 use attachments::AttachmentStore;
 use nanocode::durability::{SessionRecord, SessionSummary, TranscriptItem};
@@ -534,10 +534,10 @@ impl ThreadRecord {
     /// `messages`: the rest of the turn streams into a new one after them.
     fn split_reply(&mut self, messages: impl IntoIterator<Item = ChatMessage>) {
         let now = Instant::now();
-        let started = self
-            .task
-            .as_mut()
-            .map(|task| std::mem::replace(&mut task.started, now));
+        let started = self.task.as_mut().map(|task| {
+            task.showed = true;
+            std::mem::replace(&mut task.started, now)
+        });
         let shown = &mut self.snapshot.messages;
         let mut waiting = Vec::new();
         if let Some(msg) = shown.last_mut().filter(|m| m.streaming) {
@@ -557,6 +557,42 @@ impl ThreadRecord {
         if let Some(reply) = self.snapshot.messages.last_mut() {
             reply.parts = waiting;
         }
+    }
+
+    /// The running turn's reply, which is always the last message.
+    fn reply(&mut self) -> Option<&mut ChatMessage> {
+        let last = self.snapshot.messages.last_mut();
+        last.filter(|m| m.streaming && m.role == MessageRole::Assistant)
+    }
+
+    /// Times the first thing the running turn shows, and returns what tells clients.
+    fn time_first(&mut self) -> Option<ServerEvent> {
+        let task = self.task.as_mut().filter(|task| !task.showed)?;
+        task.showed = true;
+        let first_ms = u64::try_from(task.started.elapsed().as_millis()).ok();
+        self.time(|speed| speed.first_ms = first_ms)
+    }
+
+    /// Adds a model call that wrote `output` tokens in `took_ms` to the running turn's speed,
+    /// and returns what tells clients.
+    fn time_call(&mut self, output: u64, took_ms: u64) -> Option<ServerEvent> {
+        self.time(|speed| {
+            speed.calls += 1;
+            speed.output += output;
+            speed.model_ms += took_ms;
+        })
+    }
+
+    fn time(&mut self, add: impl FnOnce(&mut TurnSpeed)) -> Option<ServerEvent> {
+        let thread_id = self.snapshot.id.clone();
+        let reply = self.reply()?;
+        let speed = reply.speed.get_or_insert_default();
+        add(speed);
+        Some(ServerEvent::TurnTimed {
+            thread_id,
+            speed: *speed,
+            message_id: reply.id.clone(),
+        })
     }
 
     /// Drops the messages after index `keep` (and the fork points of those).
@@ -588,6 +624,8 @@ struct RunningTask {
     counter: Option<git::Counter>,
     /// Another thread's turn ran in the same workspace meanwhile.
     shared: bool,
+    /// The turn showed something, or `started` moved on without it.
+    showed: bool,
 }
 
 impl RunningTask {
@@ -602,6 +640,7 @@ impl RunningTask {
             steering: Steering::default(),
             counter: None,
             shared: false,
+            showed: false,
         };
         (task, cancel)
     }
@@ -3033,9 +3072,17 @@ impl DaemonState {
                 self.broadcast_queue(idx);
             }
             TaskUpdate::Event(TurnEvent::Context(tokens)) => self.record_context(idx, tokens),
-            TaskUpdate::Event(TurnEvent::Call { call, response }) => {
+            TaskUpdate::Event(TurnEvent::Call {
+                call,
+                took_ms,
+                response,
+            }) => {
                 let weights = response.and_then(|id| self.requests.take(&id));
-                self.threads[idx].context.add(call, weights.as_ref());
+                let thread = &mut self.threads[idx];
+                thread.context.add(call, weights.as_ref());
+                if let Some(timed) = took_ms.and_then(|ms| thread.time_call(call.output, ms)) {
+                    self.clients.broadcast(&timed);
+                }
                 self.record_context(idx, call.input + call.output);
             }
             TaskUpdate::Event(mut event) => {
@@ -3053,6 +3100,13 @@ impl DaemonState {
                         return;
                     };
                     event = TurnEvent::ToolCall(tool);
+                }
+                if matches!(
+                    event,
+                    TurnEvent::Text(_) | TurnEvent::Reasoning { .. } | TurnEvent::ToolCall(_)
+                ) && let Some(timed) = self.threads[idx].time_first()
+                {
+                    self.clients.broadcast(&timed);
                 }
                 // The streaming assistant message is always the last one during a turn.
                 let snap = &mut self.threads[idx].snapshot;
@@ -4239,6 +4293,7 @@ mod tests {
             steering: Steering::default(),
             counter: None,
             shared: false,
+            showed: false,
         });
         prompt(&mut state, &id, "while forking");
         state.handle_task_update(
@@ -4296,6 +4351,7 @@ mod tests {
             steering: Steering::default(),
             counter: None,
             shared: false,
+            showed: false,
         });
         let mut answer = ChatMessage::new("answer".into(), MessageRole::Assistant, String::new());
         answer.streaming = true;
@@ -4361,6 +4417,7 @@ mod tests {
             steering: Steering::default(),
             counter: None,
             shared: false,
+            showed: false,
         });
         assert!(state.rollback(0, &ids[0]).is_err(), "not while a turn runs");
         assert!(state.edit_prompt(0, &ids[0], "x".into()).is_err());
@@ -4443,6 +4500,7 @@ mod tests {
             steering: Steering::default(),
             counter: None,
             shared: false,
+            showed: false,
         });
         state.handle_task_update(
             7,
@@ -4551,6 +4609,7 @@ mod tests {
             steering: Steering::default(),
             counter: None,
             shared: false,
+            showed: false,
         });
         stopped
     }
@@ -4658,6 +4717,70 @@ mod tests {
     }
 
     #[test]
+    fn a_reply_tells_how_fast_the_model_was() {
+        let mut state = daemon(Registry::default(), Vec::new());
+        create(&mut state, Some("claude-opus-5-5"));
+        let events = clients::test_client(&mut state.clients, 1);
+        let ago = |secs| {
+            Instant::now()
+                .checked_sub(Duration::from_secs(secs))
+                .unwrap()
+        };
+        state.threads[0].task = Some(RunningTask {
+            started: ago(2),
+            ..RunningTask::turn(7).0
+        });
+        state.threads[0].begin_reply();
+        let send = |state: &mut DaemonState, event| {
+            state.handle_task_update(7, TaskUpdate::Event(event));
+        };
+        let call = |output, took_ms| TurnEvent::Call {
+            call: armada_proto::CallUse {
+                output,
+                ..Default::default()
+            },
+            took_ms,
+            response: None,
+        };
+        send(&mut state, TurnEvent::Text("Looking".into()));
+        // Only the first thing shown is timed.
+        state.threads[0].task.as_mut().unwrap().started = ago(60);
+        send(&mut state, TurnEvent::Text(" into it".into()));
+        send(&mut state, call(100, Some(1_000)));
+        send(&mut state, call(500, Some(3_000)));
+        // Replayed from the session: it says nothing of the model.
+        send(&mut state, call(9_000, None));
+        let speed = state.threads[0].snapshot.messages[0].speed.expect("timed");
+        let first = speed.first_ms.expect("showed something");
+        assert!((2_000..10_000).contains(&first), "{first}");
+        assert_eq!((speed.calls, speed.output, speed.model_ms), (2, 600, 4_000));
+        assert_eq!(speed.tokens_per_second(), Some(150.0));
+        // Clients follow along: the first thing shown, then each call.
+        let told: Vec<_> = events
+            .try_iter()
+            .filter_map(|line| match serde_json::from_str(&line).unwrap() {
+                ServerEvent::TurnTimed { speed, .. } => Some(speed),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(told.iter().map(|s| s.calls).collect::<Vec<_>>(), [0, 1, 2]);
+        assert_eq!((told[0].first_ms, told[2]), (Some(first), speed));
+
+        // A steer splits the reply: what follows counts its own calls, and has no first.
+        state.threads[0].split_reply([ChatMessage::new(
+            new_id(),
+            MessageRole::User,
+            "And this".into(),
+        )]);
+        send(&mut state, TurnEvent::Text("Sure".into()));
+        send(&mut state, call(50, Some(500)));
+        let messages = &state.threads[0].snapshot.messages;
+        assert_eq!(messages[0].speed, Some(speed));
+        let rest = messages[2].speed.expect("timed");
+        assert_eq!((rest.first_ms, rest.calls, rest.output), (None, 1, 50));
+    }
+
+    #[test]
     fn a_threads_calls_add_up_across_restarts_and_compactions() {
         let mut state = daemon(Registry::default(), Vec::new());
         let events = clients::test_client(&mut state.clients, 1);
@@ -4671,7 +4794,11 @@ mod tests {
         };
         for _ in 0..2 {
             let response = None;
-            let event = TurnEvent::Call { call, response };
+            let event = TurnEvent::Call {
+                call,
+                took_ms: None,
+                response,
+            };
             state.handle_task_update(7, TaskUpdate::Event(event));
         }
         assert_eq!(state.threads[0].snapshot.context_tokens, Some(91_000));
@@ -4939,6 +5066,7 @@ mod tests {
             },
             counter: None,
             shared: false,
+            showed: false,
         });
         let mut answer = ChatMessage::new("answer".into(), MessageRole::Assistant, String::new());
         answer.streaming = true;
@@ -5187,6 +5315,7 @@ mod tests {
             steering: Steering::default(),
             counter: None,
             shared: false,
+            showed: false,
         });
         let mut answer = ChatMessage::new("answer".into(), MessageRole::Assistant, String::new());
         answer.streaming = true;
@@ -5236,6 +5365,7 @@ mod tests {
             steering: Steering::default(),
             counter: None,
             shared: false,
+            showed: false,
         });
         let mut answer = ChatMessage::new("answer".into(), MessageRole::Assistant, String::new());
         answer.streaming = true;
@@ -5303,6 +5433,7 @@ mod tests {
             steering: Steering::default(),
             counter: None,
             shared: false,
+            showed: false,
         });
         prompt(&mut state, &id, "first");
         prompt(&mut state, &id, "second");
@@ -5472,6 +5603,7 @@ mod tests {
             steering: Steering::default(),
             counter: None,
             shared: false,
+            showed: false,
         });
         // A restart's fresh session, listed before the task reports it as the thread's.
         let restarted = new_id();
@@ -5661,6 +5793,7 @@ mod tests {
             steering: Steering::default(),
             counter: None,
             shared: false,
+            showed: false,
         });
         state.handle_request(
             0,
