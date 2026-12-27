@@ -249,7 +249,6 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::extract::AnyExtract;
     use crate::models::model_selection;
 
     const DEEPSEEK: &str = "deepseek/deepseek-v4.1-flash-1214";
@@ -398,7 +397,10 @@ mod tests {
             let (codex, _) =
                 crate::agents::harnesses(openai, claude, &openrouter, &"In Armada.".into());
             let gate_store = gates::home_gates(&dir).await.unwrap();
-            let (store, logs) = gates::gate_sessions(gate_store, AnyExtract::shared());
+            let (store, logs) = gates::gate_sessions(
+                gate_store,
+                Arc::new(gates::ClaudeExtract::new(Vec::new())),
+            );
             let runtime = Nanocode::builder()
                 .workspace(&dir)
                 .openai(codex)

@@ -261,12 +261,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "hashlink"
-version = "0.11.1"
+name = "hashbrown"
+version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "824e001ac4f3012dd16a264bec811403a67ca9deb6c102fc5049b32c4574b35f"
+checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 dependencies = [
- "hashbrown",
+ "foldhash",
+]
+
+[[package]]
+name = "hashlink"
+version = "0.12.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8fe4badf6aa94b0c8888a01da97c6c5b5757556ca683880f3bc77ff3ca3d2aae"
+dependencies = [
+ "hashbrown 0.17.2",
 ]
 
 [[package]]
@@ -426,9 +435,9 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
 name = "libsqlite3-sys"
-version = "0.36.0"
+version = "0.39.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "95b4103cffefa72eb8428cb6b47d6627161e51c2739fc5e3b734584157bc642a"
+checksum = "14a5f01b87b92705d07b433c06f96cbc764637d81a0bffb5734ce17cf0f9a2b3"
 dependencies = [
  "cc",
  "pkg-config",
@@ -474,7 +483,7 @@ dependencies = [
 [[package]]
 name = "nanocode"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-agent",
  "nanocode-agent-config",
@@ -505,7 +514,7 @@ dependencies = [
 [[package]]
 name = "nanocode-agent"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-agent-config",
  "nanocode-agent-core",
@@ -528,7 +537,7 @@ dependencies = [
 [[package]]
 name = "nanocode-agent-config"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-agent-core",
  "nanocode-durability",
@@ -547,7 +556,7 @@ dependencies = [
 [[package]]
 name = "nanocode-agent-core"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-agent-types",
  "nanocode-hedge",
@@ -563,7 +572,7 @@ dependencies = [
 [[package]]
 name = "nanocode-agent-host"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-agent",
  "nanocode-agent-core",
@@ -587,7 +596,7 @@ dependencies = [
 [[package]]
 name = "nanocode-agent-types"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-tool-contracts",
  "nanocode-types-core",
@@ -598,7 +607,7 @@ dependencies = [
 [[package]]
 name = "nanocode-audio"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-digest",
  "nanocode-sync",
@@ -609,7 +618,7 @@ dependencies = [
 [[package]]
 name = "nanocode-backend-antigravity"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-agent-config",
  "nanocode-agent-core",
@@ -636,7 +645,7 @@ dependencies = [
 [[package]]
 name = "nanocode-backend-antigravity-client"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-bytes",
  "nanocode-digest",
@@ -656,7 +665,7 @@ dependencies = [
 [[package]]
 name = "nanocode-backend-antigravity-tools"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-platform",
  "nanocode-process-contracts",
@@ -667,7 +676,7 @@ dependencies = [
 [[package]]
 name = "nanocode-backend-claude"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "memchr",
  "nanocode-agent-config",
@@ -703,7 +712,7 @@ dependencies = [
 [[package]]
 name = "nanocode-backend-claude-client"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "memchr",
  "nanocode-agent-types",
@@ -730,7 +739,7 @@ dependencies = [
 [[package]]
 name = "nanocode-backend-claude-tools"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-home",
  "nanocode-image",
@@ -746,7 +755,7 @@ dependencies = [
 [[package]]
 name = "nanocode-backend-codex"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-agent-config",
  "nanocode-agent-core",
@@ -779,7 +788,7 @@ dependencies = [
 [[package]]
 name = "nanocode-backend-codex-client"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "memchr",
  "nanocode-agent-types",
@@ -810,7 +819,7 @@ dependencies = [
 [[package]]
 name = "nanocode-backend-pi"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-agent-config",
  "nanocode-agent-core",
@@ -835,7 +844,7 @@ dependencies = [
 [[package]]
 name = "nanocode-backend-pi-tools"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-platform",
  "nanocode-process-contracts",
@@ -845,7 +854,7 @@ dependencies = [
 [[package]]
 name = "nanocode-board"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-board-fold",
  "nanocode-cost-fold",
@@ -862,7 +871,7 @@ dependencies = [
 [[package]]
 name = "nanocode-board-fold"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-durability-core",
  "nanocode-machine",
@@ -874,7 +883,7 @@ dependencies = [
 [[package]]
 name = "nanocode-bytes"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-sys",
 ]
@@ -882,7 +891,7 @@ dependencies = [
 [[package]]
 name = "nanocode-cell-journal"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-sync",
  "serde",
@@ -892,7 +901,7 @@ dependencies = [
 [[package]]
 name = "nanocode-code-mode"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-audio",
  "nanocode-cell-journal",
@@ -914,7 +923,7 @@ dependencies = [
 [[package]]
 name = "nanocode-code-mode-engine"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-cell-journal",
  "nanocode-compression",
@@ -933,7 +942,7 @@ dependencies = [
 [[package]]
 name = "nanocode-compression"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-sys",
 ]
@@ -941,7 +950,7 @@ dependencies = [
 [[package]]
 name = "nanocode-cost-fold"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-agent-types",
  "serde",
@@ -951,7 +960,7 @@ dependencies = [
 [[package]]
 name = "nanocode-credential-pool"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-digest",
  "nanocode-platform",
@@ -961,7 +970,7 @@ dependencies = [
 [[package]]
 name = "nanocode-digest"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-sys",
 ]
@@ -969,7 +978,7 @@ dependencies = [
 [[package]]
 name = "nanocode-dispatch"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-board-fold",
 ]
@@ -977,7 +986,7 @@ dependencies = [
 [[package]]
 name = "nanocode-dispatcher"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-board",
  "nanocode-dispatch",
@@ -987,7 +996,7 @@ dependencies = [
 [[package]]
 name = "nanocode-djs-core"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-djs-libm",
 ]
@@ -995,7 +1004,7 @@ dependencies = [
 [[package]]
 name = "nanocode-djs-embed"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-djs-core",
  "nanocode-djs-prelude",
@@ -1004,12 +1013,12 @@ dependencies = [
 [[package]]
 name = "nanocode-djs-libm"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 
 [[package]]
 name = "nanocode-djs-prelude"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-djs-core",
 ]
@@ -1017,7 +1026,7 @@ dependencies = [
 [[package]]
 name = "nanocode-durability"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-agent-core",
  "nanocode-durability-core",
@@ -1032,7 +1041,7 @@ dependencies = [
 [[package]]
 name = "nanocode-durability-core"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-digest",
  "nanocode-platform",
@@ -1045,7 +1054,7 @@ dependencies = [
 [[package]]
 name = "nanocode-executor"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-io",
  "nanocode-sys",
@@ -1054,7 +1063,7 @@ dependencies = [
 [[package]]
 name = "nanocode-gatelog"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-digest",
  "nanocode-durability-core",
@@ -1068,7 +1077,7 @@ dependencies = [
 [[package]]
 name = "nanocode-gates"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-code-mode",
  "nanocode-durability-core",
@@ -1086,12 +1095,12 @@ dependencies = [
 [[package]]
 name = "nanocode-gif"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 
 [[package]]
 name = "nanocode-google-auth"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "graviola",
  "nanocode-digest",
@@ -1106,7 +1115,7 @@ dependencies = [
 [[package]]
 name = "nanocode-hedge"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-platform",
  "nanocode-sync",
@@ -1116,7 +1125,7 @@ dependencies = [
 [[package]]
 name = "nanocode-home"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-digest",
  "nanocode-platform",
@@ -1128,7 +1137,7 @@ dependencies = [
 [[package]]
 name = "nanocode-http"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-bytes",
  "nanocode-compression",
@@ -1147,7 +1156,7 @@ dependencies = [
 [[package]]
 name = "nanocode-image"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "memchr",
  "nanocode-compression",
@@ -1166,7 +1175,7 @@ dependencies = [
 [[package]]
 name = "nanocode-io"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-sys",
 ]
@@ -1174,7 +1183,7 @@ dependencies = [
 [[package]]
 name = "nanocode-jpeg"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-sys",
 ]
@@ -1182,7 +1191,7 @@ dependencies = [
 [[package]]
 name = "nanocode-machine"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-trace",
 ]
@@ -1190,12 +1199,12 @@ dependencies = [
 [[package]]
 name = "nanocode-macro-support"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 
 [[package]]
 name = "nanocode-mcp"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "memchr",
  "nanocode-digest",
@@ -1210,7 +1219,7 @@ dependencies = [
 [[package]]
 name = "nanocode-mcp-events"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-durability-core",
  "nanocode-http",
@@ -1226,7 +1235,7 @@ dependencies = [
 [[package]]
 name = "nanocode-mcp-http"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-executor",
  "nanocode-http",
@@ -1244,7 +1253,7 @@ dependencies = [
 [[package]]
 name = "nanocode-mcp-tools"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-digest",
  "nanocode-executor",
@@ -1269,12 +1278,12 @@ dependencies = [
 [[package]]
 name = "nanocode-partitions"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 
 [[package]]
 name = "nanocode-platform"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-digest",
  "nanocode-executor",
@@ -1286,7 +1295,7 @@ dependencies = [
 [[package]]
 name = "nanocode-png"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-compression",
 ]
@@ -1294,7 +1303,7 @@ dependencies = [
 [[package]]
 name = "nanocode-process"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-executor",
  "nanocode-home",
@@ -1310,7 +1319,7 @@ dependencies = [
 [[package]]
 name = "nanocode-process-contracts"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-home",
  "serde",
@@ -1320,7 +1329,7 @@ dependencies = [
 [[package]]
 name = "nanocode-psh"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-home",
 ]
@@ -1328,7 +1337,7 @@ dependencies = [
 [[package]]
 name = "nanocode-psh-classify"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-psh-syntax",
 ]
@@ -1336,7 +1345,7 @@ dependencies = [
 [[package]]
 name = "nanocode-psh-embedded"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-process",
  "nanocode-psh-shell",
@@ -1345,7 +1354,7 @@ dependencies = [
 [[package]]
 name = "nanocode-psh-engine"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-psh-regex",
  "nanocode-psh-syntax",
@@ -1354,7 +1363,7 @@ dependencies = [
 [[package]]
 name = "nanocode-psh-os"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-psh-engine",
  "nanocode-sys",
@@ -1364,7 +1373,7 @@ dependencies = [
 [[package]]
 name = "nanocode-psh-pattern"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "memchr",
  "nanocode-sys",
@@ -1373,12 +1382,12 @@ dependencies = [
 [[package]]
 name = "nanocode-psh-regex"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 
 [[package]]
 name = "nanocode-psh-shell"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-psh-classify",
  "nanocode-psh-engine",
@@ -1391,12 +1400,12 @@ dependencies = [
 [[package]]
 name = "nanocode-psh-syntax"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 
 [[package]]
 name = "nanocode-psh-utils"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "memchr",
  "nanocode-compression",
@@ -1412,7 +1421,7 @@ dependencies = [
 [[package]]
 name = "nanocode-schema"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "memchr",
  "nanocode-compression",
@@ -1426,7 +1435,7 @@ dependencies = [
 [[package]]
 name = "nanocode-scope"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-digest",
  "nanocode-durability-core",
@@ -1440,7 +1449,7 @@ dependencies = [
 [[package]]
 name = "nanocode-store-sqlite"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-durability-core",
  "nanocode-gatelog",
@@ -1452,7 +1461,7 @@ dependencies = [
 [[package]]
 name = "nanocode-subagents"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-agent-core",
  "nanocode-board",
@@ -1472,7 +1481,7 @@ dependencies = [
 [[package]]
 name = "nanocode-sync"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-executor",
  "nanocode-io",
@@ -1484,7 +1493,7 @@ dependencies = [
 [[package]]
 name = "nanocode-sys"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-djs-libm",
 ]
@@ -1492,12 +1501,12 @@ dependencies = [
 [[package]]
 name = "nanocode-tempo"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 
 [[package]]
 name = "nanocode-tls"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "graviola",
  "nanocode-io",
@@ -1511,7 +1520,7 @@ dependencies = [
 [[package]]
 name = "nanocode-tool-contracts"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-types-core",
  "serde",
@@ -1521,7 +1530,7 @@ dependencies = [
 [[package]]
 name = "nanocode-tool-host"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-code-mode",
  "nanocode-digest",
@@ -1544,7 +1553,7 @@ dependencies = [
 [[package]]
 name = "nanocode-tool-provider"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-home",
  "nanocode-tool-contracts",
@@ -1554,7 +1563,7 @@ dependencies = [
 [[package]]
 name = "nanocode-tool-runtime"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-code-mode",
  "nanocode-digest",
@@ -1582,7 +1591,7 @@ dependencies = [
 [[package]]
 name = "nanocode-tools"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-tool-contracts",
  "nanocode-tools-macros",
@@ -1593,7 +1602,7 @@ dependencies = [
 [[package]]
 name = "nanocode-tools-macros"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-macro-support",
 ]
@@ -1601,7 +1610,7 @@ dependencies = [
 [[package]]
 name = "nanocode-trace"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-sys",
 ]
@@ -1609,7 +1618,7 @@ dependencies = [
 [[package]]
 name = "nanocode-turnlog"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-compression",
  "nanocode-digest",
@@ -1626,7 +1635,7 @@ dependencies = [
 [[package]]
 name = "nanocode-types"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-platform",
  "nanocode-sync",
@@ -1639,7 +1648,7 @@ dependencies = [
 [[package]]
 name = "nanocode-types-core"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-sys",
  "serde",
@@ -1649,12 +1658,12 @@ dependencies = [
 [[package]]
 name = "nanocode-url"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 
 [[package]]
 name = "nanocode-webp"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-sys",
 ]
@@ -1662,7 +1671,7 @@ dependencies = [
 [[package]]
 name = "nanocode-websocket"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-digest",
  "nanocode-executor",
@@ -1677,7 +1686,7 @@ dependencies = [
 [[package]]
 name = "nanocode-windows-sys"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-sys",
 ]
@@ -1685,7 +1694,7 @@ dependencies = [
 [[package]]
 name = "nanocode-workspace-fs"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 dependencies = [
  "nanocode-bytes",
  "nanocode-digest",
@@ -1699,7 +1708,7 @@ dependencies = [
 [[package]]
 name = "nanocode-zstd"
 version = "1.0.0"
-source = "git+https://github.com/nanocodexyz/nanocode?rev=a6962dbb97247153f2f9ee490d364783ecc4a866#a6962dbb97247153f2f9ee490d364783ecc4a866"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=12afce52f58d0d09c7b4101ef4b0b166e74474b6#12afce52f58d0d09c7b4101ef4b0b166e74474b6"
 
 [[package]]
 name = "once_cell"
@@ -1815,7 +1824,7 @@ version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c51c9ae4df8a7fba42103df5c621fa3c37eccf3a3c650879e90fc48b11cc192c"
 dependencies = [
- "hashbrown",
+ "hashbrown 0.16.1",
  "thiserror",
 ]
 
@@ -2665,9 +2674,9 @@ dependencies = [
 
 [[package]]
 name = "rusqlite"
-version = "0.38.0"
+version = "0.41.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f1c93dd1c9683b438c392c492109cb702b8090b2bfc8fed6f6e4eb4523f17af3"
+checksum = "da9bba6f3506135e120a6586df05be18b48d18896600646a4bec8f993d91a594"
 dependencies = [
  "bitflags",
  "fallible-iterator",

@@ -218,7 +218,6 @@ mod tests {
 
     use crate::agents::{brief, harnesses};
     use crate::context::Requests;
-    use crate::extract::AnyExtract;
     use crate::openrouter::OpenRouter;
     use crate::parts::{TurnEvent, decode_event};
 
@@ -316,7 +315,10 @@ mod tests {
         nanocode::durability::SessionStore,
         gates::GateLogs,
     ) {
-        let (store, logs) = gates::gate_sessions(gate_store, AnyExtract::shared());
+        let (store, logs) = gates::gate_sessions(
+            gate_store,
+            Arc::new(gates::ClaudeExtract::new(Vec::new())),
+        );
         let store = nanocode::session_store(store).unwrap();
         let claude = ClaudeClient::with_api_key("https://example.invalid/v1/messages", "sk-test")
             .with_transport(FakeClaude(AtomicUsize::new(0), Arc::clone(&sent)))
@@ -581,6 +583,93 @@ mod tests {
                 assert!(rt3.open_session(&unstarted_id).await.is_ok());
                 rt3.shutdown().await.unwrap();
 
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        });
+    }
+
+    #[test]
+    fn manual_compaction_forwards_instructions_and_cross_harness_switch_reopens() {
+        let exec = nanocode_executor::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        exec.block_on(async {
+            for is_claude in [true, false] {
+                let name = if is_claude { "claude" } else { "codex" };
+                let dir =
+                    std::env::temp_dir().join(format!("armada-compact-test-{name}-{}", new_id()));
+                std::fs::create_dir_all(&dir).unwrap();
+                let gate_store = gates::home_gates(&dir).await.unwrap();
+                let sent = Sent::default();
+                let (rt, _store, _logs) = test_runtime(
+                    &dir,
+                    Arc::clone(&gate_store),
+                    Requests::default(),
+                    Arc::clone(&sent),
+                )
+                .await;
+                let (agent, _ev) = if is_claude {
+                    rt.spawn()
+                        .backend::<Claude>()
+                        .model(ClaudeModel::Sonnet55)
+                        .build()
+                        .await
+                        .unwrap()
+                } else {
+                    rt.spawn()
+                        .backend::<Codex>()
+                        .model(Model::Luna)
+                        .build()
+                        .await
+                        .unwrap()
+                };
+                let turn = agent
+                    .prompt(PromptRequest::new("hello").request_id(new_id()))
+                    .await
+                    .unwrap();
+                agent.acknowledge().await.unwrap();
+                turn.result().await.unwrap();
+                let before = sent.lock().unwrap().len();
+                agent.compact_with("keep ZEBRA").await.unwrap();
+                agent.flush().await.unwrap();
+                let after = sent.lock().unwrap().clone();
+                let compaction = &after[before..];
+                assert!(!compaction.is_empty(), "{name}: sent compaction request");
+                assert!(
+                    compaction.iter().all(|req| req.contains("keep ZEBRA")),
+                    "{name}: instructions forwarded to every compaction request"
+                );
+
+                // Cross-harness switch works without a custom combined extractor.
+                let next_model: nanocode::ModelSelection = if is_claude {
+                    Model::Luna.into()
+                } else {
+                    ClaudeModel::Sonnet55.into()
+                };
+                let (switched, _sev) = rt
+                    .switch(&agent, next_model, Some(Thinking::Low))
+                    .await
+                    .unwrap();
+                let switched_id = switched.session_id().to_owned();
+                let turn2 = switched
+                    .prompt(PromptRequest::new("after switch").request_id(new_id()))
+                    .await
+                    .unwrap();
+                switched.acknowledge().await.unwrap();
+                turn2.result().await.unwrap();
+                switched.flush().await.unwrap();
+                rt.shutdown().await.unwrap();
+
+                let (rt2, _store2, _logs2) = test_runtime(
+                    &dir,
+                    Arc::clone(&gate_store),
+                    Requests::default(),
+                    Sent::default(),
+                )
+                .await;
+                assert!(rt2.open_session(&switched_id).await.is_ok(), "{name}");
+                rt2.shutdown().await.unwrap();
                 let _ = std::fs::remove_dir_all(&dir);
             }
         });

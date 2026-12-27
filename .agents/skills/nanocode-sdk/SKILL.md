@@ -9,7 +9,7 @@ description: >-
 
 # Nanocode SDK Skill (`nanocodexyz/nanocode`)
 
-Pinned revision: `a6962dbb97247153f2f9ee490d364783ecc4a866` (`https://github.com/nanocodexyz/nanocode`).
+Pinned revision: `12afce52f58d0d09c7b4101ef4b0b166e74474b6` (`https://github.com/nanocodexyz/nanocode`).
 
 ## Look Up the API Before Reading Source
 
@@ -46,11 +46,11 @@ use nanocode::{
 };
 use std::{path::Path, sync::Arc};
 
-// Durable SQLite GateLog store under a directory (creates gates.sqlite)
+// Durable SQLite GateLog store under a directory (creates gates.sqlite).
+// `Nanocode::builder().gate_turns(...)` registers each configured backend's extractor
+// per harness family automatically.
 let (store, logs) = gates::gate_sessions(
     gates::home_gates(Path::new("./.armada-data")).await?,
-    // The default decoder must read every harness the runtime runs, or the others' subagents
-    // fail (nanocode #1614): armadad uses `AnyExtract` (`extract.rs`).
     Arc::new(gates::ClaudeExtract::new(Vec::new())),
 );
 let store = nanocode::session_store(store)?;

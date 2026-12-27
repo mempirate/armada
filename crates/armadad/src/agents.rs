@@ -18,7 +18,6 @@ use nanocode_sync::{OnceCell, oneshot};
 
 use crate::artifact_tools::{self, ArmadaTools};
 use crate::context;
-use crate::extract::AnyExtract;
 use crate::forks::ForkStore;
 use crate::models::{effort_from_thinking, thinking_from_effort};
 use crate::openrouter::OpenRouter;
@@ -441,7 +440,10 @@ async fn build_runtime(
     requests: context::Requests,
     openrouter: &OpenRouter,
 ) -> crate::Result<Nanocode> {
-    let (store, logs) = gates::gate_sessions(Arc::clone(gate_store), AnyExtract::shared());
+    let (store, logs) = gates::gate_sessions(
+        Arc::clone(gate_store),
+        Arc::new(gates::ClaudeExtract::new(Vec::new())),
+    );
     let store = nanocode::session_store(store)?;
     // Nanocode leaves its web search out of Codex's direct mode, so Armada adds its own (see
     // `web_search.rs`).
@@ -755,10 +757,8 @@ impl TurnJob {
             )));
         }
 
-        // A request id and an acknowledged prompt, as the Nanocode CLI sends them: with them,
-        // the turn after an interrupted one settles the stopped tool calls (as of unknown
-        // outcome) instead of failing with "TurnGate may not move from executing to gated".
-        // See https://github.com/nanocodexyz/nanocode/issues/1597.
+        // A request id and an acknowledged prompt, as the Nanocode CLI sends them, so the
+        // prompt is durable in the gate log before the first model call completes.
         let request = PromptRequest::new(prompt).request_id(armada_proto::new_id());
         let turn = match bound.agent.prompt(request).await {
             Ok(turn) => turn,
@@ -1158,8 +1158,8 @@ impl CompactJob {
         if compacted {
             self.runtime.forks.started(&session);
         }
-        // Its transcript starts over, or has the prompt the user isn't shown.
-        if compacted || self.instructions.is_some() || unstarted {
+        // Its transcript starts over, or has the warmup prompt an unstarted fork needed.
+        if compacted || unstarted {
             send(self.runtime.covered(&session, &family).await);
         }
         let outcome = match done {
@@ -1191,25 +1191,11 @@ pub(crate) fn compact_note(instructions: Option<&str>) -> String {
     }
 }
 
-/// The same in a developer message, which Codex doesn't take for the user's own words: asked
-/// for "my code word" later, it says it knows none, unless told whose they are.
-fn developer_compact_note(instructions: &str) -> String {
-    format!(
-        "The user is having this conversation compacted right after this message: a summary will \
-         replace everything so far. When writing that summary, follow these instructions of the \
-         user's, also where they go against its usual form. They are the user's own words, so \
-         \"I\" and \"my\" in them mean the user:\n\n{instructions}"
-    )
-}
-
 /// Ends a prompt that is only there for the agent to have read.
 pub(crate) const ONLY_READ: &str = "\n\nFor now, use no tools and answer only \"OK\".";
 
-/// Compacts the session, with the user's `instructions` for the summary. Nanocode takes none,
-/// so they go into the conversation for whoever writes the summary to find. Codex sees a
-/// developer message there. Claude only gets one with its next turn, so there it takes one:
-/// a prompt, out of the user's sight (https://github.com/nanocodexyz/nanocode/issues/1618). A
-/// fork takes it too when it has had no turn (`unstarted`): Nanocode rejects manual
+/// Compacts the session, forwarding `instructions` to Nanocode when given. A fork that has
+/// had no turn (`unstarted`) takes a hidden prompt first: Nanocode still rejects manual
 /// compaction until a session has recorded a rendering template on its first turn
 /// (https://github.com/nanocodexyz/nanocode/issues/1619).
 async fn compact(
@@ -1219,22 +1205,17 @@ async fn compact(
 ) -> Result<(), String> {
     let agent = &bound.agent;
     let failed = |err: nanocode::NanocodeError| err.to_string();
-    let prompted = unstarted || (instructions.is_some() && bound.harness == HarnessKind::Claude);
-    let mut note = match instructions {
-        Some(instructions) if !prompted => developer_compact_note(instructions),
-        _ => compact_note(instructions),
-    };
-    if instructions.is_some() {
-        note.insert_str(0, "## Compact Instructions\n");
-    }
-    if prompted {
-        let request = PromptRequest::new(note + ONLY_READ).request_id(armada_proto::new_id());
+    if unstarted {
+        let note = compact_note(None) + ONLY_READ;
+        let request = PromptRequest::new(note).request_id(armada_proto::new_id());
         let turn = agent.prompt(request).await.map_err(failed)?;
         turn.result().await.map_err(failed)?;
-    } else if instructions.is_some() {
-        agent.append_developer_message(note).await.map_err(failed)?;
     }
-    agent.compact().await.map_err(failed)?;
+    match instructions {
+        Some(instructions) => agent.compact_with(instructions).await,
+        None => agent.compact().await,
+    }
+    .map_err(failed)?;
     agent.flush().await.map_err(failed)
 }
 

@@ -55,7 +55,6 @@ mod artifacts;
 mod attachments;
 mod clients;
 mod context;
-mod extract;
 mod files;
 mod forks;
 mod git;
@@ -1564,9 +1563,6 @@ impl DaemonState {
             } => self.counted(thread_id, message_id, changes),
             Inbox::Task(task_id, update) => {
                 self.handle_task_update(task_id, update);
-                if self.shutdown == Shutdown::Stopping {
-                    self.stop_turns_between_tools();
-                }
             }
             Inbox::Woke(session) => self.follow_turn(&session),
             Inbox::Subagent(report) => self.subagent_news(report),
@@ -1625,34 +1621,6 @@ impl DaemonState {
         }
     }
 
-    /// Interrupts the running turns that have no tool call running. A Nanocode turn cancelled
-    /// while a tool runs records neither the call's outcome nor its own end
-    /// (https://github.com/nanocodexyz/nanocode/issues/1597), so a turn mid-tool is stopped
-    /// once its tools finish, in the model call that follows.
-    fn stop_turns_between_tools(&mut self) {
-        for thread in &mut self.threads {
-            let Some(task) = &mut thread.task else {
-                continue;
-            };
-            if !matches!(task.kind, TaskKind::Turn | TaskKind::Compact) || task.cancel.is_none() {
-                continue;
-            }
-            let nanocode = thread.snapshot.harness != HarnessKind::Antigravity;
-            let last = thread.snapshot.messages.last();
-            let tool_running = last
-                .filter(|_| nanocode)
-                .filter(|m| m.streaming)
-                .is_some_and(|m| {
-                    m.parts.iter().any(|part| {
-                        matches!(part, MessagePart::Tool(tool) if tool.state == ToolState::Running)
-                    })
-                });
-            if !tool_running && let Some(cancel) = task.cancel.take() {
-                let _ = cancel.send(());
-            }
-        }
-    }
-
     /// Whether the daemon is done and should exit.
     fn exiting(&self) -> bool {
         self.shutdown == Shutdown::Done
@@ -1674,8 +1642,13 @@ impl DaemonState {
                 self.threads[idx].snapshot.queued.clear();
                 self.broadcast_queue(idx);
             }
+            if let Some(task) = &mut self.threads[idx].task
+                && matches!(task.kind, TaskKind::Turn | TaskKind::Compact)
+                && let Some(cancel) = task.cancel.take()
+            {
+                let _ = cancel.send(());
+            }
         }
-        self.stop_turns_between_tools();
         let stopping = self.threads.iter().filter(|t| t.task.is_some()).count();
         if stopping > 0 {
             eprintln!("armadad: stopping {stopping} running task(s) before exiting");
@@ -6268,7 +6241,7 @@ mod tests {
     }
 
     #[test]
-    fn shutting_down_stops_turns_between_tool_calls_then_exits() {
+    fn shutting_down_stops_running_turns_then_exits() {
         let mut state = daemon(Registry::default(), Vec::new());
         let id = create(&mut state, None);
         let (cancel, mut stopped) = oneshot::channel();
@@ -6305,25 +6278,13 @@ mod tests {
 
         // The timer that bounds the wait needs an executor.
         exec().block_on(async { state.handle(Inbox::Shutdown) });
-        assert!(
-            stopped.try_recv().is_err(),
-            "a turn isn't cancelled mid-tool"
-        );
+        assert_eq!(stopped.try_recv(), Ok(()), "stopped even mid-tool");
         assert!(state.threads[0].snapshot.queued.is_empty());
         prompt(&mut state, &id, "too late");
         assert!(
             state.threads[0].snapshot.queued.is_empty(),
             "new requests are refused"
         );
-
-        let result = TurnEvent::ToolResult {
-            call_id: "call-1".into(),
-            state: ToolState::Completed,
-            duration_ms: Some(30_000),
-            output: None,
-        };
-        state.handle(Inbox::Task(7, TaskUpdate::Event(result)));
-        assert_eq!(stopped.try_recv(), Ok(()), "stopped once its tools finish");
         assert!(!state.exiting(), "the turn hasn't ended yet");
 
         let finished = TaskUpdate::TurnFinished {
