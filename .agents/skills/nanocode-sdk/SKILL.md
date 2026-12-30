@@ -9,7 +9,7 @@ description: >-
 
 # Nanocode SDK Skill (`nanocodexyz/nanocode`)
 
-Pinned revision: `12afce52f58d0d09c7b4101ef4b0b166e74474b6` (`https://github.com/nanocodexyz/nanocode`).
+Pinned revision: `a84e231c27f94a66a0767d4ff950bd230e429864` (`https://github.com/nanocodexyz/nanocode`).
 
 ## Look Up the API Before Reading Source
 

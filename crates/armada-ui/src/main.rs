@@ -3199,19 +3199,21 @@ fn message_card(
                 bubble = bubble.help(at);
             }
             // Its images sit over the bubble; a prompt of images alone has no bubble.
-            let bubble = (!msg.content.is_empty()).then(|| bubble.shrink().min_w(0.0));
+            let bubble =
+                (!msg.content.is_empty()).then(|| bubble.key("msg-bubble").shrink().min_w(0.0));
             col()
                 .w_full()
                 .pl(48.0)
                 .gap(6.0)
                 .items_end()
-                .children(message_images(msg, pictures, k))
+                .children(message_images(msg, pictures, k).map(|el| el.key("msg-images")))
                 .children(bubble)
         }
         MessageRole::Assistant => {
             let harness = msg.harness.unwrap_or(HarnessKind::Claude);
             let header = header.then(|| {
                 row()
+                    .key("msg-header")
                     .gap(8.0)
                     .center_y()
                     .child(harness_avatar(harness, provider, 16.0, k))
@@ -3226,7 +3228,9 @@ fn message_card(
                 .px(REPLY_PAD_X)
                 .gap(8.0)
                 .children(header)
-                .child(transcript::assistant_body(msg, open, model, view, reply, k))
+                .child(
+                    transcript::assistant_body(msg, open, model, view, reply, k).key("msg-body"),
+                )
         }
         MessageRole::System => Callout::new()
             .variant(CalloutVariant::Neutral)
@@ -3302,40 +3306,51 @@ fn inspector_view(s: &AppState, k: &Kit) -> El {
         })
         .child(
             text("Workspace Inspector")
+                .key("inspector-title")
                 .font(k.ty.ui_medium)
                 .color(c.text_base),
         )
         .child(details);
     if let Some(usage) = usage_section(s, k) {
-        panel = panel.child(Divider::horizontal().build(k)).child(usage);
+        panel = panel
+            .child(Divider::horizontal().build(k).key("inspector-usage-divider"))
+            .child(usage);
     }
-    panel = panel.child(Divider::horizontal().build(k)).child(
-        row()
-            .w_full()
-            .justify_between()
-            .center_y()
-            .child(
-                text("Discovered Skills")
-                    .font(k.ty.ui_medium)
-                    .color(c.text_base),
-            )
-            .child(
-                Badge::new(skills.len().to_string())
-                    .variant(BadgeVariant::Subtle)
-                    .mono()
-                    .build(k),
-            ),
-    );
+    panel = panel
+        .child(
+            Divider::horizontal()
+                .build(k)
+                .key("inspector-skills-divider"),
+        )
+        .child(
+            row()
+                .key("inspector-skills-header")
+                .w_full()
+                .justify_between()
+                .center_y()
+                .child(
+                    text("Discovered Skills")
+                        .font(k.ty.ui_medium)
+                        .color(c.text_base),
+                )
+                .child(
+                    Badge::new(skills.len().to_string())
+                        .variant(BadgeVariant::Subtle)
+                        .mono()
+                        .build(k),
+                ),
+        );
 
     if skills.is_empty() {
         panel = panel.child(
             Callout::new()
                 .variant(CalloutVariant::Neutral)
                 .description("No SKILL.md files discovered yet.")
-                .build(k),
+                .build(k)
+                .key("inspector-skills-empty"),
         );
     } else {
-        let mut list = col().w_full().gap(4.0);
+        let mut list = col().key("inspector-skills-list").w_full().gap(4.0);
         for skill in skills {
             let scope_badge = Badge::new(skill.scope.clone())
                 .variant(BadgeVariant::Subtle)
@@ -6929,7 +6944,7 @@ mod tests {
         let has_underline = |rt: &Runtime<AppState>, rect: [f32; 4], color: rune::Color| {
             let want = color.premul_srgb(1.0);
             rt.instances.iter().any(|i| {
-                i.params[1] == rune::render::KIND_RECT
+                i.kind() == Some(rune::render::Kind::Rect)
                     && i.rect[3] >= 0.5
                     && i.rect[3] <= 4.5
                     && i.rect[2] > 10.0
@@ -6945,7 +6960,7 @@ mod tests {
             rt.instances
                 .iter()
                 .filter(|i| {
-                    i.params[1] == rune::render::KIND_GLYPH
+                    i.kind() == Some(rune::render::Kind::Glyph)
                         && i.rect[0] + i.rect[2] * 0.5 >= rect[0] - 4.0
                         && i.rect[0] + i.rect[2] * 0.5 <= rect[0] + rect[2] + 4.0
                         && i.rect[1] + i.rect[3] * 0.5 >= rect[1] - 4.0

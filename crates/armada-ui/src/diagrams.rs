@@ -68,6 +68,16 @@ impl DiagramRoom {
     }
 }
 
+/// Parse-time Markdown dialect shared by transcripts, document previews, and artifact selection
+/// mapping so GitHub callout alerts, `<br>` line breaks, and footnotes render and anchor
+/// identically everywhere.
+pub(crate) fn markdown_dialect() -> rune_kit::markdown::Dialect {
+    rune_kit::markdown::Dialect::new()
+        .alerts(true)
+        .html_breaks(true)
+        .footnotes(true)
+}
+
 /// `k`'s Markdown style with Armada's link styling and diagrams laid out for `room`'s full width,
 /// shrunk as far as it takes to fit, never cropped.
 pub(crate) fn markdown_style(k: &Kit, room: DiagramRoom) -> MarkdownStyle {

@@ -8,7 +8,7 @@ description: >-
 
 # Rune UI Skill (`anomalyco/rune`)
 
-Pinned revision: `0d3b016b85bc78ebecd6634d0bed019a9b364b83` (`https://github.com/anomalyco/rune`).
+Pinned revision: `347052ecd4466d5331358e427f3d615321d97fb1` (`https://github.com/anomalyco/rune`).
 Requires Rust/Cargo >= 1.99 (`default-features = false` workspace inheritance); see `rust-toolchain.toml`.
 Rune requires **zero `[patch.crates-io]` entries**; keep the exact same git URL and `rev` on every Rune dependency (`rune`, `rune-kit`, etc.).
 

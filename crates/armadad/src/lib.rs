@@ -3179,17 +3179,17 @@ impl DaemonState {
             nanocode_executor::spawn(close_agent(source.agent));
         }
         let mut agent = None;
-        let left = match fork {
-            Forked::Nanocode(bound) => {
+        let (left, covered) = match fork {
+            Forked::Nanocode { bound, covered } => {
                 let session = bound.agent.session_id().to_owned();
                 let left = thread.sessions.pop();
                 thread.dropped.extend(left.clone());
                 thread.sessions.push(session.clone());
                 thread.snapshot.nanocode_session_id = Some(session);
                 agent = Some(*bound);
-                left
+                (left, covered)
             }
-            Forked::Antigravity(session) => thread.antigravity.replace(session),
+            Forked::Antigravity(session) => (thread.antigravity.replace(session), 0),
         };
         thread.snapshot.context_tokens = None;
         thread.context.changed();
@@ -3199,7 +3199,7 @@ impl DaemonState {
         }
         thread.snapshot.status = ThreadStatus::Idle;
         self.keep_agent(idx, agent);
-        self.keep_messages(idx, 0);
+        self.keep_messages(idx, covered);
         self.save_thread(idx);
         self.forget_sessions(&left);
         self.broadcast_thread(idx);
@@ -3334,10 +3334,10 @@ impl DaemonState {
                 (derived.unwrap_or_default(), TitleKind::Generated)
             }
         };
-        let (bound, antigravity) = match fork {
-            Some(Forked::Nanocode(bound)) => (Some(*bound), None),
-            Some(Forked::Antigravity(session)) => (None, Some(session)),
-            None => (None, None),
+        let (bound, antigravity, covered) = match fork {
+            Some(Forked::Nanocode { bound, covered }) => (Some(*bound), None, covered),
+            Some(Forked::Antigravity(session)) => (None, Some(session), 0),
+            None => (None, None, 0),
         };
         let session = bound.as_ref().map(|b| b.agent.session_id().to_owned());
         let snapshot = ThreadSnapshot {
@@ -3365,8 +3365,9 @@ impl DaemonState {
         record.turns = turns;
         self.threads.insert(0, record);
         self.keep_agent(0, bound);
-        // Its transcript won't have them.
-        self.keep_messages(0, 0);
+        // Keep what the thread shows before the fork, skipping any history Nanocode seeded
+        // into the fork's transcript.
+        self.keep_messages(0, covered);
         self.broadcast_thread(0);
         self.save_thread(0);
         self.mirror_title(0);
@@ -7707,7 +7708,7 @@ mod tests {
                 state.usage.get(&("codex", ModelProvider::OpenRouter)),
                 Some(&capped)
             );
-            assert!(state.usage.get(&("codex", ModelProvider::Native)).is_none());
+            assert!(!state.usage.contains_key(&("codex", ModelProvider::Native)));
             assert!(matches!(
                 state.snapshot_event(),
                 ServerEvent::StateSnapshot { usage, .. } if usage == vec![capped.clone()]

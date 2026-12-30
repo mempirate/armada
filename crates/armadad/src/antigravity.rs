@@ -1372,7 +1372,7 @@ mod tests {
             }));
             match forked.into_inner().unwrap() {
                 Ok(Forked::Antigravity(session)) => Ok(session),
-                Ok(Forked::Nanocode(_)) => panic!("not Antigravity's"),
+                Ok(Forked::Nanocode { .. }) => panic!("not Antigravity's"),
                 Err(err) => Err(err),
             }
         };

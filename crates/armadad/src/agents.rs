@@ -478,7 +478,12 @@ pub(crate) enum Point {
 
 /// A session that was just forked.
 pub(crate) enum Forked {
-    Nanocode(Box<BoundAgent>),
+    Nanocode {
+        bound: Box<BoundAgent>,
+        /// How many transcript items the forked session already holds (Claude persists
+        /// inherited history on fork; Codex writes nothing until its first turn).
+        covered: usize,
+    },
     /// Its id in Antigravity.
     Antigravity(String),
 }
@@ -549,7 +554,7 @@ impl TaskUpdate {
             Self::ForkFinished { source, fork } => source
                 .iter()
                 .chain(match fork {
-                    Ok(Forked::Nanocode(fork)) => Some(fork),
+                    Ok(Forked::Nanocode { bound, .. }) => Some(bound),
                     // The registry keeps apart whose sessions Antigravity's are.
                     Ok(Forked::Antigravity(_)) | Err(_) => None,
                 })
@@ -580,7 +585,7 @@ impl TaskUpdate {
         let agents = match self {
             Self::TurnFinished { bound, .. } | Self::CompactFinished { bound, .. } => vec![bound],
             Self::ForkFinished { source, fork } => match fork {
-                Ok(Forked::Nanocode(fork)) => vec![source, Some(fork)],
+                Ok(Forked::Nanocode { bound, .. }) => vec![source, Some(bound)],
                 Ok(Forked::Antigravity(_)) | Err(_) => vec![source],
             },
             Self::Event(_)
@@ -1073,20 +1078,31 @@ impl ForkJob {
         };
         let fork = match source.agent.fork(self.point).await {
             Ok((fork, events)) => {
+                // Keep a checkpoint until the first turn finishes: Codex doesn't persist
+                // unstarted forks yet, and both harnesses still rely on `unstarted_since`
+                // so manual compaction runs a warmup turn first (#1619).
                 if let Err(err) = self.runtime.forks.save_checkpoint(&fork).await {
                     send(TaskUpdate::Notice(format!(
                         "Could not save the fork before its first turn, so it won't survive a \
                          restart until you prompt it: {err}"
                     )));
                 }
-                Ok((fork, events))
+                let catalog = SessionCatalog::new(Arc::clone(&self.runtime.gates));
+                let covered = catalog
+                    .transcript(fork.session_id(), &fork.harness_family())
+                    .await
+                    .map(|items| items.len())
+                    .unwrap_or(0);
+                Ok((fork, events, covered))
             }
             Err(err) => Err(err.to_string()),
         };
         let (harness, model, effort) = (source.harness, source.model.clone(), source.effort);
         let fork = fork
-            .map(|fork| BoundAgent::new(harness, model, effort, fork))
-            .map(|fork| Forked::Nanocode(Box::new(fork)))
+            .map(|(fork, events, covered)| Forked::Nanocode {
+                bound: Box::new(BoundAgent::new(harness, model, effort, (fork, events))),
+                covered,
+            })
             .map_err(|err| format!("Could not fork the Nanocode session: {err}"));
         finish(Some(source), fork);
     }

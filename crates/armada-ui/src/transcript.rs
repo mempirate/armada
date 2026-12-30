@@ -543,6 +543,7 @@ pub(crate) fn answer(
     let style = diagrams::markdown_style(k, reply.room);
     let look = link_look(k);
     let mut md = Markdown::new(src)
+        .dialect(diagrams::markdown_dialect())
         .style(style.clone())
         .on_link_tx(open_link)
         .link_style(move |_| Some(look.clone()))
@@ -581,6 +582,7 @@ fn muted_markdown(
         .link(k.c.text_base)
         .link_underline(accent.underline);
     let md = Markdown::new(src)
+        .dialect(diagrams::markdown_dialect())
         .style(style)
         .link_style(move |_| Some(look.clone()))
         .on_link_tx(open_link);

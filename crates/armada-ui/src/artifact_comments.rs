@@ -1,6 +1,7 @@
 //! Notion-style inline commenting for Armada Markdown artifacts: O(1) block-path selection
-//! mapping via `rune_kit::markdown::Rendered::source_ranges`, floating `Comment` pill, document
-//! highlights, responsive margin rail / drawer, and batched (`Comment`) vs immediate (`Send now`).
+//! mapping via `rune_kit::markdown::Rendered::text_at` + `source_ranges`, floating `Comment`
+//! pill, document highlights, responsive margin rail / drawer, and batched (`Comment`) vs
+//! immediate (`Send now`).
 #![forbid(unsafe_code)]
 
 use std::collections::hash_map::DefaultHasher;
@@ -11,7 +12,7 @@ use armada_proto::{ArtifactSnapshot, CommentAnchor, CommentAuthor, CommentThread
 use rune::{
     Cx, El, Key, KeyEvent, ScrollSpec, TextEdit, TextSelection, Tx, col, el, icon, row, spacer, text,
 };
-use rune_kit::markdown::{Block, Case, Highlight, Rendered, parse_cached};
+use rune_kit::markdown::{Case, Highlight, Rendered};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit,
     TextArea,
@@ -27,6 +28,12 @@ pub(crate) const RAIL_MIN_WIDTH: f32 = 720.0;
 pub(crate) const RAIL_WIDTH: f32 = 276.0;
 /// Context characters kept on either side of a quoted selection for resilient re-anchoring.
 const CONTEXT_CHARS: usize = 32;
+
+/// Prefix of the memoized root element key (`doc-artifact-{id}`) on the artifact's `Markdown`
+/// view so `Rendered::text_at` resolves live selection paths against the exact Markdown root.
+pub(crate) const MD_ROOT_KEY_PREFIX: &str = "doc-artifact-";
+/// Prefix on clickable comment-anchor highlight keys (`comment-anchor-{comment_id}`).
+pub(crate) const HIGHLIGHT_KEY_PREFIX: &str = "comment-anchor-";
 
 /// Key of the active new-comment textarea for programmatic focus.
 pub(crate) const NEW_COMMENT_INPUT_KEY: &str = "artifact-new-comment-input";
@@ -79,189 +86,94 @@ impl CommentComposer {
     }
 }
 
-/// Structural path token inside `rune_kit::Markdown`'s element tree (`b{n}`, `i{n}`, `th`, `r{n}`, `c{n}`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PathStep {
-    Block(usize),
-    Item(usize),
-    TableHead,
-    TableRow(usize),
-    TableCell(usize),
-}
-
-fn parse_path_steps(path: &str) -> Vec<PathStep> {
-    let mut steps = Vec::new();
+/// Finds the path prefix of the rendered `Markdown` root inside `path` for `Rendered::text_at`.
+/// Returns `(root, is_explicit_root)`: prefers the live `doc-artifact-{id}` memo root segment
+/// ([`MD_ROOT_KEY_PREFIX`]) and falls back to the parent of the first top-level block segment
+/// (`vblocks`, `g{n}`, or `b{n}`) for synthetic test paths such as `"doc/b1"`.
+fn markdown_root_for_path(path: &str) -> Option<(&str, bool)> {
+    let mut offset = 0usize;
     for seg in path.split('/') {
-        if let Some(n) = seg.strip_prefix('b').and_then(|s| s.parse::<usize>().ok()) {
-            steps.push(PathStep::Block(n));
-        } else if let Some(n) = seg.strip_prefix('i').and_then(|s| s.parse::<usize>().ok()) {
-            steps.push(PathStep::Item(n));
-        } else if seg == "th" {
-            steps.push(PathStep::TableHead);
-        } else if let Some(n) = seg.strip_prefix('r').and_then(|s| s.parse::<usize>().ok()) {
-            steps.push(PathStep::TableRow(n));
-        } else if let Some(n) = seg.strip_prefix('c').and_then(|s| s.parse::<usize>().ok()) {
-            steps.push(PathStep::TableCell(n));
+        if seg.starts_with(MD_ROOT_KEY_PREFIX) {
+            return Some((&path[..offset + seg.len()], true));
         }
+        offset += seg.len() + 1;
     }
-    steps
+
+    let mut offset = 0usize;
+    for seg in path.split('/') {
+        let is_top = seg == "vblocks"
+            || is_prefixed_digits(seg, 'b')
+            || is_prefixed_digits(seg, 'g');
+        if is_top {
+            return Some((offset.checked_sub(1).map_or("", |end| &path[..end]), false));
+        }
+        offset += seg.len() + 1;
+    }
+    None
 }
 
-/// Indexes every block in `Rendered::new(src)` by its Markdown element key path so
-/// `SelectedText::path()` maps directly to the exact `Rendered` block index in O(1) — even when
-/// identical lines appear multiple times (e.g. choosing the 4th `"Add tests"`).
-fn index_rendered_blocks(blocks: &[Block], rendered_texts: &[&str]) -> Vec<(Vec<PathStep>, usize)> {
-    fn walk(
-        blocks: &[Block],
-        prefix: &mut Vec<PathStep>,
-        next_idx: &mut usize,
-        rendered_texts: &[&str],
-        out: &mut Vec<(Vec<PathStep>, usize)>,
-    ) {
-        for (bi, block) in blocks.iter().enumerate() {
-            prefix.push(PathStep::Block(bi));
-            match block {
-                Block::Para(inl) | Block::Heading(_, inl) => {
-                    if !inl.text.is_empty() && *next_idx < rendered_texts.len() {
-                        out.push((prefix.clone(), *next_idx));
-                        *next_idx += 1;
-                    }
-                }
-                Block::Image { alt, .. } => {
-                    if !alt.is_empty() && *next_idx < rendered_texts.len() {
-                        out.push((prefix.clone(), *next_idx));
-                        *next_idx += 1;
-                    }
-                }
-                Block::Code(code) | Block::Diff(code) => {
-                    if !code.is_empty()
-                        && rendered_texts.get(*next_idx) == Some(&code.as_str())
-                    {
-                        out.push((prefix.clone(), *next_idx));
-                        *next_idx += 1;
-                    }
-                }
-                Block::Mermaid(code) => {
-                    if !code.is_empty()
-                        && rendered_texts.get(*next_idx) == Some(&code.as_str())
-                    {
-                        out.push((prefix.clone(), *next_idx));
-                        *next_idx += 1;
-                    }
-                }
-                Block::List { items, .. } => {
-                    for (ii, item_blocks) in items.iter().enumerate() {
-                        prefix.push(PathStep::Item(ii));
-                        walk(item_blocks, prefix, next_idx, rendered_texts, out);
-                        prefix.pop();
-                    }
-                }
-                Block::Quote(inner) => {
-                    walk(inner, prefix, next_idx, rendered_texts, out);
-                }
-                Block::Table(table) => {
-                    prefix.push(PathStep::TableHead);
-                    for (ci, cell) in table.head.iter().enumerate() {
-                        if !cell.text.is_empty() && *next_idx < rendered_texts.len() {
-                            prefix.push(PathStep::TableCell(ci));
-                            out.push((prefix.clone(), *next_idx));
-                            *next_idx += 1;
-                            prefix.pop();
-                        }
-                    }
-                    prefix.pop();
-                    for (ri, r) in table.rows.iter().enumerate() {
-                        prefix.push(PathStep::TableRow(ri));
-                        for (ci, cell) in r.iter().enumerate() {
-                            if !cell.text.is_empty() && *next_idx < rendered_texts.len() {
-                                prefix.push(PathStep::TableCell(ci));
-                                out.push((prefix.clone(), *next_idx));
-                                *next_idx += 1;
-                                prefix.pop();
-                            }
-                        }
-                        prefix.pop();
-                    }
-                }
-                Block::Rule => {}
-            }
-            prefix.pop();
-        }
-    }
-
-    let mut out = Vec::with_capacity(rendered_texts.len());
-    let mut prefix = Vec::new();
-    let mut next_idx = 0usize;
-    walk(blocks, &mut prefix, &mut next_idx, rendered_texts, &mut out);
-    out
-}
-
-/// Maps a selected byte range inside a `SelectedText` to a valid byte range inside `vis` (the
-/// corresponding `Rendered` block's visible text, which omits `CodePad` padding spaces).
-fn visible_range_for_piece(vis: &str, piece_range: Range<usize>, piece_text: &str) -> Option<Range<usize>> {
-    if vis.get(piece_range.clone()) == Some(piece_text) {
-        return Some(piece_range);
-    }
-    let trimmed = piece_text.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let anchor = piece_range.start.min(vis.len());
-    vis.match_indices(trimmed)
-        .min_by_key(|&(pos, _)| pos.abs_diff(anchor))
-        .map(|(pos, _)| pos..(pos + trimmed.len()))
+fn is_prefixed_digits(seg: &str, prefix: char) -> bool {
+    seg.strip_prefix(prefix)
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Maps a Rune [`TextSelection`] inside rendered Markdown back to source UTF-8 byte segments in
-/// `src` using `Rendered::source_ranges` and the selection's structural element paths.
+/// `src` using [`Rendered::text_at`] and [`Rendered::source_ranges`].
 ///
-/// Runs in O(selected_pieces) without scanning the whole document per piece, and accurately
-/// disambiguates repeated lines (e.g. selecting the 4th `"Add tests"`).
+/// Handles inline-code padding, BiDi isolate marks, tab expansion, chunked/windowed blocks,
+/// diff lines, GitHub alerts, `<br>` breaks, and footnotes, and accurately disambiguates repeated
+/// lines (e.g. selecting the 4th `"Add tests"`).
 pub(crate) fn map_selection_to_anchor(src: &str, sel: &TextSelection) -> Option<CommentAnchor> {
     let display_quote = sel.text.trim().to_owned();
     if display_quote.is_empty() {
         return None;
     }
-    let rendered = Rendered::new(src);
-    let rendered_texts: Vec<&str> = rendered.texts().collect();
-    let parsed = parse_cached(src);
-    let indexed = index_rendered_blocks(&parsed, &rendered_texts);
-
+    let rendered = Rendered::new_with(src, crate::diagrams::markdown_dialect());
     let mut segments: Vec<SourceSegment> = Vec::new();
     let mut fallback_block_cursor = 0usize;
+    let rendered_texts: Vec<&str> = rendered.texts().collect();
 
     for piece in &sel.texts {
         let q = piece.text.trim();
         if q.is_empty() {
             continue;
         }
-        let steps = parse_path_steps(piece.path());
-        let matched_block = if !steps.is_empty() {
-            indexed
-                .iter()
-                .find(|(key, _)| *key == steps)
-                .or_else(|| {
-                    // Some leaf texts sit under extra wrapper segments; accept longest suffix match.
-                    indexed
-                        .iter()
-                        .find(|(key, _)| !key.is_empty() && steps.ends_with(key))
-                })
-                .map(|&(_, idx)| idx)
-        } else {
-            None
-        };
+        if let Some((root, explicit_root)) = markdown_root_for_path(piece.path()) {
+            if let Some((bi, vis_range)) = rendered.text_at(root, piece) {
+                fallback_block_cursor = fallback_block_cursor.max(bi);
+                for r in rendered.source_ranges(src, bi, vis_range) {
+                    if let Some(slice) = src.get(r.clone())
+                        && !slice.is_empty()
+                    {
+                        segments.push(SourceSegment {
+                            range: r,
+                            text: slice.to_owned(),
+                        });
+                    }
+                }
+                continue;
+            }
+            if explicit_root {
+                // Synthetic chrome inside the rendered Markdown (such as an alert's "Note" title
+                // or a table truncation label) is intentionally unmapped and must not fall back
+                // to matching unrelated prose elsewhere in the document.
+                continue;
+            }
+        }
 
-        let block_idx = matched_block.or_else(|| {
-            // Synthetic test paths without `b{n}` keys fall back to scanning rendered blocks in order.
-            (fallback_block_cursor..rendered_texts.len())
-                .find(|&bi| rendered_texts[bi].contains(q))
-                .or_else(|| (0..rendered_texts.len()).find(|&bi| rendered_texts[bi].contains(q)))
-        });
-
+        // Fallback for synthetic paths without Markdown block keys.
+        let block_idx = (fallback_block_cursor..rendered_texts.len())
+            .find(|&bi| rendered_texts[bi].contains(q))
+            .or_else(|| (0..rendered_texts.len()).find(|&bi| rendered_texts[bi].contains(q)));
         if let Some(bi) = block_idx {
             fallback_block_cursor = fallback_block_cursor.max(bi);
-            if let Some(vis_range) = visible_range_for_piece(rendered_texts[bi], piece.range(), piece.text()) {
-                for r in rendered.source_ranges(src, bi, vis_range) {
+            let vis = rendered_texts[bi];
+            let anchor = piece.range().start.min(vis.len());
+            if let Some((pos, _)) = vis
+                .match_indices(q)
+                .min_by_key(|&(pos, _)| pos.abs_diff(anchor))
+            {
+                for r in rendered.source_ranges(src, bi, pos..(pos + q.len())) {
                     if let Some(slice) = src.get(r.clone())
                         && !slice.is_empty()
                     {
@@ -335,9 +247,10 @@ fn suffix_chars(s: &str, max_chars: usize) -> String {
     chars[start..].iter().collect()
 }
 
-/// Key of a comment thread's highlight inside `Markdown::highlights`, for `scroll_into_view`.
+/// Key of a comment thread's highlight inside `Markdown::highlights`, for `scroll_into_view`
+/// and `Markdown::on_highlight`.
 pub(crate) fn highlight_key(comment_id: &str) -> String {
-    format!("comment-anchor-{comment_id}")
+    format!("{HIGHLIGHT_KEY_PREFIX}{comment_id}")
 }
 
 /// Exact memo signature for the highlights drawn over the Markdown body: hashes open quoted
@@ -415,7 +328,7 @@ pub(crate) fn highlights_for_comments(
                 .bg(draft_bg)
                 .ring(draft_ring, 1.0)
                 .radius(3.0)
-                .key("comment-anchor-draft");
+                .key("comment-draft-anchor");
             out.push((ranges, hl));
         }
     }
@@ -1071,5 +984,34 @@ Follow-up note after the integral.
         assert_eq!(segments.len(), 1);
         let expected = md.find("Follow-up note").unwrap();
         assert_eq!(segments[0].range, expected..(expected + 14));
+    }
+
+    #[test]
+    fn maps_selections_inside_alerts_html_breaks_and_footnotes() {
+        let md = "\
+> [!NOTE]
+> Keep **keys** rotated.<br>Audit weekly[^1].
+
+[^1]: Rotation cadence is quarterly.
+";
+        let alert_body = "Keep keys rotated.\nAudit weekly¹.";
+        let sel = selection(&[
+            (
+                "shell/doc-pane/doc-artifact-demo/b0/alert-title",
+                "Note",
+                0..4,
+            ),
+            (
+                "shell/doc-pane/doc-artifact-demo/b0/#1/b0",
+                alert_body,
+                5..17,
+            ),
+        ]);
+        let anchor = map_selection_to_anchor(md, &sel).expect("alert anchor");
+        let CommentAnchor::Quote { segments, .. } = anchor else {
+            panic!("expected quote anchor");
+        };
+        let joined: String = segments.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(joined, "keys rotated");
     }
 }

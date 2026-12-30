@@ -2,9 +2,12 @@
 //!
 //! A session [`Agent::fork`] makes stores its own turns in the gate log, but two things are
 //! still kept in files under `$ARMADA_HOME/forks`:
-//! - Nothing is written before the fork's first turn: `<session>.checkpoint.json` is what to
-//!   resume it from if armadad restarts before then ([`ForkStore::save_checkpoint`]).
-//! - Its transcript starts at the fork: `<session>.json` holds the messages before it.
+//! - Codex forks write nothing before their first turn, and both harnesses still reject manual
+//!   compaction until a first turn finishes (#1619): `<session>.checkpoint.json` is what to
+//!   resume an unpersisted fork from if armadad restarts before then ([`ForkStore::save_checkpoint`])
+//!   and marks a fork as unstarted.
+//! - `<session>.json` holds the messages shown before the fork (with `covers` skipping any
+//!   inherited items Nanocode already seeded into the fork's transcript, such as Claude forks).
 //!
 //! A session's transcript also starts over when it's compacted, by the user or by itself:
 //! `<session>.json` then holds what the thread showed by then ([`Kept`]).
@@ -33,7 +36,7 @@ pub(crate) struct ForkStore {
 pub(crate) struct Kept {
     pub(crate) messages: Vec<ChatMessage>,
     /// How many items the transcript starts with that `messages` cover already: what a
-    /// compaction left in it. A fork's has none.
+    /// compaction left in it, or inherited history Nanocode seeded into a fork (e.g. Claude).
     pub(crate) covers: usize,
     /// Where a session of Antigravity's can be forked from right after a turn, by the id of
     /// the turn's last message. They outlast armadad, unlike Nanocode's.
@@ -522,11 +525,20 @@ mod tests {
                 assert!(logs.holds(&fork_id).await.unwrap());
                 assert!(forks.unstarted_since(&fork_id).is_none());
 
-                // 2) An unstarted fork survives a restart via its saved checkpoint under its own id.
+                // 2) An unstarted fork survives a restart under its own id: Claude persists
+                // inherited history directly into the gate log (#1688), while Codex still
+                // needs `ForkStore::reopen` from its saved checkpoint until its first turn.
                 let (unstarted, _uev) = parent.fork(ForkRequest::latest()).await.unwrap();
                 let unstarted_id = unstarted.session_id().to_owned();
+                let family = unstarted.harness_family();
                 forks.save_checkpoint(&unstarted).await.unwrap();
                 unstarted.flush().await.unwrap();
+                let catalog = crate::SessionCatalog::new(Arc::clone(&gate_store));
+                let covered = catalog
+                    .transcript(&unstarted_id, &family)
+                    .await
+                    .map(|items| items.len())
+                    .unwrap_or(0);
                 rt.shutdown().await.unwrap();
                 drop((rt, store, logs));
 
@@ -539,19 +551,30 @@ mod tests {
                 .await;
                 let listed = store2.list().await.unwrap();
                 assert!(listed.iter().any(|s| s.record.session_id == fork_id));
-                assert!(!listed.iter().any(|s| s.record.session_id == unstarted_id));
                 let (reopened_fork, _) = rt2.open_session(&fork_id).await.unwrap();
                 assert_eq!(reopened_fork.session_id(), fork_id);
 
-                // Unstarted fork isn't in gate_store yet, so ForkStore::reopen resumes it.
-                assert!(
-                    gate_store
-                        .tip(&gates::log::Session::new(&unstarted_id))
-                        .await
-                        .unwrap()
-                        .is_none()
-                );
-                let (resumed, _) = forks.reopen(&rt2, &unstarted_id).await.unwrap().unwrap();
+                let tip = gate_store
+                    .tip(&gates::log::Session::new(&unstarted_id))
+                    .await
+                    .unwrap();
+                let (resumed, _) = if is_claude {
+                    assert!(
+                        listed.iter().any(|s| s.record.session_id == unstarted_id),
+                        "claude unstarted fork persists directly"
+                    );
+                    assert!(tip.is_some(), "claude unstarted fork has a gate tip");
+                    assert!(covered > 0, "claude fork seeds inherited transcript items");
+                    rt2.open_session(&unstarted_id).await.unwrap()
+                } else {
+                    assert!(
+                        !listed.iter().any(|s| s.record.session_id == unstarted_id),
+                        "codex unstarted fork is not listed before its first turn"
+                    );
+                    assert!(tip.is_none(), "codex unstarted fork has no gate tip yet");
+                    assert_eq!(covered, 0, "codex fork has no transcript items before first turn");
+                    forks.reopen(&rt2, &unstarted_id).await.unwrap().unwrap()
+                };
                 assert_eq!(resumed.session_id(), unstarted_id);
                 let t3 = resumed
                     .prompt(PromptRequest::new("after restart").request_id(new_id()))
@@ -564,7 +587,8 @@ mod tests {
                 rt2.shutdown().await.unwrap();
                 drop((rt2, store2));
 
-                // After that turn, the resumed unstarted fork is stored and opens normally.
+                // After that turn, the fork is stored, opens normally, and skipping `covered`
+                // replays only the post-restart turn without duplicating inherited messages.
                 let (rt3, store3, _logs3) = test_runtime(
                     &dir,
                     Arc::clone(&gate_store),
@@ -581,6 +605,20 @@ mod tests {
                         .any(|s| s.record.session_id == unstarted_id)
                 );
                 assert!(rt3.open_session(&unstarted_id).await.is_ok());
+                let after_items = catalog.transcript(&unstarted_id, &family).await.unwrap();
+                let new_items = &after_items[covered..];
+                assert!(
+                    !new_items.is_empty(),
+                    "{name}: post-restart turn appears after skipping {covered} covered items"
+                );
+                assert!(
+                    !format!("{new_items:?}").contains("hello parent"),
+                    "{name}: pre-fork prompt must not duplicate after skipping {covered} covered items"
+                );
+                assert!(
+                    format!("{new_items:?}").contains("after restart"),
+                    "{name}: post-restart prompt appears in replayed items"
+                );
                 rt3.shutdown().await.unwrap();
 
                 let _ = std::fs::remove_dir_all(&dir);

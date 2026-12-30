@@ -152,30 +152,35 @@ pub(crate) fn build_inspector(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         .pt(4.0)
         .pb(20.0)
         .gap(14.0)
-        .child(heading("In use", whole, k))
+        .child(heading("In use", whole, k).key("context-in-use"))
         .child(window_bar(parts, used, window, k));
     body = match report {
-        None => body.child(note("Asking armadad…", k)),
-        Some(report) if report.parts.is_empty() => body.child(note(no_parts(thread.harness), k)),
+        None => body.child(note("Asking armadad…", k).key("context-loading")),
+        Some(report) if report.parts.is_empty() => {
+            body.child(note(no_parts(thread.harness), k).key("context-empty"))
+        }
         Some(report) => {
             let whole = report.parts.iter().map(|part| part.tokens).sum();
             let rows = report
                 .parts
                 .iter()
                 .map(|part| part_row(part, whole, *open == Some(part.kind), k));
-            body.child(col().w_full().gap(2.0).children(rows))
+            body.child(col().key("context-parts").w_full().gap(2.0).children(rows))
         }
     };
     if let Some(report) = report.as_ref().filter(|r| r.total_calls > 0) {
         body = body
-            .child(Divider::horizontal().build(k))
+            .child(Divider::horizontal().build(k).key("context-cache-divider"))
             .children(cache_section(report, k));
     }
     if !parts.is_empty() {
-        body = body.child(note(
-            "Sizes marked ~ are estimates that add up to what the provider counted.",
-            k,
-        ));
+        body = body.child(
+            note(
+                "Sizes marked ~ are estimates that add up to what the provider counted.",
+                k,
+            )
+            .key("context-footnote"),
+        );
     }
     Dialog::new("context-dialog", "Context")
         .description(thread.title.clone())
@@ -361,17 +366,21 @@ fn cache_section(report: &ContextReport, k: &Kit) -> [El; 4] {
             .child(text(what).font(k.ty.small).color(k.c.text_faint))
     });
     [
-        heading("Cache", share, k),
+        heading("Cache", share, k).key("context-cache-heading"),
         chart(shown, k),
-        legend,
-        row().w_full().gap(12.0).children(figures),
+        legend.key("context-cache-legend"),
+        row()
+            .key("context-cache-figures")
+            .w_full()
+            .gap(12.0)
+            .children(figures),
     ]
 }
 
 /// A bar per call, as tall as its input: what came from the cache under what was new.
 fn chart(calls: &[CallUse], k: &Kit) -> El {
     if calls.is_empty() {
-        return note("The next model call starts the chart.", k);
+        return note("The next model call starts the chart.", k).key("context-calls-empty");
     }
     let most = calls
         .iter()

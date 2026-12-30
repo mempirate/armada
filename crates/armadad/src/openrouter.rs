@@ -337,10 +337,10 @@ fn used_percent_from(limit: f64, spend: Option<f64>, remaining: Option<f64>) -> 
     }
     if let Some(spend) = spend.filter(|s| s.is_finite()) {
         Some(crate::usage::percent((spend / limit) * 100.0))
-    } else if let Some(remaining) = remaining.filter(|r| r.is_finite()) {
-        Some(crate::usage::percent(((limit - remaining) / limit) * 100.0))
     } else {
-        None
+        remaining
+            .filter(|r| r.is_finite())
+            .map(|remaining| crate::usage::percent(((limit - remaining) / limit) * 100.0))
     }
 }
 

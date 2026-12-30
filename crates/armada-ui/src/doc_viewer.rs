@@ -21,7 +21,7 @@ use rune_kit::{
 };
 
 use crate::artifact_comments::{
-    self, CommentComposer, CommentTarget, RAIL_MIN_WIDTH, highlight_key, highlight_signature,
+    self, CommentComposer, CommentTarget, RAIL_MIN_WIDTH, highlight_signature,
     highlights_for_comments, map_selection_to_anchor,
 };
 use crate::diagrams::{self, DiagramRoom};
@@ -38,8 +38,6 @@ const NARROW_HEADER_WIDTH: f32 = 540.0;
 const PANE_KEY: &str = "doc-pane";
 /// Key of the document pane's scroll viewport (measured for Mermaid diagram widths and pill bounds).
 pub(crate) const VIEWPORT_KEY: &str = "doc-viewer";
-/// Key of the rendered Markdown wrapper used to convert highlight rects to local coordinates.
-const MD_WRAP_KEY: &str = "artifact-md-wrap";
 /// Key of the artifact raw Markdown body editor (`TextArea` focuses directly on its root key).
 const BODY_EDITOR_KEY: &str = "artifact-body-editor";
 /// Synthetic message id for code-block copy checkmarks inside the document viewer.
@@ -2082,6 +2080,7 @@ fn markdown_view(s: &AppState, doc: &MarkdownDoc, cx: &Cx<AppState>, k: &Kit) ->
                     let style = diagrams::markdown_style(k, room);
                     let look = transcript::link_look(k);
                     let mut md = Markdown::new(content.as_str())
+                        .dialect(diagrams::markdown_dialect())
                         .style(style.clone())
                         .tasks_read_only()
                         .on_link_tx(|s: &mut AppState, url: &str, tx: &mut Tx| {
@@ -2496,7 +2495,11 @@ fn artifact_view(s: &AppState, doc: &ArtifactDoc, cx: &Cx<AppState>, k: &Kit) ->
             let draft_anchor = doc.composer.as_ref().and_then(CommentComposer::anchor);
             let hl_sig = highlight_signature(&snap.comments, draft_anchor);
             let known_files = Rc::clone(&doc.known_files);
-            let memo_key = format!("doc-artifact-{}", snap.summary.id);
+            let memo_key = format!(
+                "{}{}",
+                artifact_comments::MD_ROOT_KEY_PREFIX,
+                snap.summary.id
+            );
             let has_math = rune_kit::math::may_have_math(snap.content.as_str());
             let math_ver = has_math.then(|| rune_kit::math::version(&memo_key));
             let version = (
@@ -2515,8 +2518,16 @@ fn artifact_view(s: &AppState, doc: &ArtifactDoc, cx: &Cx<AppState>, k: &Kit) ->
                     let look = transcript::link_look(k);
                     let highlights = highlights_for_comments(&snap.comments, draft_anchor, k);
                     let mut md = Markdown::new(snap.content.as_str())
+                        .dialect(diagrams::markdown_dialect())
                         .style(style.clone())
                         .highlights(highlights)
+                        .on_highlight(|s: &mut AppState, key: &str, tx: &mut Tx| {
+                            if let Some(cid) =
+                                key.strip_prefix(artifact_comments::HIGHLIGHT_KEY_PREFIX)
+                            {
+                                s.focus_comment_from_highlight(cid, tx);
+                            }
+                        })
                         .on_link_tx(|s: &mut AppState, url: &str, tx: &mut Tx| {
                             s.open_doc_link(url, tx)
                         })
@@ -2550,37 +2561,6 @@ fn artifact_view(s: &AppState, doc: &ArtifactDoc, cx: &Cx<AppState>, k: &Kit) ->
                 }
             });
 
-            // Hit-test clicks on rendered comment highlights in wrapper-local coordinates so
-            // scrolling never skews hit rects, picking the smallest-area match for nested quotes.
-            let wrap_origin = cx.layout(MD_WRAP_KEY).map(|r| [r[0], r[1]]);
-            let local_anchors: Vec<(String, [f32; 4])> = match wrap_origin {
-                Some([wx, wy]) => snap
-                    .comments
-                    .iter()
-                    .filter(|t| !t.resolved)
-                    .filter_map(|t| {
-                        let [hx, hy, hw, hh] = cx.layout(&highlight_key(&t.id))?;
-                        Some((t.id.clone(), [hx - wx, hy - wy, hw, hh]))
-                    })
-                    .collect(),
-                None => Vec::new(),
-            };
-            let mut wrapped = col().key(MD_WRAP_KEY).w_full().child(rendered);
-            if !local_anchors.is_empty() {
-                wrapped = wrapped.on_background_press(move |s: &mut AppState, tx: &mut Tx| {
-                    if let Some(p) = tx.press_point()
-                        && let Some((cid, _)) = local_anchors
-                            .iter()
-                            .filter(|(_, [x, y, w, h])| {
-                                p.x >= *x && p.x <= *x + *w && p.y >= *y && p.y <= *y + *h
-                            })
-                            .min_by(|(_, a), (_, b)| (a[2] * a[3]).total_cmp(&(b[2] * b[3])))
-                    {
-                        s.focus_comment_from_highlight(cid, tx);
-                    }
-                });
-            }
-
             let missing_banner = snap.missing_on_disk.then(|| missing_file_banner(k));
             let err_banner = error.as_ref().map(|err| {
                 doc_error_box(
@@ -2599,7 +2579,7 @@ fn artifact_view(s: &AppState, doc: &ArtifactDoc, cx: &Cx<AppState>, k: &Kit) ->
                 .gap(14.0)
                 .children(missing_banner)
                 .children(err_banner)
-                .child(wrapped)
+                .child(rendered)
         }
         (None, Some(error), false) => doc_error_box(
             "artifact-open-error",
