@@ -27,8 +27,8 @@ use accent::AccentColor;
 use armada_proto::links::{ARTIFACT_SCHEME, THREAD_SCHEME, plain_thread_links};
 use armada_proto::{
     ArtifactSnapshot, ArtifactSummary, ChatMessage, ClientRequest, DEFAULT_DAEMON_ADDR, EffortLevel,
-    HarnessKind, ImageSource, LineChanges, MessageRole, ModelEntry, ServerEvent, ThreadRef,
-    ThreadSnapshot, ThreadStatus, Unstaged, UsageLimits, UsageWindow, WorkspaceSummary,
+    HarnessKind, ImageSource, LineChanges, MessageRole, ModelEntry, ModelProvider, ServerEvent,
+    ThreadRef, ThreadSnapshot, ThreadStatus, Unstaged, UsageLimits, UsageWindow, WorkspaceSummary,
     format_until, new_id, normalize_title, unix_now, workspace_name,
 };
 use images::{DraftImage, Pictures, attachment_key, picture_key};
@@ -46,7 +46,7 @@ use rune_kit::{
     DescriptionListLayout, Divider, IconButton, IconButtonVariant, Kit, ListRow, Progress,
     ProgressCircle, TextArea, Toast, ToastRegion,
 };
-use theme::{harness_avatar, kit, provider_icon};
+use theme::{harness_avatar, kit, provider_icon, provider_label};
 
 /// Figtree (variable, upright and italic), Paper Mono (regular, medium, bold), then the
 /// opencode theme's Inter and IBM Plex Mono.
@@ -419,17 +419,27 @@ impl AppState {
         }
     }
 
-    /// `harness`'s usage limits, when armadad has fetched any.
-    pub(crate) fn usage_for(&self, harness: HarnessKind) -> Option<&UsageLimits> {
+    /// `(harness, provider)`'s usage limits, when armadad has fetched any.
+    pub(crate) fn usage_for(
+        &self,
+        harness: HarnessKind,
+        provider: ModelProvider,
+    ) -> Option<&UsageLimits> {
         self.usage
             .iter()
-            .find(|u| u.harness == harness && !u.windows.is_empty())
+            .find(|u| u.harness == harness && u.provider == provider && !u.windows.is_empty())
     }
 
     fn model_entry(&self, harness: HarnessKind, model_id: &str) -> Option<&ModelEntry> {
         self.models
             .iter()
             .find(|m| m.harness == harness && m.id == model_id)
+    }
+
+    /// A model's provider from the catalog, defaulting to native when missing.
+    pub(crate) fn model_provider(&self, harness: HarnessKind, model_id: &str) -> ModelProvider {
+        self.model_entry(harness, model_id)
+            .map_or(ModelProvider::Native, |m| m.provider)
     }
 
     /// A model's name in the catalog, or its id while the catalog hasn't arrived.
@@ -1638,7 +1648,11 @@ impl AppState {
                 changed
             }
             ServerEvent::UsageUpdated { usage } => {
-                match self.usage.iter_mut().find(|u| u.harness == usage.harness) {
+                match self
+                    .usage
+                    .iter_mut()
+                    .find(|u| u.harness == usage.harness && u.provider == usage.provider)
+                {
                     Some(known) if *known == usage => return false,
                     Some(known) => *known = usage,
                     None => self.usage.push(usage),
@@ -2380,11 +2394,12 @@ fn sidebar_view(s: &AppState, cx: &Cx<AppState>, k: &Kit) -> El {
                 .control_size(ControlSize::Small)
                 .variant(IconButtonVariant::GhostMuted)
                 .build(k);
+            let thread_provider = s.model_provider(thread.harness, &thread.model);
             let avatar = row()
                 .key("avatar")
                 .size(lead_side, lead_side)
                 .center()
-                .child(harness_avatar(thread.harness, 16.0, k))
+                .child(harness_avatar(thread.harness, thread_provider, 16.0, k))
                 .a11y_hidden();
             let label = if renaming {
                 rune::text_input(&s.rename_edit, title_style)
@@ -3157,6 +3172,7 @@ fn message_card(
     msg: &ChatMessage,
     open: Option<&BTreeSet<usize>>,
     model: &str,
+    provider: ModelProvider,
     header: bool,
     view: transcript::View,
     pictures: &Pictures,
@@ -3198,9 +3214,9 @@ fn message_card(
                 row()
                     .gap(8.0)
                     .center_y()
-                    .child(harness_avatar(harness, 16.0, k))
+                    .child(harness_avatar(harness, provider, 16.0, k))
                     .child(
-                        text(harness.label())
+                        text(provider_label(harness, provider))
                             .font(k.ty.small_medium)
                             .color(c.text_muted),
                     )
@@ -3509,24 +3525,28 @@ fn usage_meters(usage: &UsageLimits, model: &str, room: UsageRoom, k: &Kit) -> O
         row()
             .key("usage-limits")
             .role("group")
-            .label(format!("{} usage limits", usage.harness.label()))
+            .label(format!(
+                "{} usage limits",
+                provider_label(usage.harness, usage.provider)
+            ))
             .gap(10.0)
             .center_y()
             .children(meters),
     )
 }
 
-/// The inspector's usage section: every harness's limits as labelled bars with reset times.
+/// The inspector's usage section: every provider's limits as labelled bars with reset times.
 fn usage_section(s: &AppState, k: &Kit) -> Option<El> {
     let c = &k.c;
     let now = unix_now();
     let mut known = s.usage.iter().filter(|u| !u.windows.is_empty()).peekable();
     known.peek()?;
     let groups = known.map(|usage| {
-        let glyph = provider_icon(usage.harness)
+        let provider_key = format!("{}-{}", usage.harness.id(), usage.provider.id());
+        let glyph = provider_icon(usage.harness, usage.provider)
             .map(|glyph| icon(glyph, 12.0).color(c.icon_muted).a11y_hidden());
         let name = row().gap(6.0).center_y().children(glyph).child(
-            text(usage.harness.label())
+            text(provider_label(usage.harness, usage.provider))
                 .font(k.ty.small_medium)
                 .color(c.text_base),
         );
@@ -3551,7 +3571,7 @@ fn usage_section(s: &AppState, k: &Kit) -> Option<El> {
                 text(name.to_owned())
                     .font(k.ty.small)
                     .color(c.text_faint)
-                    .key(format!("usage-{}-{name}", usage.harness.id()))
+                    .key(format!("usage-{provider_key}-{name}"))
             });
             group = name;
             let bar = Progress::new(Some(f32::from(used) / 100.0))
@@ -3563,15 +3583,14 @@ fn usage_section(s: &AppState, k: &Kit) -> Option<El> {
                 .track_color(c.border_base)
                 .build(k)
                 .key(format!(
-                    "usage-{}-{}-{}",
-                    usage.harness.id(),
+                    "usage-{provider_key}-{}-{}",
                     name.unwrap_or_default(),
                     window.label
                 ));
             heading.into_iter().chain([bar])
         });
         col()
-            .key(format!("usage-{}", usage.harness.id()))
+            .key(format!("usage-{provider_key}"))
             .w_full()
             .gap(10.0)
             .child(header)
@@ -3856,6 +3875,8 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let title = active.map_or("Armada", |t| t.title.as_str());
     let selection = s.current_selection();
     let current_harness = selection.map(|(harness, ..)| harness);
+    let current_provider =
+        selection.map(|(harness, model, _)| s.model_provider(harness, model));
     let current_effort = selection.map(|(.., effort)| effort);
     let current_model_name =
         selection.map(|(harness, model, _)| s.model_display_name(harness, model));
@@ -3937,7 +3958,7 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     match active.filter(|t| !t.messages.is_empty()) {
         Some(thread) => {
             // Only a card whose content changed rebuilds (typing in the composer rebuilds none).
-            let mut last_harness = None;
+            let mut last_sender = None;
             let cursor = match &s.mode {
                 Mode::Navigate(id) => Some(id.as_str()),
                 Mode::Insert => None,
@@ -3957,10 +3978,14 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             let parts = turn.iter().flat_map(|m| &m.parts);
             let count = parts.filter(|part| transcript::is_step(part)).count();
             for (i, msg) in thread.messages.iter().enumerate() {
+                let harness = msg.harness.unwrap_or(HarnessKind::Claude);
+                let provider = msg.model.as_deref().map_or(ModelProvider::Native, |model| {
+                    s.model_provider(harness, model)
+                });
                 let header = msg.role == MessageRole::Assistant && {
-                    let harness = msg.harness.unwrap_or(HarnessKind::Claude);
-                    let changed = last_harness.is_some_and(|h| h != harness);
-                    last_harness = Some(harness);
+                    let sender = (harness, provider);
+                    let changed = last_sender.is_some_and(|prev| prev != sender);
+                    last_sender = Some(sender);
                     changed
                 };
                 let open = s.open_parts.get(&msg.id);
@@ -4004,6 +4029,7 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                         transcript::fingerprint(msg),
                         open,
                         &model,
+                        provider,
                         header,
                         view,
                         (s.dark, shown_accent),
@@ -4013,8 +4039,19 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                         art_ver,
                     ),
                     || {
-                        let build =
-                            || message_card(msg, open, &model, header, view, &s.pictures, &reply, k);
+                        let build = || {
+                            message_card(
+                                msg,
+                                open,
+                                &model,
+                                provider,
+                                header,
+                                view,
+                                &s.pictures,
+                                &reply,
+                                k,
+                            )
+                        };
                         if shows_math {
                             rune_kit::math::collect(&memo_key, build)
                         } else {
@@ -4104,14 +4141,16 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .map(|window| context_ring(active, &s.draft.text, window, k));
     let room = UsageRoom::for_footer(composer_footer_width(s, cx));
     let usage_meters = current_harness
-        .and_then(|harness| s.usage_for(harness))
+        .zip(current_provider)
+        .and_then(|(harness, provider)| s.usage_for(harness, provider))
         .and_then(|usage| {
             let model = current_model_name.as_deref().unwrap_or_default();
             usage_meters(usage, model, room, k)
         });
 
     let model_glyph = current_harness
-        .and_then(provider_icon)
+        .zip(current_provider)
+        .and_then(|(harness, provider)| provider_icon(harness, provider))
         .unwrap_or(glyph::MODEL);
     let model_label = current_model_name.unwrap_or_else(|| "Loading models…".into());
     let model_picker = row()
@@ -4717,6 +4756,11 @@ fn build_app() -> App<AppState> {
             }),
             ("models", |s: &mut AppState| {
                 *s = demo::state();
+                s.overlay = s.model_menu();
+            }),
+            ("openrouter", demo::with_openrouter),
+            ("openrouter-models", |s: &mut AppState| {
+                demo::with_openrouter(s);
                 s.overlay = s.model_menu();
             }),
             ("images", demo::with_images),
@@ -7713,12 +7757,18 @@ mod tests {
 
         // An Antigravity thread shows the ones its model shares, not the other models'.
         let on = |model: &str| -> Vec<u8> {
-            let usage = rt.state.usage_for(HarnessKind::Antigravity).unwrap();
+            let usage = rt
+                .state
+                .usage_for(HarnessKind::Antigravity, ModelProvider::Native)
+                .unwrap();
             usage.windows_for(model).map(|w| w.used_percent).collect()
         };
         assert_eq!(on("Gemini Neon"), [3, 13]);
         assert_eq!(on("Claude Opus 5.5"), [91]);
-        let antigravity = rt.state.usage_for(HarnessKind::Antigravity).unwrap();
+        let antigravity = rt
+            .state
+            .usage_for(HarnessKind::Antigravity, ModelProvider::Native)
+            .unwrap();
         let shown = |model| {
             usage_meters(
                 antigravity,
@@ -7731,7 +7781,11 @@ mod tests {
         assert!(shown("Another").is_none());
 
         // Fresh numbers from armadad replace the old ones; a repeat changes nothing.
-        let mut usage = rt.state.usage_for(HarnessKind::Codex).unwrap().clone();
+        let mut usage = rt
+            .state
+            .usage_for(HarnessKind::Codex, ModelProvider::Native)
+            .unwrap()
+            .clone();
         usage.windows[0].used_percent = 97;
         let event = || ServerEvent::UsageUpdated {
             usage: usage.clone(),
@@ -7740,6 +7794,61 @@ mod tests {
         assert!(!rt.state.apply_server_event(event()));
         redraw(&mut rt);
         assert_eq!(texts_in(&rt, "usage-limits"), ["5h", "97%", "Week", "23%"]);
+
+        // An OpenRouter thread never shows ChatGPT Codex's limits; it only shows OpenRouter's.
+        demo::with_openrouter(&mut rt.state);
+        redraw(&mut rt);
+        assert_eq!(
+            rt.state
+                .model_provider(HarnessKind::Codex, "anthropic/claude-opus-5.6"),
+            ModelProvider::OpenRouter
+        );
+        assert_eq!(
+            rt.state.model_provider(HarnessKind::Codex, "gpt-6.3-astra"),
+            ModelProvider::Native
+        );
+        assert!(
+            rt.find("usage-limits").is_none(),
+            "unlimited OpenRouter key hides Codex subscription meters"
+        );
+        assert!(texts_in(&rt, "transcript").iter().any(|t| t == "OpenRouter"));
+
+        // Once OpenRouter reports a key cap, both the composer and inspector show it as OpenRouter.
+        assert!(rt.state.apply_server_event(ServerEvent::UsageUpdated {
+            usage: UsageLimits {
+                harness: HarnessKind::Codex,
+                provider: ModelProvider::OpenRouter,
+                plan: None,
+                windows: vec![UsageWindow {
+                    label: "Week".into(),
+                    name: "Weekly key limit".into(),
+                    used_percent: 65,
+                    resets_at: None,
+                    group: None,
+                }],
+                fetched_at: unix_now(),
+            },
+        }));
+        redraw(&mut rt);
+        assert_eq!(texts_in(&rt, "usage-limits"), ["Week", "65%"]);
+        assert!(
+            texts_in(&rt, "usage-codex-openrouter")
+                .iter()
+                .any(|t| t == "OpenRouter")
+        );
+        // Searching "openrouter astra" finds the OpenRouter model distinctly from native Codex.
+        let hits = palette::model_list_rows(&rt.state.models, "openrouter astra");
+        assert_eq!(hits.len(), 1);
+        assert!(matches!(
+            hits[0],
+            palette::ModelListRow::Entry(m, _)
+                if m.id == "openai/gpt-6.3-astra" && m.provider == ModelProvider::OpenRouter
+        ));
+
+        // Reset back to native Codex thread for the narrow-footer checks below.
+        rt.state = demo::state();
+        rt.state.selected_thread = "thread-2".into();
+        redraw(&mut rt);
 
         // A narrower composer keeps only the tightest window, then none.
         assert_eq!(UsageRoom::for_footer(520.0), UsageRoom::Tightest);

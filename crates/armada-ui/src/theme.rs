@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use armada_proto::HarnessKind;
+use armada_proto::{HarnessKind, ModelProvider};
 use rune::{Color, El, Icon, icon, row, text};
 use rune_kit::{DialogMetrics, Kit, PopupRowMetrics};
 
@@ -28,11 +28,12 @@ mod light {
     pub const TEXT: u32 = 0x0a0d12;
     pub const TEXT_MUTED: u32 = 0x4f5057;
     pub const TEXT_FAINT: u32 = 0x838386;
-    /// Harness marks: each brand's hue, muted to sit in the palette (clay, sage, slate, ochre).
+    /// Harness marks: each brand's hue, muted to sit in the palette (clay, sage, slate, ochre, violet).
     pub const MARK_CLAUDE: u32 = 0xc15f3c;
     pub const MARK_CODEX: u32 = 0x4f7d5a;
     pub const MARK_ANTIGRAVITY: u32 = 0x4f6a96;
     pub const MARK_PI: u32 = 0xa07a2c;
+    pub const MARK_OPENROUTER: u32 = 0x675b9e;
 }
 
 /// The same palette for dark mode (no reference; the light one's hues at dark lightnesses).
@@ -50,6 +51,7 @@ mod dark {
     pub const MARK_CODEX: u32 = 0x86b08c;
     pub const MARK_ANTIGRAVITY: u32 = 0x8aa3cc;
     pub const MARK_PI: u32 = 0xd1ac5e;
+    pub const MARK_OPENROUTER: u32 = 0xa195d6;
 }
 
 /// The opencode kit in Armada's colours, with OpenCode's 36 point search-list rows and its
@@ -120,41 +122,59 @@ pub fn accent(k: &Kit) -> Accent {
     *k.ext::<Accent>()
 }
 
-/// The colour of a harness's mark: its brand's hue, muted to sit in Armada's palette.
-fn harness_ink(harness: HarnessKind, dark: bool) -> Color {
+/// The display name of a model's or usage group's provider.
+pub const fn provider_label(harness: HarnessKind, provider: ModelProvider) -> &'static str {
+    match provider {
+        ModelProvider::OpenRouter => "OpenRouter",
+        ModelProvider::Native => harness.label(),
+    }
+}
+
+/// The colour of a harness/provider mark: its brand's hue, muted to sit in Armada's palette.
+fn harness_ink(harness: HarnessKind, provider: ModelProvider, dark: bool) -> Color {
     macro_rules! ink {
         ($p:ident) => {
-            match harness {
-                HarnessKind::Claude => $p::MARK_CLAUDE,
-                HarnessKind::Codex => $p::MARK_CODEX,
-                HarnessKind::Antigravity => $p::MARK_ANTIGRAVITY,
-                HarnessKind::Pi => $p::MARK_PI,
-                HarnessKind::LocalEcho => $p::TEXT_FAINT,
+            match provider {
+                ModelProvider::OpenRouter => $p::MARK_OPENROUTER,
+                ModelProvider::Native => match harness {
+                    HarnessKind::Claude => $p::MARK_CLAUDE,
+                    HarnessKind::Codex => $p::MARK_CODEX,
+                    HarnessKind::Antigravity => $p::MARK_ANTIGRAVITY,
+                    HarnessKind::Pi => $p::MARK_PI,
+                    HarnessKind::LocalEcho => $p::TEXT_FAINT,
+                },
             }
         };
     }
     Color::srgb(if dark { ink!(dark) } else { ink!(light) })
 }
 
-/// The provider mark of a harness, when OpenCode has one.
-pub fn provider_icon(harness: HarnessKind) -> Option<&'static Icon> {
-    let name = match harness {
-        HarnessKind::Claude => "anthropic",
-        HarnessKind::Codex => "openai",
-        HarnessKind::Antigravity => "google",
-        HarnessKind::Pi | HarnessKind::LocalEcho => return None,
+/// The provider mark of a harness/provider pair, when OpenCode has one.
+pub fn provider_icon(harness: HarnessKind, provider: ModelProvider) -> Option<&'static Icon> {
+    let name = match provider {
+        ModelProvider::OpenRouter => "openrouter",
+        ModelProvider::Native => match harness {
+            HarnessKind::Claude => "anthropic",
+            HarnessKind::Codex => "openai",
+            HarnessKind::Antigravity => "google",
+            HarnessKind::Pi | HarnessKind::LocalEcho => return None,
+        },
     };
     rune_theme_opencode::provider_icons::named(name)
 }
 
-/// A harness's avatar, `size` points square: its provider mark (or initial) alone, in the
-/// harness's ink, with no tile behind it.
-pub fn harness_avatar(harness: HarnessKind, size: f32, k: &Kit) -> El {
-    let ink = harness_ink(harness, k.dark);
-    let glyph = match provider_icon(harness) {
+/// A harness/provider avatar, `size` points square: its provider mark (or initial) alone, in
+/// the provider's ink, with no tile behind it.
+pub fn harness_avatar(harness: HarnessKind, provider: ModelProvider, size: f32, k: &Kit) -> El {
+    let ink = harness_ink(harness, provider, k.dark);
+    let glyph = match provider_icon(harness, provider) {
         Some(mark) => icon(mark, (size * 0.86).round()).color(ink),
         None => {
-            let initial = harness.label().chars().next().unwrap_or('J').to_string();
+            let initial = provider_label(harness, provider)
+                .chars()
+                .next()
+                .unwrap_or('J')
+                .to_string();
             text(initial).font(k.ty.small_medium).color(ink)
         }
     };

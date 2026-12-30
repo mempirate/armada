@@ -90,6 +90,28 @@ pub enum HarnessKind {
     LocalEcho,
 }
 
+/// Which provider serves a model or reports its usage limits: the harness's own native
+/// provider (Claude, OpenAI, Google) or OpenRouter.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelProvider {
+    #[default]
+    Native,
+    #[serde(rename = "openrouter")]
+    OpenRouter,
+}
+
+impl ModelProvider {
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::OpenRouter => "openrouter",
+        }
+    }
+}
+
 impl HarnessKind {
     pub const fn id(self) -> &'static str {
         match self {
@@ -204,6 +226,8 @@ impl EffortLevel {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelEntry {
     pub harness: HarnessKind,
+    #[serde(default)]
+    pub provider: ModelProvider,
     pub id: String,
     pub name: String,
     pub detail: String,
@@ -928,6 +952,9 @@ pub fn workspace_name(path: &str) -> &str {
 pub struct UsageLimits {
     /// The harness whose subscription these limits belong to.
     pub harness: HarnessKind,
+    /// Which provider reported these limits (`native` or `openrouter`).
+    #[serde(default)]
+    pub provider: ModelProvider,
     /// The plan, e.g. `plus` or `pro`, when the provider names it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<String>,
@@ -1598,5 +1625,51 @@ mod tests {
         assert!(!is_id("67e55044-10b1-426f-9247-bb680e5fe0c8"), "a UUIDv4");
         assert_eq!(workspace_name("/src/armada/"), "armada");
         assert_eq!(workspace_name("/"), "/");
+    }
+
+    #[test]
+    fn model_provider_defaults_to_native_and_round_trips_openrouter() {
+        let old_model = r#"{
+            "harness": "codex",
+            "id": "gpt-6.3-astra",
+            "name": "GPT-6.3 Astra",
+            "detail": "thinking low/medium/high",
+            "context_window": 500000,
+            "efforts": ["low", "medium", "high"],
+            "default_effort": "medium"
+        }"#;
+        let parsed: ModelEntry = serde_json::from_str(old_model).unwrap();
+        assert_eq!(parsed.provider, ModelProvider::Native);
+
+        let openrouter_model = ModelEntry {
+            provider: ModelProvider::OpenRouter,
+            id: "openai/gpt-6.3-astra".into(),
+            ..parsed
+        };
+        let encoded = serde_json::to_string(&openrouter_model).unwrap();
+        assert!(encoded.contains(r#""provider":"openrouter""#));
+        assert_eq!(
+            serde_json::from_str::<ModelEntry>(&encoded).unwrap(),
+            openrouter_model
+        );
+
+        let old_usage = r#"{
+            "harness": "codex",
+            "windows": [],
+            "fetched_at": 123
+        }"#;
+        let parsed_usage: UsageLimits = serde_json::from_str(old_usage).unwrap();
+        assert_eq!(parsed_usage.provider, ModelProvider::Native);
+
+        let openrouter_usage = UsageLimits {
+            provider: ModelProvider::OpenRouter,
+            ..parsed_usage
+        };
+        let encoded = serde_json::to_string(&openrouter_usage).unwrap();
+        assert!(encoded.contains(r#""provider":"openrouter""#));
+        assert_eq!(
+            serde_json::from_str::<UsageLimits>(&encoded).unwrap(),
+            openrouter_usage
+        );
     }
 }

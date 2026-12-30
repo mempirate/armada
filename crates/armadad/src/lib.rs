@@ -14,9 +14,9 @@ use antigravity::{AntigravityCompact, AntigravityFork, AntigravityTurn, Conversa
 use armada_proto::{
     ArtifactSnapshot, ArtifactStorage, Attachment, ChatMessage, ClientRequest, CommentAuthor,
     EffortLevel, HarnessKind, ImageSource, MAX_MARKDOWN_FILE_BYTES, MAX_SHOWN_IMAGE_BYTES,
-    MessagePart, MessageRole, ModelEntry, QueuedPrompt, ServerEvent, SkillSummary, ThreadRef,
-    ThreadSnapshot, ThreadStatus, ToolKind, ToolState, TurnChanges, TurnSpeed, Unstaged,
-    UsageLimits, WorkspaceSummary, b64, image_mime, is_id, is_markdown_path, new_id,
+    MessagePart, MessageRole, ModelEntry, ModelProvider, QueuedPrompt, ServerEvent, SkillSummary,
+    ThreadRef, ThreadSnapshot, ThreadStatus, ToolKind, ToolState, TurnChanges, TurnSpeed,
+    Unstaged, UsageLimits, WorkspaceSummary, b64, image_mime, is_id, is_markdown_path, new_id,
     normalize_title, prompt_title, unix_now, workspace_name,
 };
 use artifacts::{ArtifactStore, UpdateError};
@@ -215,8 +215,12 @@ pub(crate) enum Inbox {
     AntigravityModels(std::result::Result<Vec<ModelEntry>, String>),
     /// OpenRouter's models that Armada lists, described (or not) off the main loop.
     OpenRouterModels(std::result::Result<Vec<ModelEntry>, String>),
-    /// A harness's usage limits, fetched (or not) off the main loop.
-    Usage(HarnessKind, std::result::Result<UsageLimits, String>),
+    /// A harness/provider's usage limits, fetched (or not) off the main loop.
+    Usage(
+        HarnessKind,
+        ModelProvider,
+        std::result::Result<UsageLimits, String>,
+    ),
     /// Time to refresh usage limits that have gone stale.
     UsageTick,
     /// Ctrl-C or SIGTERM: stop the running turns, then exit (see [`DaemonState::shut_down`]).
@@ -928,9 +932,9 @@ struct DaemonState {
     openrouter_fetch: Fetch,
     fetch_usage: bool,
     requests: context::Requests,
-    /// The usage limits last fetched, by harness.
-    usage: BTreeMap<&'static str, UsageLimits>,
-    usage_fetches: HashMap<HarnessKind, Fetch>,
+    /// The usage limits last fetched, by harness and provider.
+    usage: BTreeMap<(&'static str, ModelProvider), UsageLimits>,
+    usage_fetches: HashMap<(HarnessKind, ModelProvider), Fetch>,
     registry: Registry,
     writer: RegistryWriter,
     artifacts: ArtifactStore,
@@ -1219,35 +1223,88 @@ impl DaemonState {
         }
     }
 
-    /// Fetches `harness`'s usage limits off the main loop, unless they're fresher than
-    /// `min_age` or already on their way.
-    fn refresh_usage(&mut self, harness: HarnessKind, min_age: Duration) {
-        if !self.fetch_usage || !usage::tracked(harness) {
-            return;
-        }
-        // Without `agy` there's nothing to ask.
-        if harness == HarnessKind::Antigravity && self.antigravity_models().next().is_none() {
-            return;
-        }
-        if !self
-            .usage_fetches
-            .entry(harness)
-            .or_default()
-            .begin(min_age)
+    /// The provider of `(harness, model)`, from the catalog or by OpenRouter id convention.
+    fn model_provider(&self, harness: HarnessKind, model: &str) -> ModelProvider {
+        if let Some(entry) = self
+            .models
+            .iter()
+            .find(|m| m.harness == harness && m.id == model)
         {
+            return entry.provider;
+        }
+        if harness == HarnessKind::Codex && openrouter::serves(model) {
+            ModelProvider::OpenRouter
+        } else {
+            ModelProvider::Native
+        }
+    }
+
+    /// Fetches `(harness, provider)`'s usage limits off the main loop, unless they're fresher
+    /// than `min_age` or already on their way.
+    fn refresh_usage(
+        &mut self,
+        harness: HarnessKind,
+        provider: ModelProvider,
+        min_age: Duration,
+    ) {
+        if !self.fetch_usage {
             return;
         }
-        let inbox = self.inbox.clone();
-        nanocode_executor::spawn(async move {
-            let fetched = usage::fetch(harness).await;
-            let _ = inbox.send(Inbox::Usage(harness, fetched));
-        });
+        match provider {
+            ModelProvider::OpenRouter => {
+                if self.openrouter.is_empty() {
+                    return;
+                }
+                if !self
+                    .usage_fetches
+                    .entry((HarnessKind::Codex, ModelProvider::OpenRouter))
+                    .or_default()
+                    .begin(min_age)
+                {
+                    return;
+                }
+                let (inbox, openrouter) = (self.inbox.clone(), self.openrouter.clone());
+                nanocode_executor::spawn(async move {
+                    let fetched = openrouter.fetch_usage().await;
+                    let _ = inbox.send(Inbox::Usage(
+                        HarnessKind::Codex,
+                        ModelProvider::OpenRouter,
+                        fetched,
+                    ));
+                });
+            }
+            ModelProvider::Native => {
+                if !usage::tracked(harness) {
+                    return;
+                }
+                // Without `agy` there's nothing to ask.
+                if harness == HarnessKind::Antigravity
+                    && self.antigravity_models().next().is_none()
+                {
+                    return;
+                }
+                if !self
+                    .usage_fetches
+                    .entry((harness, ModelProvider::Native))
+                    .or_default()
+                    .begin(min_age)
+                {
+                    return;
+                }
+                let inbox = self.inbox.clone();
+                nanocode_executor::spawn(async move {
+                    let fetched = usage::fetch(harness).await;
+                    let _ = inbox.send(Inbox::Usage(harness, ModelProvider::Native, fetched));
+                });
+            }
+        }
     }
 
     fn refresh_all_usage(&mut self, min_age: Duration) {
         for harness in usage::HARNESSES {
-            self.refresh_usage(harness, min_age);
+            self.refresh_usage(harness, ModelProvider::Native, min_age);
         }
+        self.refresh_usage(HarnessKind::Codex, ModelProvider::OpenRouter, min_age);
     }
 
     /// Fetches the models Antigravity offers off the main loop, unless they're fresh or
@@ -1285,7 +1342,11 @@ impl DaemonState {
         self.models.extend(offered);
         self.antigravity_models_changed();
         // On the very first start, nothing was known to ask about before.
-        self.refresh_usage(HarnessKind::Antigravity, USAGE_INTERVAL / 5);
+        self.refresh_usage(
+            HarnessKind::Antigravity,
+            ModelProvider::Native,
+            USAGE_INTERVAL / 5,
+        );
     }
 
     /// Fetches how OpenRouter describes its models off the main loop, unless that's fresh or
@@ -1343,15 +1404,20 @@ impl DaemonState {
     fn record_usage(
         &mut self,
         harness: HarnessKind,
+        provider: ModelProvider,
         fetched: std::result::Result<UsageLimits, String>,
     ) {
         // Failing is expected without a subscription login.
-        let what = format!("{} usage limits", harness.label());
-        let fetch = self.usage_fetches.entry(harness).or_default();
+        let label = match provider {
+            ModelProvider::OpenRouter => "OpenRouter",
+            ModelProvider::Native => harness.label(),
+        };
+        let what = format!("{label} usage limits");
+        let fetch = self.usage_fetches.entry((harness, provider)).or_default();
         if let Some(limits) = fetch.end(&what, fetched)
-            && self.usage.get(harness.id()) != Some(&limits)
+            && self.usage.get(&(harness.id(), provider)) != Some(&limits)
         {
-            self.usage.insert(harness.id(), limits.clone());
+            self.usage.insert((harness.id(), provider), limits.clone());
             self.clients
                 .broadcast(&ServerEvent::UsageUpdated { usage: limits });
         }
@@ -1599,7 +1665,9 @@ impl DaemonState {
             Inbox::Notice { thread_id, text } => self.notice(thread_id, text),
             Inbox::AntigravityModels(fetched) => self.record_antigravity_models(fetched),
             Inbox::OpenRouterModels(fetched) => self.record_openrouter_models(fetched),
-            Inbox::Usage(harness, fetched) => self.record_usage(harness, fetched),
+            Inbox::Usage(harness, provider, fetched) => {
+                self.record_usage(harness, provider, fetched)
+            }
             Inbox::UsageTick => {
                 if !self.clients.is_empty() {
                     // A little under the interval, so every tick refreshes.
@@ -3990,6 +4058,7 @@ impl DaemonState {
                     keep
                 });
                 let harness = thread.snapshot.harness;
+                let model = thread.snapshot.model.clone();
                 // Antigravity's turns leave alone the agent the thread may still have.
                 if self.threads[idx].agent.is_none() {
                     self.keep_agent(idx, bound.map(|b| *b));
@@ -4007,7 +4076,8 @@ impl DaemonState {
                 }
                 self.refresh_workspace_artifacts(&workspace);
                 self.rescan_workspace(workspace);
-                self.refresh_usage(harness, USAGE_MIN_AGE);
+                let provider = self.model_provider(harness, &model);
+                self.refresh_usage(harness, provider, USAGE_MIN_AGE);
                 self.run_queued(idx);
             }
             TaskUpdate::CompactFinished { bound, outcome } => {
@@ -7574,5 +7644,93 @@ mod tests {
             )
             .unwrap_err();
         assert!(page_err.contains("offset: 0"), "{page_err}");
+    }
+
+    #[test]
+    fn openrouter_usage_routes_separately_and_empty_limits_clear_a_stale_cap() {
+        let exec = nanocode_executor::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        exec.block_on(async {
+            let mut state = daemon(Registry::default(), Vec::new());
+            state.openrouter = OpenRouter::new(
+                r#"{"base_url":"http://127.0.0.1:0","models":[{"id":"openai/gpt-6.3-astra"}]}"#,
+                "k",
+            )
+            .unwrap();
+            state.models.extend(state.openrouter.undescribed());
+            state.fetch_usage = true;
+
+            assert_eq!(
+                state.model_provider(HarnessKind::Codex, "openai/gpt-6.3-astra"),
+                ModelProvider::OpenRouter
+            );
+            assert_eq!(
+                state.model_provider(HarnessKind::Codex, "gpt-6.3-astra"),
+                ModelProvider::Native
+            );
+
+            // An OpenRouter refresh only begins the OpenRouter fetch, never native Codex.
+            state.refresh_usage(HarnessKind::Codex, ModelProvider::OpenRouter, Duration::ZERO);
+            assert!(
+                state
+                    .usage_fetches
+                    .contains_key(&(HarnessKind::Codex, ModelProvider::OpenRouter))
+            );
+            assert!(
+                !state
+                    .usage_fetches
+                    .contains_key(&(HarnessKind::Codex, ModelProvider::Native))
+            );
+
+            // Recording a cap stores it under OpenRouter, and a later unlimited reply replaces it.
+            let capped = UsageLimits {
+                harness: HarnessKind::Codex,
+                provider: ModelProvider::OpenRouter,
+                plan: None,
+                windows: vec![armada_proto::UsageWindow {
+                    label: "Day".into(),
+                    name: "Daily key limit".into(),
+                    used_percent: 40,
+                    resets_at: None,
+                    group: None,
+                }],
+                fetched_at: 10,
+            };
+            state.record_usage(
+                HarnessKind::Codex,
+                ModelProvider::OpenRouter,
+                Ok(capped.clone()),
+            );
+            assert_eq!(
+                state.usage.get(&("codex", ModelProvider::OpenRouter)),
+                Some(&capped)
+            );
+            assert!(state.usage.get(&("codex", ModelProvider::Native)).is_none());
+            assert!(matches!(
+                state.snapshot_event(),
+                ServerEvent::StateSnapshot { usage, .. } if usage == vec![capped.clone()]
+            ));
+
+            let unlimited = UsageLimits {
+                windows: Vec::new(),
+                fetched_at: 20,
+                ..capped
+            };
+            state.record_usage(
+                HarnessKind::Codex,
+                ModelProvider::OpenRouter,
+                Ok(unlimited.clone()),
+            );
+            assert_eq!(
+                state.usage.get(&("codex", ModelProvider::OpenRouter)),
+                Some(&unlimited)
+            );
+            assert!(matches!(
+                state.snapshot_event(),
+                ServerEvent::StateSnapshot { usage, .. } if usage == vec![unlimited.clone()]
+            ));
+        });
     }
 }

@@ -5,7 +5,7 @@ use std::cmp::Reverse;
 use armada_proto::links::ARTIFACT_SCHEME;
 use armada_proto::{
     ArtifactStorage, Branch, ClientRequest, ContextKind, ContextReport, EffortLevel, HarnessKind,
-    ModelEntry, WorkspaceSummary,
+    ModelEntry, ModelProvider, WorkspaceSummary,
 };
 use rune::{El, Icon, Key, KeyEvent, TextEdit, Tx, col, el, icon, row, text};
 use rune_kit::list_nav::{NavAction, NavPolicy, NavStep};
@@ -15,7 +15,7 @@ use crate::AppState;
 use crate::accent::{AccentColor, PRESETS};
 use crate::fuzzy::{fuzzy_match, fuzzy_scan, highlighted_label, query_chars};
 use crate::glyph;
-use crate::theme::{harness_avatar, provider_icon};
+use crate::theme::{harness_avatar, provider_icon, provider_label};
 
 static EFFORT_NONE_ICON: Icon = Icon {
     name: "armada-effort-none",
@@ -449,7 +449,7 @@ pub fn model_list_rows<'a>(models: &'a [ModelEntry], query: &str) -> Vec<ModelLi
 
     let enabled = models.iter().filter(|m| m.harness.is_enabled());
     rank(enabled, &q, |m| {
-        let label = m.harness.label();
+        let label = provider_label(m.harness, m.provider);
         first_field(
             &q,
             &[(&m.name, 16, true), (&m.id, 10, false), (label, 6, false)],
@@ -1089,10 +1089,11 @@ fn build_thread_picker(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 .center_y()
                 .children(when.map(|w| row_note(w, k)))
                 .children(is_current.then(|| current_mark(k)));
+            let provider = s.model_provider(thread.harness, &thread.model);
             PopupItem::new(thread.id.clone(), thread.title.clone())
                 .label_with(highlighted_label(&thread.title, &positions, k))
                 .description(armada_proto::workspace_name(&thread.workspace))
-                .leading(harness_avatar(thread.harness, 16.0, k))
+                .leading(harness_avatar(thread.harness, provider, 16.0, k))
                 .trailing(trailing)
                 .selected(is_current)
         }
@@ -1194,6 +1195,8 @@ fn build_command_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     let selection = s.current_selection();
     let current_harness = selection.map(|(harness, ..)| harness);
     let current_model = selection.map_or("", |(_, model, _)| model);
+    let current_provider =
+        selection.map(|(harness, model, _)| s.model_provider(harness, model));
     let current_effort = selection.map(|(.., effort)| effort);
     let muted = |glyph: &'static Icon| icon(glyph, 14.0).color(c.icon_muted).a11y_hidden();
 
@@ -1208,7 +1211,8 @@ fn build_command_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                     .map(|(cmd, positions)| {
                         let leading = match cmd.id {
                             "model" => current_harness
-                                .and_then(provider_icon)
+                                .zip(current_provider)
+                                .and_then(|(h, p)| provider_icon(h, p))
                                 .map_or_else(|| muted(glyph::MODEL), muted),
                             "effort" => {
                                 muted(effort_icon(current_effort.unwrap_or(EffortLevel::Medium)))
@@ -1261,14 +1265,20 @@ fn build_command_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                         ModelListRow::Entry(m, positions) => {
                             let is_current =
                                 Some(m.harness) == current_harness && m.id == current_model;
-                            let leading =
-                                provider_icon(m.harness).map_or_else(|| muted(glyph::MODEL), muted);
+                            let leading = provider_icon(m.harness, m.provider)
+                                .map_or_else(|| muted(glyph::MODEL), muted);
                             let mut item = PopupItem::new(m.choice_key(), m.name.clone())
                                 .label_with(highlighted_label(&m.name, &positions, k))
                                 .leading(leading)
                                 .selected(is_current);
-                            if is_current {
-                                item = item.trailing(current_mark(k));
+                            let openrouter = m.provider == ModelProvider::OpenRouter;
+                            if openrouter || is_current {
+                                let trailing = row()
+                                    .gap(8.0)
+                                    .center_y()
+                                    .children(openrouter.then(|| row_note("OpenRouter", k)))
+                                    .children(is_current.then(|| current_mark(k)));
+                                item = item.trailing(trailing);
                             }
                             item
                         }

@@ -4,11 +4,10 @@
 
 use armada_proto::{
     Branch, BranchUpstream, CallUse, ChatMessage, ContextItem, ContextKind, ContextPart,
-    ContextReport,
-    EffortLevel, FileChange, HarnessKind, LineChanges, MessagePart, MessageRole, ModelEntry,
-    QueuedPrompt, SkillSummary, Subagent, SubagentState, ThreadRef, ThreadSnapshot, ThreadStatus,
-    TokenUse, ToolKind, ToolPart, ToolState, TurnChanges, TurnSpeed, Unstaged, UsageGroup,
-    UsageLimits, UsageWindow, WorkspaceSummary, unix_now,
+    ContextReport, EffortLevel, FileChange, HarnessKind, LineChanges, MessagePart, MessageRole,
+    ModelEntry, ModelProvider, QueuedPrompt, SkillSummary, Subagent, SubagentState, ThreadRef,
+    ThreadSnapshot, ThreadStatus, TokenUse, ToolKind, ToolPart, ToolState, TurnChanges, TurnSpeed,
+    Unstaged, UsageGroup, UsageLimits, UsageWindow, WorkspaceSummary, unix_now,
 };
 
 use crate::{ActiveOverlay, AppState, ConnectionState};
@@ -272,6 +271,7 @@ fn usage(now: u64) -> Vec<UsageLimits> {
     vec![
         UsageLimits {
             harness: HarnessKind::Claude,
+            provider: ModelProvider::Native,
             plan: None,
             windows: vec![
                 window("5h", "5-hour limit", 42, 2 * HOUR + 14 * 60),
@@ -281,6 +281,7 @@ fn usage(now: u64) -> Vec<UsageLimits> {
         },
         UsageLimits {
             harness: HarnessKind::Codex,
+            provider: ModelProvider::Native,
             plan: Some("plus".into()),
             windows: vec![
                 window("5h", "5-hour limit", 6, 4 * HOUR),
@@ -290,6 +291,7 @@ fn usage(now: u64) -> Vec<UsageLimits> {
         },
         UsageLimits {
             harness: HarnessKind::Antigravity,
+            provider: ModelProvider::Native,
             plan: None,
             windows: vec![
                 UsageWindow {
@@ -342,6 +344,7 @@ pub(crate) fn models() -> Vec<ModelEntry> {
     let entry =
         |harness, id: &str, name: &str, efforts: &[EffortLevel], default_effort| ModelEntry {
             harness,
+            provider: ModelProvider::Native,
             id: id.into(),
             name: name.into(),
             detail: "thinking low/medium/high".into(),
@@ -1584,4 +1587,116 @@ pub(crate) fn with_math(s: &mut AppState) {
         loading: false,
         history: Vec::new(),
     }));
+}
+
+/// Demo scene showcasing OpenRouter frontier models, provider icons, and no-limit footer.
+pub(crate) fn with_openrouter(s: &mut AppState) {
+    use EffortLevel::{High, Low, Max, Medium, Xhigh};
+    *s = state();
+    let frontier = [
+        (
+            "google/gemini-4-neon",
+            "Gemini 4 Neon",
+            "OpenRouter · thinking low/medium/high/xhigh",
+            1_048_576,
+            vec![Low, Medium, High, Xhigh],
+        ),
+        (
+            "anthropic/claude-opus-5.6",
+            "Claude Opus 5.6",
+            "OpenRouter · thinking low/medium/high/xhigh/max",
+            1_000_000,
+            vec![Low, Medium, High, Xhigh, Max],
+        ),
+        (
+            "openai/gpt-6.3-astra",
+            "GPT-6.3 Astra",
+            "OpenRouter · thinking low/medium/high/xhigh/max",
+            1_050_000,
+            vec![Low, Medium, High, Xhigh, Max],
+        ),
+    ];
+    for (id, name, detail, context_window, efforts) in frontier {
+        s.models.push(ModelEntry {
+            harness: HarnessKind::Codex,
+            provider: ModelProvider::OpenRouter,
+            id: id.into(),
+            name: name.into(),
+            detail: detail.into(),
+            context_window,
+            efforts,
+            default_effort: Medium,
+        });
+    }
+    let now = unix_now();
+    s.threads.insert(
+        0,
+        ThreadSnapshot {
+            id: "thread-openrouter".into(),
+            title: "Route frontier models via OpenRouter".into(),
+            workspace: WORKSPACE.into(),
+            harness: HarnessKind::Codex,
+            model: "anthropic/claude-opus-5.6".into(),
+            effort: Medium,
+            nanocode_session_id: None,
+            status: ThreadStatus::Idle,
+            messages: vec![
+                ChatMessage {
+                    sent_at: Some(now.saturating_sub(180)),
+                    ..ChatMessage::new(
+                        "or-u1".into(),
+                        MessageRole::User,
+                        "Compare native Codex with OpenRouter Claude Opus 5.6.".into(),
+                    )
+                },
+                ChatMessage {
+                    harness: Some(HarnessKind::Codex),
+                    model: Some("gpt-6.3-astra".into()),
+                    sent_at: Some(now.saturating_sub(170)),
+                    duration_ms: Some(1_100),
+                    parts: vec![MessagePart::Text {
+                        text: "Native Codex ran this first turn.".into(),
+                    }],
+                    ..ChatMessage::new(
+                        "or-a1".into(),
+                        MessageRole::Assistant,
+                        "Native Codex ran this first turn.".into(),
+                    )
+                },
+                ChatMessage {
+                    sent_at: Some(now.saturating_sub(90)),
+                    ..ChatMessage::new(
+                        "or-u2".into(),
+                        MessageRole::User,
+                        "Now switch to Claude Opus 5.6 on OpenRouter.".into(),
+                    )
+                },
+                ChatMessage {
+                    harness: Some(HarnessKind::Codex),
+                    model: Some("anthropic/claude-opus-5.6".into()),
+                    sent_at: Some(now.saturating_sub(80)),
+                    duration_ms: Some(1_400),
+                    parts: vec![MessagePart::Text {
+                        text: "Switched to **Claude Opus 5.6** on OpenRouter: the sidebar, \
+                               header, and composer show the OpenRouter mark, and the footer \
+                               hides ChatGPT's subscription meters."
+                            .into(),
+                    }],
+                    ..ChatMessage::new(
+                        "or-a2".into(),
+                        MessageRole::Assistant,
+                        "Switched to **Claude Opus 5.6** on OpenRouter.".into(),
+                    )
+                },
+            ],
+            queued: Vec::new(),
+            created_at: Some(now.saturating_sub(180)),
+            context_tokens: Some(18_400),
+            archived: false,
+            seen_at: Some(now),
+            subagents: Vec::new(),
+            parent: None,
+        },
+    );
+    s.selected_thread = "thread-openrouter".into();
 }

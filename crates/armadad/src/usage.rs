@@ -6,7 +6,7 @@
 
 use std::time::Duration;
 
-use armada_proto::{HarnessKind, UsageGroup, UsageLimits, UsageWindow, unix_now};
+use armada_proto::{HarnessKind, ModelProvider, UsageGroup, UsageLimits, UsageWindow, unix_now};
 use nanocode::ClaudeClient;
 use nanocode::claude::ClaudeAuthProvider as _;
 use nanocode::claude::subscription::ClaudeSubscription;
@@ -122,6 +122,7 @@ fn parse_claude(body: &Value, now: u64) -> UsageLimits {
         .collect();
     UsageLimits {
         harness: HarnessKind::Claude,
+        provider: ModelProvider::Native,
         plan: None,
         windows,
         fetched_at: now,
@@ -170,6 +171,7 @@ fn parse_codex(body: &Value, now: u64) -> UsageLimits {
     }
     UsageLimits {
         harness: HarnessKind::Codex,
+        provider: ModelProvider::Native,
         plan: body
             .get("plan_type")
             .and_then(Value::as_str)
@@ -224,6 +226,7 @@ fn parse_antigravity(body: &Value, now: u64) -> UsageLimits {
     }
     UsageLimits {
         harness: HarnessKind::Antigravity,
+        provider: ModelProvider::Native,
         plan: None,
         windows,
         fetched_at: now,
@@ -231,7 +234,7 @@ fn parse_antigravity(body: &Value, now: u64) -> UsageLimits {
 }
 
 /// An RFC 3339 time in Unix seconds.
-fn timestamp(at: &Value) -> Option<u64> {
+pub(crate) fn timestamp(at: &Value) -> Option<u64> {
     let at: jiff::Timestamp = at.as_str()?.parse().ok()?;
     u64::try_from(at.as_second()).ok()
 }
@@ -250,7 +253,7 @@ fn window_names(seconds: u64) -> (String, String) {
     }
 }
 
-fn percent(used: f64) -> u8 {
+pub(crate) fn percent(used: f64) -> u8 {
     if used.is_finite() {
         used.round().clamp(0.0, 100.0) as u8
     } else {

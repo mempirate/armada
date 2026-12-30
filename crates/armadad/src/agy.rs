@@ -7,7 +7,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use armada_proto::{EffortLevel, HarnessKind, ModelEntry};
+use armada_proto::{EffortLevel, HarnessKind, ModelEntry, ModelProvider};
 use serde_json::Value;
 
 use crate::acp::{self, Acp};
@@ -112,6 +112,7 @@ fn parse_models(listed: &str) -> Vec<ModelEntry> {
         let at = models.iter().position(|m| m.id == id).unwrap_or_else(|| {
             models.push(ModelEntry {
                 harness: HarnessKind::Antigravity,
+                provider: ModelProvider::Native,
                 id: id.to_owned(),
                 name: name.to_owned(),
                 detail: String::new(),

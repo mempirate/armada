@@ -57,7 +57,9 @@ Sign in to the agents you want first. Claude and Codex use Nanocode's saved logi
 ### OpenRouter
 
 To run models from [OpenRouter], list them in `$ARMADA_HOME/openrouter.json` and start `armadad`
-with `OPENROUTER_API_KEY` set. They show up among the Codex models, as they run in its harness.
+with `OPENROUTER_API_KEY` set. They show up under Codex with the OpenRouter mark, as they run in
+its harness, and display the key's OpenRouter spend cap (when configured) instead of ChatGPT's
+subscription limits.
 
 ```json
 {
@@ -66,7 +68,10 @@ with `OPENROUTER_API_KEY` set. They show up among the Codex models, as they run 
     {
       "id": "deepseek/deepseek-v4.1-flash-1214",
       "provider": { "sort": "throughput", "quantizations": ["fp8"], "data_collection": "deny" }
-    }
+    },
+    { "id": "google/gemini-4-neon" },
+    { "id": "anthropic/claude-opus-5.6" },
+    { "id": "openai/gpt-6.3-astra" }
   ]
 }
 ```

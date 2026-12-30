@@ -1,7 +1,7 @@
 //! The model catalog clients pick from, built from Nanocode's own, and the mapping from a
 //! thread's harness and model to a Nanocode model selection.
 
-use armada_proto::{EffortLevel, HarnessKind, ModelEntry};
+use armada_proto::{EffortLevel, HarnessKind, ModelEntry, ModelProvider};
 use nanocode::{
     ClaudeModel, CustomModel, HarnessFamily, Model, ModelSelection, ModelTransport, Thinking,
     model_catalog,
@@ -108,6 +108,7 @@ pub fn build_model_catalog() -> Vec<ModelEntry> {
             }
             Some(ModelEntry {
                 harness,
+                provider: ModelProvider::Native,
                 id: info.id,
                 name: info
                     .name
@@ -125,6 +126,7 @@ pub fn build_model_catalog() -> Vec<ModelEntry> {
         use EffortLevel::{High, Low, Medium, None};
         entries.push(ModelEntry {
             harness: HarnessKind::LocalEcho,
+            provider: ModelProvider::Native,
             id: "local-echo".into(),
             name: "Local Echo".into(),
             detail: "Debug only · offline stub".into(),
