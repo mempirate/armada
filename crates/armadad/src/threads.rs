@@ -24,8 +24,8 @@ pub(crate) const MESSAGE: &str = "message_thread";
 pub(crate) const TOOLS: [&str; 3] = [LIST, READ, MESSAGE];
 
 /// How many messages threads may pass on in a row, each prompted by the last, before the user
-/// has to step in: it stops two agents from answering each other forever.
-pub(crate) const MAX_HOPS: u32 = 10;
+/// has to step in: a high runaway-loop safety cap so two agents can't answer each other forever.
+pub(crate) const MAX_HOPS: u32 = 200;
 /// The answer to a call the daemon stops before answering.
 pub(crate) const STOPPING: &str = "Armada is shutting down";
 /// The most text `read_thread` returns, in bytes.
