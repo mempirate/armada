@@ -170,18 +170,30 @@ fn turn_end(messages: &[ChatMessage], at: usize) -> Option<usize> {
     end.filter(|&i| !messages[i].streaming)
 }
 
-/// Last reported geometry of `"transcript-scroll"`, so keyboard scrolling can glide smoothly
-/// via Rune's `Tx::scroll_to_with_hand` and accumulate rapid key repeats mid-glide.
-#[derive(Clone, Copy, Debug, Default)]
+/// Key of the transcript's vertical scroll viewport (assigned by `rune_kit::scroll_bar`).
+const TRANSCRIPT_SCROLL_KEY: &str = "transcript-scroll";
+/// Within this many points of the bottom, a thread counts as pinned to the bottom (matching
+/// Rune's `AT_BOTTOM`).
+const TRANSCRIPT_AT_BOTTOM: f32 = 1.0;
+
+/// Tracks `"transcript-scroll"`'s geometry and per-thread saved scroll offsets, so keyboard
+/// scrolling glides smoothly via Rune's `Tx::scroll_to_with_hand` and switching threads restores
+/// each thread's own position.
+#[derive(Clone, Debug, Default)]
 struct TranscriptScroll {
     offset: f32,
     max: f32,
     viewport_h: f32,
     aim: Option<f32>,
+    /// Thread whose transcript the scroll viewport is currently synced to.
+    shown_thread: String,
+    /// Saved `y` offset (points) per thread scrolled away from the bottom. Absence means the
+    /// thread follows the bottom (`stick_bottom`).
+    saved: HashMap<String, f32>,
 }
 
 impl TranscriptScroll {
-    fn observe(&mut self, pos: rune::ScrollPos) {
+    fn observe(&mut self, thread_id: &str, has_messages: bool, pos: rune::ScrollPos) {
         let prev = self.offset;
         self.offset = pos.offset[1];
         self.max = pos.max[1];
@@ -194,6 +206,70 @@ impl TranscriptScroll {
                 self.aim = None;
             }
         }
+        if thread_id.is_empty() || !has_messages {
+            return;
+        }
+        if self.shown_thread.is_empty() {
+            self.shown_thread = thread_id.to_owned();
+        }
+        if self.shown_thread != thread_id {
+            return;
+        }
+        let y = pos
+            .target
+            .map_or(self.offset, |t| t[1])
+            .clamp(0.0, self.max.max(0.0));
+        self.record(thread_id, y);
+    }
+
+    fn record(&mut self, thread_id: &str, y: f32) {
+        if thread_id.is_empty() {
+            return;
+        }
+        let max = self.max.max(0.0);
+        let y = y.clamp(0.0, max);
+        if y >= max - TRANSCRIPT_AT_BOTTOM {
+            self.saved.remove(thread_id);
+        } else {
+            self.saved.insert(thread_id.to_owned(), y);
+        }
+    }
+
+    /// Syncs the transcript viewport to `thread_id` whenever the active thread changed, restoring
+    /// its saved scroll offset or pinning it to the bottom when none was saved.
+    fn sync_thread(&mut self, thread_id: &str, tx: &mut Tx) {
+        if self.shown_thread == thread_id {
+            return;
+        }
+        if !self.shown_thread.is_empty()
+            && let Some(aim) = self.aim.take()
+        {
+            let prev = self.shown_thread.clone();
+            self.record(&prev, aim);
+        } else {
+            self.aim = None;
+        }
+        self.shown_thread = thread_id.to_owned();
+        if thread_id.is_empty() {
+            return;
+        }
+        if let Some(&y) = self.saved.get(thread_id) {
+            tx.scroll_to_y(TRANSCRIPT_SCROLL_KEY, y);
+        } else {
+            tx.scroll_to_bottom_instant(TRANSCRIPT_SCROLL_KEY);
+        }
+    }
+
+    fn forget(&mut self, thread_id: &str) {
+        self.saved.remove(thread_id);
+        if self.shown_thread == thread_id {
+            self.shown_thread.clear();
+        }
+    }
+
+    fn retain_threads(&mut self, threads: &[ThreadSnapshot]) {
+        self.saved
+            .retain(|id, _| threads.iter().any(|t| t.id == *id));
     }
 
     fn page_step(&self) -> f32 {
@@ -657,7 +733,7 @@ impl AppState {
         let url = url.trim();
         if let Some(id) = url.strip_prefix(THREAD_SCHEME) {
             if self.threads.iter().any(|t| t.id == id) {
-                self.select_thread(id);
+                self.select_thread(id, tx);
             } else {
                 self.last_notice = Some("That thread was deleted".into());
             }
@@ -705,8 +781,9 @@ impl AppState {
         local_link_path(workspace, link)
     }
 
-    /// Shows thread `id`, which reads its replies.
-    pub(crate) fn select_thread(&mut self, id: &str) {
+    /// Shows thread `id`, restoring its remembered scroll position (or pinning it to the bottom)
+    /// and marking its replies read.
+    pub(crate) fn select_thread(&mut self, id: &str, tx: &mut Tx) {
         let before = self.new_thread_workspace();
         id.clone_into(&mut self.selected_thread);
         if self.main_pane_narrow.get() {
@@ -714,12 +791,18 @@ impl AppState {
         } else {
             self.doc_expanded = false;
         }
-        self.transcript_scroll.aim = None;
+        self.sync_thread_scroll(tx);
         self.mark_seen();
         self.fetch_pictures();
         if self.new_thread_workspace() != before {
             self.refresh_workspace();
         }
+    }
+
+    /// Syncs the transcript viewport to `self.selected_thread` if it changed since the last sync.
+    pub(crate) fn sync_thread_scroll(&mut self, tx: &mut Tx) {
+        self.transcript_scroll
+            .sync_thread(&self.selected_thread, tx);
     }
 
     /// Asks armadad to look at the shown workspace's files again.
@@ -963,7 +1046,7 @@ impl AppState {
     }
 
     /// Shows the next thread, after the shown one, that waits on the user.
-    fn show_next_waiting(&mut self) {
+    fn show_next_waiting(&mut self, tx: &mut Tx) {
         let at = self
             .threads
             .iter()
@@ -975,15 +1058,16 @@ impl AppState {
             .find(|t| needs_you(t))
             .map(|t| t.id.clone());
         if let Some(id) = next {
-            self.select_thread(&id);
+            self.select_thread(&id, tx);
         }
     }
 
-    fn close_thread(&mut self, id: &str) {
+    fn close_thread(&mut self, id: &str, tx: &mut Tx) {
         if self.send(ClientRequest::CloseThread {
             thread_id: id.to_owned(),
         }) {
             self.remove_thread(id);
+            self.sync_thread_scroll(tx);
         }
     }
 
@@ -991,6 +1075,7 @@ impl AppState {
     fn remove_thread(&mut self, id: &str) -> bool {
         let before = self.threads.len();
         self.threads.retain(|t| t.id != id);
+        self.transcript_scroll.forget(id);
         if self.renaming.as_deref() == Some(id) {
             self.renaming = None;
         }
@@ -1600,6 +1685,7 @@ impl AppState {
                         .map(|t| t.id.clone())
                         .unwrap_or_default();
                 }
+                self.transcript_scroll.retain_threads(&self.threads);
                 self.reload_doc();
                 true
             }
@@ -2522,7 +2608,7 @@ fn sidebar_view(s: &AppState, cx: &Cx<AppState>, k: &Kit) -> El {
                     .control_size(ControlSize::Small)
                     .variant(IconButtonVariant::GhostMuted)
                     .label("Delete thread")
-                    .on_press(move |s: &mut AppState| s.close_thread(&close_id))
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| s.close_thread(&close_id, tx))
                     .build(k)
                     .key("delete")
                     .focusable(false)
@@ -2574,7 +2660,7 @@ fn sidebar_view(s: &AppState, cx: &Cx<AppState>, k: &Kit) -> El {
                         .children(subtitle),
                 )
                 .child(hover_actions)
-                .on_press(move |s: &mut AppState| s.select_thread(&select_id))
+                .on_press(move |s: &mut AppState, tx: &mut Tx| s.select_thread(&select_id, tx))
                 .on_double_press(move |s: &mut AppState| s.start_rename(&rename_id))
                 .role("listitem")
                 .key(thread_row_key(&id))
@@ -2684,7 +2770,9 @@ fn sidebar_view(s: &AppState, cx: &Cx<AppState>, k: &Kit) -> El {
                         .a11y_hidden(),
                 )
                 .children(trailing)
-                .on_press(move |s: &mut AppState| s.navigate_to_artifact(&nav_id))
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    s.navigate_to_artifact(&nav_id, tx)
+                })
                 .help(help)
         })
     };
@@ -2840,7 +2928,7 @@ fn sidebar_view(s: &AppState, cx: &Cx<AppState>, k: &Kit) -> El {
     };
     let need_you = need_you
         .height(32.0)
-        .on_select(|s: &mut AppState, _| s.show_next_waiting())
+        .on_select(|s: &mut AppState, tx: &mut Tx| s.show_next_waiting(tx))
         .build(k)
         .key("need-you")
         .help("Show the next thread that asks for approval or has a reply you haven't read");
@@ -4118,13 +4206,21 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .items_center()
         .scroll(ScrollSpec { stick_bottom: true })
         .on_scroll_offset_state(|s: &mut AppState, pos, tx| {
-            s.transcript_scroll.observe(pos);
+            let has_messages = s
+                .current_thread()
+                .is_some_and(|t| !t.messages.is_empty());
+            let id = s.selected_thread.clone();
+            s.transcript_scroll.observe(&id, has_messages, pos);
             tx.live_only();
         })
         .child(transcript_inner);
 
-    let transcript =
-        rune_kit::scroll_bar(k, "transcript", "transcript-scroll", transcript_viewport)
+    let transcript = rune_kit::scroll_bar(
+        k,
+        "transcript",
+        TRANSCRIPT_SCROLL_KEY,
+        transcript_viewport,
+    )
             .w_full()
             .grow(1.0)
             .min_h(0.0);
@@ -4448,8 +4544,14 @@ const TRANSCRIPT_SCROLL_STEP: f32 = 64.0;
 impl AppState {
     fn glide_transcript(&mut self, delta: f32, tx: &mut Tx) {
         let target = self.transcript_scroll.target(delta);
+        if self
+            .current_thread()
+            .is_some_and(|t| !t.messages.is_empty())
+        {
+            self.transcript_scroll.record(&self.selected_thread, target);
+        }
         tx.scroll_to_with_hand(
-            "transcript-scroll",
+            TRANSCRIPT_SCROLL_KEY,
             0.0,
             target,
             rune::WheelCurve::FAST_START_SPRING,
@@ -4687,6 +4789,7 @@ fn start_daemon_bridge(addr: String, workspace: Option<String>, handle: AppHandl
                     Ok(event) => {
                         handle.update_if(move |s, tx| {
                             let changed = s.apply_server_event(event);
+                            s.sync_thread_scroll(tx);
                             // A reply that finishes, or a thread that arrives, while shown is read.
                             s.mark_seen();
                             s.fetch_pictures();
@@ -6288,6 +6391,170 @@ mod tests {
     }
 
     #[test]
+    fn switching_threads_remembers_each_threads_scroll_position() {
+        let mut rt = headless();
+        let long_body = "Line of detailed transcript output to force vertical overflow.\n".repeat(12);
+        let fill_long = |thread: &mut ThreadSnapshot, prefix: &str, count: usize| {
+            thread.messages.clear();
+            for n in 0..count {
+                let role = if n % 2 == 0 {
+                    MessageRole::User
+                } else {
+                    MessageRole::Assistant
+                };
+                thread.messages.push(ChatMessage::new(
+                    format!("{prefix}-{n}"),
+                    role,
+                    format!("{prefix} message {n}\n{long_body}"),
+                ));
+            }
+        };
+
+        // Four threads: three long (thread-1, thread-2, thread-4) and one short (thread-3).
+        fill_long(&mut rt.state.threads[0], "t1", 10);
+        fill_long(&mut rt.state.threads[1], "t2", 12);
+        rt.state.threads[2].messages = vec![ChatMessage::new(
+            "t3-0".into(),
+            MessageRole::User,
+            "Short thread that fits without scrolling.".into(),
+        )];
+        fill_long(&mut rt.state.threads[3], "t4", 10);
+        let id1 = rt.state.threads[0].id.clone();
+        let id2 = rt.state.threads[1].id.clone();
+        let id3 = rt.state.threads[2].id.clone();
+        let id4 = rt.state.threads[3].id.clone();
+        redraw(&mut rt);
+
+        let settle = |rt: &mut rune::Runtime<AppState>| {
+            for _ in 0..90 {
+                rt.frame(1.0 / 60.0);
+            }
+        };
+        let scroll_state = |rt: &rune::Runtime<AppState>| {
+            (rt.state.transcript_scroll.offset, rt.state.transcript_scroll.max)
+        };
+
+        // 1. Thread 1 starts pinned at the bottom.
+        let (off1_bot, max1) = scroll_state(&rt);
+        assert!(max1 > 500.0, "thread 1 must overflow: max={max1}");
+        assert!(
+            (off1_bot - max1).abs() < 1.5,
+            "thread 1 starts at bottom: {off1_bot} vs {max1}"
+        );
+
+        // Scroll thread 1 up into the middle.
+        click(&mut rt, "transcript");
+        press(&mut rt, Key::PageUp);
+        settle(&mut rt);
+        let (off1_mid, _) = scroll_state(&rt);
+        assert!(
+            off1_mid > 10.0 && off1_mid < max1 - 100.0,
+            "thread 1 scrolled into middle: {off1_mid} / {max1}"
+        );
+
+        // 2. Switching to unvisited thread 2 starts at thread 2's bottom (not thread 1's offset).
+        rt.update(|s, tx| s.select_thread(&id2, tx));
+        redraw(&mut rt);
+        let (off2_bot, max2) = scroll_state(&rt);
+        assert!(max2 > max1, "thread 2 should be taller than thread 1");
+        assert!(
+            (off2_bot - max2).abs() < 1.5,
+            "unvisited thread 2 opens at bottom: {off2_bot} vs {max2}"
+        );
+
+        // Scroll thread 2 all the way to the top (offset 0).
+        for _ in 0..10 {
+            press(&mut rt, Key::PageUp);
+            settle(&mut rt);
+        }
+        let (off2_top, _) = scroll_state(&rt);
+        assert!(off2_top < 1.0, "thread 2 scrolled to top: {off2_top}");
+
+        // 3. Switching through short thread 3 (max == 0) to unvisited thread 4 still opens
+        // thread 4 at the bottom (never leaking detached offset 0).
+        rt.update(|s, tx| s.select_thread(&id3, tx));
+        redraw(&mut rt);
+        let (off3, max3) = scroll_state(&rt);
+        assert!(max3 < 1.0 && off3 < 1.0, "short thread 3 fits: {off3}/{max3}");
+
+        rt.update(|s, tx| s.select_thread(&id4, tx));
+        redraw(&mut rt);
+        let (off4_bot, max4) = scroll_state(&rt);
+        assert!(max4 > 500.0);
+        assert!(
+            (off4_bot - max4).abs() < 1.5,
+            "unvisited thread 4 opens at bottom after short thread: {off4_bot} vs {max4}"
+        );
+
+        // 4. Switching back to thread 1 restores its exact middle position and stays unpinned
+        // when a new message arrives at the bottom.
+        rt.update(|s, tx| s.select_thread(&id1, tx));
+        redraw(&mut rt);
+        let (off1_restored, _) = scroll_state(&rt);
+        assert!(
+            (off1_restored - off1_mid).abs() < 2.0,
+            "thread 1 restored mid offset: {off1_restored} vs {off1_mid}"
+        );
+        rt.state.threads[0].messages.push(ChatMessage::new(
+            "t1-extra".into(),
+            MessageRole::Assistant,
+            long_body.clone(),
+        ));
+        redraw(&mut rt);
+        let (off1_after_append, max1_grown) = scroll_state(&rt);
+        assert!(max1_grown > max1 + 50.0);
+        assert!(
+            (off1_after_append - off1_mid).abs() < 2.0,
+            "restored scrolled-up thread stays unpinned on append: {off1_after_append} vs {off1_mid}"
+        );
+
+        // 5. Switching back to thread 2 restores offset 0 (top) and stays unpinned on append.
+        rt.update(|s, tx| s.select_thread(&id2, tx));
+        redraw(&mut rt);
+        let (off2_restored, _) = scroll_state(&rt);
+        assert!(
+            off2_restored < 1.0,
+            "thread 2 restored top offset: {off2_restored}"
+        );
+        rt.state.threads[1].messages.push(ChatMessage::new(
+            "t2-extra".into(),
+            MessageRole::Assistant,
+            long_body.clone(),
+        ));
+        redraw(&mut rt);
+        let (off2_after_append, _) = scroll_state(&rt);
+        assert!(
+            off2_after_append < 1.0,
+            "restored top-scrolled thread stays unpinned on append: {off2_after_append}"
+        );
+
+        // 6. Scrolling thread 1 back to the bottom re-pins it so future visits open at the new bottom.
+        rt.update(|s, tx| s.select_thread(&id1, tx));
+        redraw(&mut rt);
+        for _ in 0..10 {
+            press(&mut rt, Key::PageDown);
+            settle(&mut rt);
+        }
+        let (off1_rebottom, max1_now) = scroll_state(&rt);
+        assert!((off1_rebottom - max1_now).abs() < 1.5);
+        rt.update(|s, tx| s.select_thread(&id2, tx));
+        redraw(&mut rt);
+        rt.state.threads[0].messages.push(ChatMessage::new(
+            "t1-extra-2".into(),
+            MessageRole::Assistant,
+            long_body,
+        ));
+        rt.update(|s, tx| s.select_thread(&id1, tx));
+        redraw(&mut rt);
+        let (off1_final, max1_final) = scroll_state(&rt);
+        assert!(max1_final > max1_now + 50.0);
+        assert!(
+            (off1_final - max1_final).abs() < 1.5,
+            "re-pinned thread follows new bottom on return: {off1_final} vs {max1_final}"
+        );
+    }
+
+    #[test]
     fn enter_folds_the_steps_under_the_cursor_and_clicking_the_composer_types_again() {
         let mut rt = headless();
         press(&mut rt, Key::Escape);
@@ -6667,9 +6934,9 @@ mod tests {
         rt.window_focus(true);
         rt.frame(1.0 / 60.0);
         assert_eq!(refreshed(&rx), [demo::WORKSPACE]);
-        rt.state.select_thread("thread-3");
+        rt.update(|s, tx| s.select_thread("thread-3", tx));
         assert!(refreshed(&rx).is_empty(), "the same workspace");
-        rt.state.select_thread("thread-6");
+        rt.update(|s, tx| s.select_thread("thread-6", tx));
         assert_eq!(refreshed(&rx), [demo::SCRATCH]);
     }
 
@@ -7520,7 +7787,7 @@ mod tests {
             .find(|t| t.workspace == demo::SCRATCH)
             .expect("demo has a thread in another workspace")
             .clone();
-        rt.state.select_thread(&first);
+        rt.update(|s, tx| s.select_thread(&first, tx));
         redraw(&mut rt);
         click(&mut rt, "composer-input");
         type_text(&mut rt, "Check @scratchgpu");
@@ -7753,7 +8020,7 @@ mod tests {
         state.connection = ConnectionState::Reconnecting;
         state.draft = TextEdit::new("hold on");
         state.submit_prompt();
-        state.close_thread("thread-2");
+        state.close_thread("thread-2", &mut rune::Tx::default());
         assert_eq!(state.draft.text, "hold on");
         assert_eq!(state.threads.len(), threads.len() - 1);
     }
@@ -8142,7 +8409,7 @@ mod tests {
         assert_eq!(texts_in(&rt, "workspace-git"), vec!["feat-auth"]);
 
         // Switching to a workspace without worktree or branch omits the git indicator.
-        rt.state.select_thread("thread-6");
+        rt.update(|s, tx| s.select_thread("thread-6", tx));
         redraw(&mut rt);
         assert!(rt.find("workspace-git").is_none());
         assert_eq!(
@@ -8514,7 +8781,7 @@ mod tests {
         );
 
         // Switching threads while expanded leaves expanded mode so the new thread is visible.
-        rt.update(|s, _| s.select_thread("thread-2"));
+        rt.update(|s, tx| s.select_thread("thread-2", tx));
         for _ in 0..32 {
             rt.frame(1.0 / 60.0);
         }
@@ -9078,7 +9345,7 @@ mod tests {
         // Picking another thread in a narrow window (< 680 pt main pane) closes the
         // overlaid document pane so the newly selected thread is visible.
         rt.state.main_pane_narrow.set(true);
-        rt.update(|s, _| s.select_thread("thread-2"));
+        rt.update(|s, tx| s.select_thread("thread-2", tx));
         assert!(rt.state.open_doc.is_none());
     }
 

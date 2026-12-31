@@ -754,13 +754,13 @@ impl AppState {
                     PickerEntry::Thread(thread_idx) => {
                         if let Some(thread) = self.threads.get(thread_idx) {
                             let id = thread.id.clone();
-                            self.select_thread(&id);
+                            self.select_thread(&id, tx);
                         }
                     }
                     PickerEntry::Artifact(art_idx) => {
                         if let Some(artifact) = self.artifacts.get(art_idx) {
                             let id = artifact.id.clone();
-                            self.navigate_to_artifact(&id);
+                            self.navigate_to_artifact(&id, tx);
                         }
                     }
                 }
@@ -1160,9 +1160,9 @@ fn build_thread_picker(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         })
         .on_choose(|s: &mut AppState, id: &str, tx: &mut Tx| {
             if let Some(artifact_id) = id.strip_prefix(ARTIFACT_SCHEME) {
-                s.navigate_to_artifact(artifact_id);
+                s.navigate_to_artifact(artifact_id, tx);
             } else {
-                s.select_thread(id);
+                s.select_thread(id, tx);
             }
             s.close_overlay(tx);
         })

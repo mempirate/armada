@@ -598,7 +598,7 @@ impl AppState {
     }
 
     /// Selects `id`'s owning thread (if open and different) and opens the artifact pane.
-    pub(crate) fn navigate_to_artifact(&mut self, id: &str) {
+    pub(crate) fn navigate_to_artifact(&mut self, id: &str, tx: &mut Tx) {
         let owner = self
             .artifacts
             .iter()
@@ -608,7 +608,7 @@ impl AppState {
             && tid != self.selected_thread
             && self.threads.iter().any(|t| t.id == tid)
         {
-            self.select_thread(&tid);
+            self.select_thread(&tid, tx);
         }
         self.open_artifact(id);
     }
